@@ -6,6 +6,8 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-12-09
+
 ### Added
 
 - **The Claude Desktop bundle carries ripgrep 16.0.0** (unmodified official release assets for
@@ -821,6 +823,7 @@ claude.ai web; see *Status* in `README.md` for what is not yet verified.
 - Docker Compose deployment (app + tunnel), CI with unit/integration suites
   and a Docker smoke test, `npm run mcp:call` headless client for developers.
 
+[0.9.0]: https://github.com/vaneavasco/brainstem-mcp/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/vaneavasco/brainstem-mcp/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/vaneavasco/brainstem-mcp/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/vaneavasco/brainstem-mcp/compare/v0.6.0...v0.7.0
