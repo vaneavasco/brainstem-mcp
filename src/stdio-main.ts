@@ -433,7 +433,7 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
 
   // Declared before the server so the transport's own error report can end the process too.
   let onTransportError: (error: Error) => void = () => {};
-  // Since the SDK's 2.3 the stdio transport closes itself the moment its input ends and aborts
+  // Since the SDK's 2.1 the stdio transport closes itself the moment its input ends and aborts
   // the calls still running (a client was expected to keep stdin open until it had read its
   // answers). This server answers them first (`shutdown` below), so the transport reads from a
   // pass-through that is never ended: the end of the real stdin is seen by `shutdown`, which
@@ -521,6 +521,11 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
     }
   };
   process.stdin.on('close', () => shutdown('stdin-close'));
+  // `pipe` does not forward errors, and the transport listens on the pass-through, not on stdin:
+  // a read error (ECONNRESET is how a Windows pipe reports a gone client) must take the same
+  // route it took when the transport listened on stdin itself. Not forwarded into the
+  // pass-through: destroying that would close the transport and abort the calls still running.
+  process.stdin.on('error', (error) => onTransportError(error));
   // The log goes to stderr. A client that closes that pipe too must not turn a clean stop into an
   // uncaught EPIPE (exit code 1, nothing closed): the log line is lost, the stop goes on.
   process.stderr.on('error', () => shutdown('stderr-error'));
