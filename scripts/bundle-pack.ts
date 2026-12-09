@@ -10,8 +10,10 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { unzipSync } from 'fflate';
 import { bundleBuild } from './bundle-build.ts';
 import { writeIcon, writeManifest } from './bundle-manifest.ts';
+import { RIPGREP_ASSETS, type RipgrepAsset, vendorRipgrep } from './ripgrep-vendor.ts';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 const bundleDir = path.join(repoRoot, 'bundle');
@@ -28,9 +30,10 @@ own OS user against the vault folder you choose during install. The path policy,
 and optimistic-concurrency checks that protect the vault from the model apply exactly as they
 do everywhere else this server runs (Docker + a tunnel, or \`claude mcp add\`).
 
-Regex search (\`vault_search({ regex: true })\`) works with or without ripgrep on \`PATH\`;
-installing it (recommended, not required) gives the full syntax and is faster —
-\`brainstem_ping\`'s \`search.regexEngine\` says which is active.
+Search runs on ripgrep 16.0.0, included in this bundle (\`vendor/ripgrep/\`: the unmodified official
+binaries for Windows x64, macOS arm64 and x64, Linux x64; see \`vendor/ripgrep/NOTICE.md\`). Where it
+cannot run, the server uses \`rg\` from \`PATH\` if there is one, else its builtin engine (a reduced
+regex syntax) — \`brainstem_ping\`'s \`search\` block says which.
 
 Full documentation, source and the changelog: <https://github.com/vaneavasco/brainstem-mcp>.
 `;
@@ -42,6 +45,45 @@ interface PackageJson {
 async function copyLicenseAndReadme(): Promise<void> {
   await fs.copyFile(path.join(repoRoot, 'LICENSE'), path.join(bundleDir, 'LICENSE'));
   await fs.writeFile(path.join(bundleDir, 'README.md'), BUNDLE_README, 'utf8');
+}
+
+async function copyVendoredRipgrep(): Promise<void> {
+  const source = path.join(repoRoot, 'vendor', 'ripgrep');
+  await vendorRipgrep({ vendorDir: source });
+  const target = path.join(bundleDir, 'vendor');
+  await fs.rm(target, { recursive: true, force: true });
+  await fs.cp(source, path.join(target, 'ripgrep'), {
+    recursive: true,
+    filter: (src) => !path.basename(src).startsWith('.'),
+  });
+}
+
+/**
+ * Reads the packed archive's entry names and throws, naming every missing one, unless it holds
+ * the server, the manifest, the ripgrep notice and one binary per asset.
+ */
+export async function verifyPackedBundle(
+  mcpbPath: string,
+  assets: readonly RipgrepAsset[] = RIPGREP_ASSETS,
+): Promise<void> {
+  // The filter sees every entry's name and keeps none, so no entry is inflated.
+  const names = new Set<string>();
+  unzipSync(await fs.readFile(mcpbPath), {
+    filter: (file) => {
+      names.add(file.name);
+      return false;
+    },
+  });
+  const required = [
+    'dist/stdio-main.js',
+    'manifest.json',
+    'vendor/ripgrep/NOTICE.md',
+    ...assets.map((a) => `vendor/ripgrep/${a.target}/${a.binary}`),
+  ];
+  const missing = required.filter((n) => !names.has(n));
+  if (missing.length > 0) {
+    throw new Error(`${path.basename(mcpbPath)} is missing: ${missing.join(', ')}`);
+  }
 }
 
 async function sha256(file: string): Promise<string> {
@@ -62,6 +104,7 @@ export async function bundlePack(): Promise<BundlePackResult> {
   await writeManifest(path.join(bundleDir, 'manifest.json'));
   await writeIcon(path.join(bundleDir, 'icon.png'));
   await copyLicenseAndReadme();
+  await copyVendoredRipgrep();
 
   // Fails loudly (non-zero exit, thrown by execFileSync) on a manifest the schema rejects —
   // exactly what a person running `npm run bundle` by hand would see.
@@ -73,7 +116,9 @@ export async function bundlePack(): Promise<BundlePackResult> {
   execFileSync(mcpbBin, ['pack', bundleDir, versionedPath], { stdio: 'inherit' });
 
   const fixedPath = path.join(releaseDir, 'brainstem-mcp.mcpb');
+  await verifyPackedBundle(versionedPath);
   await fs.copyFile(versionedPath, fixedPath);
+  await verifyPackedBundle(fixedPath);
 
   const sumsPath = path.join(releaseDir, 'SHA256SUMS');
   const lines = [

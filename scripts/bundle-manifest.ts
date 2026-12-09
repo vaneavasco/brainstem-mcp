@@ -112,7 +112,7 @@ export function buildManifest(
       'Read and write an Obsidian vault on this machine from Claude Desktop: search, query, edit — ' +
       'no server, no account, no network.',
     long_description:
-      'Read and write your Obsidian vault from Claude Desktop: search, query by frontmatter, edit notes, canvases and bases, keep links intact on rename, and stay safe with optimistic-concurrency writes. Runs entirely on your machine — no server, no account, no network port. Regex search works either way; installing ripgrep (recommended, not required) gives it the full regular-expression syntax and makes it faster.',
+      'Read and write your Obsidian vault from Claude Desktop: search, query by frontmatter, edit notes, canvases and bases, keep links intact on rename, and stay safe with optimistic-concurrency writes. Runs entirely on your machine — no server, no account, no network port. Fast full-text and regex search with the bundled ripgrep: nothing else to install.',
     author: { name: pkg.author, url: pkg.homepage },
     repository: pkg.repository,
     homepage: pkg.homepage,
