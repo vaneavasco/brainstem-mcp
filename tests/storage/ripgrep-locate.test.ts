@@ -181,15 +181,15 @@ describe('locateRipgrep deadline and results', () => {
     expect(res).toEqual({ location: null });
   });
 
-  it('a later bundled candidate that works clears the earlier one error', async () => {
-    const vendorDir = path.join(root, 'vendor');
-    // Written at the exact names the locator derives, so this holds on every host. On a POSIX
-    // machine win32.join turns the whole path into one backslash-separated relative name, so the
-    // files land in the working directory under a unique (temp-folder derived) name and are
-    // removed in `finally`.
-    const candidates = bundledRipgrepCandidates(vendorDir, 'win32', 'arm64');
-    const [first, second] = candidates;
-    try {
+  // Two bundled candidates exist only for Windows on ARM, and only there are the candidate names
+  // real paths under the temp root; the Windows CI leg runs this. (On a POSIX host the win32 names
+  // would be relative backslash names in the working directory.)
+  it.runIf(process.platform === 'win32')(
+    'a later bundled candidate that works clears the earlier one error',
+    async () => {
+      const vendorDir = path.join(root, 'vendor');
+      const candidates = bundledRipgrepCandidates(vendorDir, 'win32', 'arm64');
+      const [first, second] = candidates;
       for (const file of candidates) {
         await fs.mkdir(path.dirname(file), { recursive: true });
         await fs.writeFile(file, 'x');
@@ -207,10 +207,8 @@ describe('locateRipgrep deadline and results', () => {
       expect(res.location?.source).toBe('bundled');
       expect(res.location?.path).toBe(second);
       expect(res.bundledError).toBeUndefined();
-    } finally {
-      for (const file of candidates) await fs.rm(file, { force: true });
-    }
-  });
+    },
+  );
 });
 
 describe('locateRipgrep', () => {

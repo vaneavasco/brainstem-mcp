@@ -34,7 +34,7 @@ export interface LocateRipgrepOptions {
   platform?: NodeJS.Platform;
   arch?: string;
   /** Resolves the stdout of `<file> --version`; may ignore `timeoutMs`. */
-  probe?: (file: string, timeoutMs: number) => Promise<string>;
+  probe?: (file: string, timeoutMs: number, signal: AbortSignal) => Promise<string>;
   /** The budget for the whole search, default `RIPGREP_PROBE_TIMEOUT_MS`. */
   timeoutMs?: number;
 }
@@ -116,26 +116,29 @@ export async function resolveOnPath(
   return null;
 }
 
-function defaultProbe(file: string, timeoutMs: number): Promise<string> {
+function defaultProbe(file: string, timeoutMs: number, signal: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = execFile(
       file,
       ['--version'],
-      { timeout: timeoutMs, killSignal: 'SIGKILL', windowsHide: true },
+      { timeout: timeoutMs, killSignal: 'SIGKILL', windowsHide: true, signal },
       (err, stdout) => (err ? reject(err) : resolve(String(stdout))),
     );
-    // When the locator gives up on this candidate it destroys the child's hold on the process.
-    abandon.set(file, () => {
-      child.kill('SIGKILL');
-      child.unref();
-      child.stdin?.destroy();
-      child.stdout?.destroy();
-      child.stderr?.destroy();
-    });
+    // The locator aborts when the deadline passes. execFile kills the child; this also lets go of
+    // it, so neither the child nor its pipes can hold the process or the event loop.
+    signal.addEventListener(
+      'abort',
+      () => {
+        child.kill('SIGKILL');
+        child.unref();
+        child.stdin?.destroy();
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      },
+      { once: true },
+    );
   });
 }
-
-const abandon = new Map<string, () => void>();
 
 function failureCode(err: unknown): string {
   if (typeof err !== 'object' || err === null) return 'unknown';
@@ -151,14 +154,15 @@ const TIMED_OUT = Symbol('timed out');
 
 /** The version when `file` runs and answers like ripgrep, else the failure code. */
 async function tryProbe(
-  probe: (file: string, timeoutMs: number) => Promise<string>,
+  probe: (file: string, timeoutMs: number, signal: AbortSignal) => Promise<string>,
   file: string,
   deadline: number,
 ): Promise<{ version: string } | { code: string }> {
   const remaining = Math.max(0, deadline - Date.now());
+  const controller = new AbortController();
   let timer: NodeJS.Timeout | undefined;
   try {
-    const pending = probe(file, remaining);
+    const pending = probe(file, remaining, controller.signal);
     pending.catch(() => {});
     const out = await Promise.race([
       pending,
@@ -167,7 +171,7 @@ async function tryProbe(
       }),
     ]);
     if (out === TIMED_OUT) {
-      abandon.get(file)?.();
+      controller.abort();
       return { code: 'timeout' };
     }
     const match = VERSION_LINE.exec(out);
@@ -176,7 +180,6 @@ async function tryProbe(
     return { code: failureCode(err) };
   } finally {
     clearTimeout(timer);
-    abandon.delete(file);
   }
 }
 
