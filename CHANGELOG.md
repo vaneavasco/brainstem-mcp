@@ -30,6 +30,7 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 - ripgrep is now spawned by absolute path, never by a bare command name (on Windows a bare name is
   looked up in the child's working directory, the vault, before `PATH`).
 - No console window flashes on Windows when ripgrep runs (`windowsHide`).
+- `./brainstem` finds its own folder without the external `dirname`, so a missing Node.js is still reported when `PATH` holds neither (bash 5.3 stopped the launcher on its first line instead).
 
 ### Changed
 
