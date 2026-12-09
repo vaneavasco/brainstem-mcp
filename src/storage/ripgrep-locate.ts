@@ -69,6 +69,18 @@ async function isFile(file: string): Promise<boolean> {
   }
 }
 
+/**
+ * Whether a PATH entry may be searched. On Windows only a fully qualified one: a drive letter and
+ * a separator (`C:\x`, `C:/x`) or a UNC root. A rooted entry without a drive (`\\tools`) passes
+ * `isAbsolute` but means "this drive" to whichever process resolves it, so the file probed and
+ * the file later run (with the vault as working directory) could differ.
+ */
+export function isUsablePathEntry(dir: string, platform: NodeJS.Platform): boolean {
+  if (dir === '') return false;
+  if (platform !== 'win32') return pathPosix.isAbsolute(dir);
+  return /^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/]+[^\\/])/.test(dir);
+}
+
 export async function resolveOnPath(
   command: string,
   env: NodeJS.ProcessEnv,
@@ -89,7 +101,7 @@ export async function resolveOnPath(
     if (win && dir.length >= 2 && dir.startsWith('"') && dir.endsWith('"')) {
       dir = dir.slice(1, -1);
     }
-    if (dir === '' || !mod.isAbsolute(dir)) continue;
+    if (!isUsablePathEntry(dir, platform)) continue;
     const file = mod.join(dir, name);
     if (!(await isFile(file))) continue;
     if (!win) {

@@ -6,6 +6,7 @@ import win32 from 'node:path/win32';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   bundledRipgrepCandidates,
+  isUsablePathEntry,
   locateRipgrep,
   resolveOnPath,
 } from '../../src/storage/ripgrep-locate.ts';
@@ -81,6 +82,33 @@ describe('resolveOnPath', () => {
     const env = { [pathKey]: root };
     expect(await resolveOnPath('rg', env, process.platform)).toBeNull();
     expect(await resolveOnPath('rg', {}, process.platform)).toBeNull();
+  });
+
+  // `platform: 'win32'` is held fixed, so these mean the same on every machine.
+  describe('isUsablePathEntry on Windows: only fully qualified entries', () => {
+    it('accepts a drive letter with either separator, and a UNC root', () => {
+      expect(isUsablePathEntry('C:\\Tools', 'win32')).toBe(true);
+      expect(isUsablePathEntry('d:/tools', 'win32')).toBe(true);
+      expect(isUsablePathEntry('\\\\server\\share\\bin', 'win32')).toBe(true);
+    });
+
+    it('skips a rooted entry without a drive, a drive-relative one, and a relative one', () => {
+      expect(isUsablePathEntry('\\tools', 'win32')).toBe(false);
+      expect(isUsablePathEntry('/tools', 'win32')).toBe(false);
+      expect(isUsablePathEntry('C:tools', 'win32')).toBe(false);
+      expect(isUsablePathEntry('tools', 'win32')).toBe(false);
+      expect(isUsablePathEntry('', 'win32')).toBe(false);
+    });
+
+    it('leaves POSIX as it was: any absolute entry', () => {
+      expect(isUsablePathEntry('/usr/bin', 'linux')).toBe(true);
+      expect(isUsablePathEntry('bin', 'linux')).toBe(false);
+    });
+  });
+
+  it.runIf(process.platform === 'win32')('strips quotes around a PATH entry', async () => {
+    const file = await put(root, 'rg.exe');
+    expect(await resolveOnPath('rg', { Path: `"${root}"` }, 'win32')).toBe(file);
   });
 
   it.runIf(process.platform === 'win32')('reads a Path key spelled in any case', async () => {
