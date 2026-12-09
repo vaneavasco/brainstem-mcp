@@ -629,6 +629,13 @@ describe('search: ripgrep argv construction (mocked spawn, no real rg binary nee
     expect(args.slice(dashdash + 1)).toEqual([path.join(vault.root, 'a.md')]);
   });
 
+  it('starts every search with --no-config, so a ripgrep config file cannot change it', async () => {
+    for (const opts of [{}, { regex: true }, { paths: ['a.md'] }]) {
+      const args = await capturedArgs('x', opts);
+      expect(args[0]).toBe('--no-config');
+    }
+  });
+
   it('always excludes dot-paths and the reserved _brainstem folder, in every mode', async () => {
     for (const opts of [
       {},
@@ -737,6 +744,64 @@ describe.each(regexBackends)('search: regex ($name)', ({ ripgrepPath }) => {
   });
 });
 
+describe.skipIf(TEST_RIPGREP === null)('search: real ripgrep, hostile surroundings', () => {
+  // Symlinks need privileges on Windows, so the config-file test is POSIX only.
+  it.skipIf(process.platform === 'win32')(
+    'ignores RIPGREP_CONFIG_PATH, so a configured --follow cannot leave the vault',
+    async () => {
+      await fs.writeFile(path.join(outside, 'secret.md'), 'needle-outside\n');
+      await fs.symlink(outside, path.join(root, 'link'), 'dir');
+      await fs.writeFile(path.join(root, 'inside.md'), 'needle-inside\n');
+      const config = path.join(outside, 'rg.conf');
+      await fs.writeFile(config, '--follow\n');
+      const saved = process.env.RIPGREP_CONFIG_PATH;
+      process.env.RIPGREP_CONFIG_PATH = config;
+      try {
+        const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: TEST_RIPGREP });
+        const hits = await rgVault.search('needle', {});
+        expect(hits.map((h) => h.text)).toEqual(['needle-inside']);
+      } finally {
+        if (saved === undefined) delete process.env.RIPGREP_CONFIG_PATH;
+        else process.env.RIPGREP_CONFIG_PATH = saved;
+      }
+    },
+  );
+
+  // Root reads anything, and Windows has no mode bits to take away.
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'skips a file it cannot read, as the builtin engine does',
+    async () => {
+      await fs.writeFile(path.join(root, 'good.md'), 'needle-good\n');
+      const locked = path.join(root, 'locked.md');
+      await fs.writeFile(locked, 'needle-locked\n');
+      await fs.chmod(locked, 0o000);
+      try {
+        const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: TEST_RIPGREP });
+        const builtin = await LocalFSAdapter.create(root, { ripgrepPath: null });
+        const viaRg = (await rgVault.search('needle', {})).map((h) => h.path);
+        const viaBuiltin = (await builtin.search('needle', {})).map((h) => h.path);
+        expect(viaBuiltin).toEqual(['good.md']);
+        expect(viaRg).toEqual(viaBuiltin);
+      } finally {
+        await fs.chmod(locked, 0o644);
+      }
+    },
+  );
+
+  it('reports a malformed regex as INVALID_INPUT with ripgrep own explanation', async () => {
+    await fs.writeFile(path.join(root, 'a.md'), 'foo(bar)\n');
+    const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: TEST_RIPGREP });
+    const err = await rgVault
+      .search('foo(', { regex: true })
+      .then(() => null)
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(VaultError);
+    expect((err as VaultError).code).toBe('INVALID_INPUT');
+    expect((err as VaultError).message).toContain('unclosed group');
+    expect((err as VaultError).message).not.toContain(root);
+  });
+});
+
 describe('search: regex — INVALID_INPUT when ripgrep is absent', () => {
   it('names the unsupported construct and says the reduced syntax is why', async () => {
     const builtinVault = await LocalFSAdapter.create(root, { ripgrepPath: null });
@@ -747,7 +812,7 @@ describe('search: regex — INVALID_INPUT when ripgrep is absent', () => {
     expect(err).toBeInstanceOf(VaultError);
     expect((err as VaultError).code).toBe('INVALID_INPUT');
     expect((err as VaultError).message).toContain('not supported');
-    expect((err as VaultError).message).toContain('ripgrep is not installed');
+    expect((err as VaultError).message).toContain('found no usable ripgrep at startup');
   });
 
   it('does not reject the same pattern when ripgrep IS available', async () => {

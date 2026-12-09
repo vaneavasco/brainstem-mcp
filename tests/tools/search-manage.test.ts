@@ -237,7 +237,7 @@ describe('vault_search regex — INVALID_INPUT when ripgrep is absent', () => {
     try {
       const r = await builtinHarness.call('vault_search', { query: '^abc', regex: true });
       expect(r.isError).toBe(true);
-      expect(text(r)).toContain('ripgrep is not installed');
+      expect(text(r)).toContain('found no usable ripgrep at startup');
     } finally {
       await builtinHarness.close();
     }

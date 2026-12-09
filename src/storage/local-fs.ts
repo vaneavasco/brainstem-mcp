@@ -92,7 +92,10 @@ export interface LocalFSOptions {
  *  absolute path or `null` stands as given. */
 async function resolveRipgrepOption(option: string | null | undefined): Promise<string | null> {
   if (option === undefined) return (await locateRipgrep()).location?.path ?? null;
-  if (option === null || path.isAbsolute(option)) return option;
+  if (option === null) return option;
+  // `path.resolve` is a no-op for a fully qualified path; it pins a drive-less rooted one
+  // (`\tools\rg.exe` on Windows) to the server's own drive instead of the child's.
+  if (path.isAbsolute(option)) return path.resolve(option);
   return resolveOnPath(option, process.env, process.platform);
 }
 
@@ -944,9 +947,10 @@ export class LocalFSAdapter implements StorageAdapter {
         if (error instanceof VaultError && error.code === 'INVALID_INPUT') {
           throw new VaultError(
             'INVALID_INPUT',
-            `${error.message} ripgrep is not installed, so only this reduced regex syntax is ` +
-              'available (literals, ., character classes, * + ? {m,n}, alternation, grouping); ' +
-              'install ripgrep for the full syntax.',
+            `${error.message} This server found no usable ripgrep at startup (brainstem_ping → ` +
+              'search says why), so only this reduced regex syntax is available (literals, ., ' +
+              'character classes, * + ? {m,n}, alternation, grouping); with ripgrep the full ' +
+              'syntax is available.',
           );
         }
         throw error;
@@ -1047,6 +1051,9 @@ export class LocalFSAdapter implements StorageAdapter {
   ): Promise<Match[]> {
     if (!this.rg) return [];
     const args = [
+      // First, always: a user's ripgrep config file (RIPGREP_CONFIG_PATH) must not widen the
+      // search past the vault (--follow) or switch on the backtracking engine (--pcre2).
+      '--no-config',
       '--json',
       '--no-messages',
       '--no-ignore',
@@ -1109,7 +1116,14 @@ export class LocalFSAdapter implements StorageAdapter {
         settled = true;
         fn();
       };
-      child.stderr?.resume(); // drain, never surfaced (may contain vault paths)
+      // Drained; only ripgrep's own pattern-parse explanation is ever read from it (bounded), never
+      // surfaced as is: other stderr text may contain vault paths.
+      let stderrText = '';
+      child.stderr?.setEncoding('utf8');
+      child.stderr?.on('data', (chunk: string) => {
+        if (stderrText.length < 4096) stderrText += chunk;
+      });
+      let sawSummary = false;
       const rl = readline.createInterface({ input: child.stdout });
       rl.on('line', (line) => {
         if (killedForLimit || line === '') return;
@@ -1122,6 +1136,7 @@ export class LocalFSAdapter implements StorageAdapter {
         } catch {
           return;
         }
+        if (event.type === 'summary') sawSummary = true;
         if (event.type !== 'match' || !event.data?.path?.text) return;
         const text = (event.data.lines?.text ?? '').replace(/\r?\n$/, '');
         out.push({
@@ -1140,8 +1155,25 @@ export class LocalFSAdapter implements StorageAdapter {
       });
       child.on('close', (exitCode) => {
         finish(() => {
-          if (killedForLimit || exitCode === 0 || exitCode === 1) {
-            resolve(out); // exit 1 == ripgrep found no matches
+          // exit 1 == ripgrep found no matches. Exit 2 WITH a summary record means it ran to the
+          // end but could not read some file (an offline cloud placeholder, a locked file): the
+          // builtin engine skips such a file, so the matches found stand.
+          if (
+            killedForLimit ||
+            exitCode === 0 ||
+            exitCode === 1 ||
+            (exitCode === 2 && sawSummary)
+          ) {
+            resolve(out);
+          } else if (exitCode === 2 && regex && /^rg: regex parse error:/m.test(stderrText)) {
+            // Same class of error the builtin engine raises, so a caller can correct the pattern.
+            const reason = /^error: (.+)$/m.exec(stderrText)?.[1]?.trim();
+            reject(
+              new VaultError(
+                'INVALID_INPUT',
+                `Invalid regular expression${reason ? `: ${reason}` : ''}.`,
+              ),
+            );
           } else {
             reject(new VaultError('IO', 'Search failed.'));
           }
