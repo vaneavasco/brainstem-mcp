@@ -16,6 +16,7 @@
     "bundle:manifest": "node scripts/bundle-manifest.ts",
     "bundle": "node scripts/bundle-pack.ts",
     "vendor:ripgrep": "node scripts/ripgrep-vendor.ts",
+    "test:ripgrep": "vitest run tests/storage/ripgrep-locate.test.ts tests/storage/local-fs-core.test.ts tests/storage/local-fs-nav.test.ts tests/tools/search-manage.test.ts tests/tools/surface.test.ts tests/stdio/stdio-server.test.ts",
     "test:bundle": "npm run bundle:build && vitest run --config vitest.bundle.config.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "biome check .",
