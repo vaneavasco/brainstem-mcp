@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { promises as fs } from 'node:fs';
@@ -19,6 +19,7 @@ import { LocalFSAdapter } from '../../src/storage/local-fs.ts';
 import { RESERVED_DIR, TRASH_DIR } from '../../src/storage/path-policy.ts';
 import type { SearchOpts } from '../../src/storage/types.ts';
 import { VaultError } from '../../src/storage/types.ts';
+import { TEST_RIPGREP } from '../helpers/ripgrep.ts';
 
 // Real `spawn` stays the default implementation (so the real-ripgrep-binary suite below is
 // unaffected); individual tests override it for exactly one call via `mockImplementationOnce`
@@ -28,15 +29,6 @@ vi.mock('node:child_process', async (importOriginal) => {
   return { ...actual, spawn: vi.fn(actual.spawn) };
 });
 const spawnMock = vi.mocked(spawn);
-
-function hasRipgrep(): boolean {
-  try {
-    execFileSync('rg', ['--version'], { stdio: 'ignore' });
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 /** A fake ChildProcess good enough for LocalFSAdapter's ripgrep code path: readline reads
  *  `stdout` to EOF, then `close` fires with the given exit code (1 == "ripgrep found nothing",
@@ -529,9 +521,59 @@ describe('search: the limit ceiling (what vault_links unlinked mentions relies o
   });
 });
 
+describe.skipIf(TEST_RIPGREP === null)('search: how ripgrep is started', () => {
+  /** Runs `body` with PATH led by the folder of the real test binary, so the bare name `rg`
+   *  resolves to it; PATH is restored afterwards. */
+  async function withRgOnPath(body: () => Promise<void>): Promise<void> {
+    const savedPath = process.env.PATH;
+    process.env.PATH = [path.dirname(TEST_RIPGREP as string), savedPath ?? ''].join(path.delimiter);
+    try {
+      await body();
+    } finally {
+      if (savedPath === undefined) delete process.env.PATH;
+      else process.env.PATH = savedPath;
+    }
+  }
+
+  it('spawns it by absolute path with no console window, even when configured by bare name', async () => {
+    await withRgOnPath(async () => {
+      const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: 'rg' });
+      await rgVault.write('a.md', 'needle-42\n');
+      await expect(rgVault.search('needle-42')).resolves.toHaveLength(1);
+      const [command, , options] = spawnMock.mock.calls.at(-1) ?? [];
+      expect(path.isAbsolute(String(command))).toBe(true);
+      expect(options).toMatchObject({ windowsHide: true });
+    });
+  });
+
+  // Windows looks in the current directory before PATH; the vault root is the spawn cwd, so a bare
+  // `rg` would run an rg.exe a vault (or a synced folder) can contain. Linux/macOS cannot show it.
+  it.runIf(process.platform === 'win32')(
+    'never runs an rg.exe that sits in the vault root',
+    async () => {
+      // node.exe exits non-zero on ripgrep's flags: a run of the decoy would reject 'Search failed.'
+      await fs.copyFile(process.execPath, path.join(root, 'rg.exe'));
+      await withRgOnPath(async () => {
+        const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: 'rg' });
+        await rgVault.write('a.md', 'needle-42\n');
+        await expect(rgVault.search('needle-42')).resolves.toHaveLength(1);
+      });
+    },
+  );
+});
+
+describe('search: configuring ripgrep by name', () => {
+  it('resolves an unknown bare name to the builtin engine instead of failing later', async () => {
+    const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: 'no-such-ripgrep-binary' });
+    expect(rgVault.capabilities().nativeSearch).toBe(false);
+  });
+});
+
 describe('search: ripgrep argv construction (mocked spawn, no real rg binary needed)', () => {
   async function capturedArgs(query: string, opts: SearchOpts): Promise<string[]> {
-    const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: 'rg' });
+    const rgVault = await LocalFSAdapter.create(root, {
+      ripgrepPath: path.join(root, 'fake-rg'),
+    });
     let args: string[] = [];
     spawnMock.mockImplementationOnce(((...spawnArgs: unknown[]) => {
       args = spawnArgs[1] as string[];
@@ -611,7 +653,7 @@ describe('search: ripgrep argv construction (mocked spawn, no real rg binary nee
 // available to spawn.
 const regexBackends: { name: string; ripgrepPath: string | null | undefined }[] = [
   { name: 'builtin (JS fallback, ripgrepPath: null)', ripgrepPath: null },
-  ...(hasRipgrep() ? [{ name: 'ripgrep (real binary)', ripgrepPath: undefined }] : []),
+  ...(TEST_RIPGREP !== null ? [{ name: 'ripgrep (real binary)', ripgrepPath: TEST_RIPGREP }] : []),
 ];
 
 describe.each(regexBackends)('search: regex ($name)', ({ ripgrepPath }) => {
@@ -709,8 +751,8 @@ describe('search: regex — INVALID_INPUT when ripgrep is absent', () => {
   });
 
   it('does not reject the same pattern when ripgrep IS available', async () => {
-    if (!hasRipgrep()) return;
-    const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: undefined });
+    if (TEST_RIPGREP === null) return;
+    const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: TEST_RIPGREP });
     await rgVault.write('anchored.md', 'abc\n');
     await expect(rgVault.search('^abc', { regex: true })).resolves.not.toEqual([]);
   });

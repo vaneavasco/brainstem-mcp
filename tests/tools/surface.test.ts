@@ -1,15 +1,6 @@
-import { execFileSync } from 'node:child_process';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { TEST_RIPGREP } from '../helpers/ripgrep.ts';
 import { type Harness, startHarness } from './harness.ts';
-
-function hasRipgrep(): boolean {
-  try {
-    execFileSync('rg', ['--version'], { stdio: 'ignore' });
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 const EXPECTED = [
   'vault_read',
@@ -153,15 +144,18 @@ describe('brainstem_ping search.regexEngine', () => {
     }
   });
 
-  it.skipIf(!hasRipgrep())('reports "ripgrep" when a real binary is available', async () => {
-    const rg = await startHarness(undefined, 'rg');
-    try {
-      const ping = await rg.call('brainstem_ping');
-      expect((ping.structuredContent as { search: { regexEngine: string } }).search).toEqual({
-        regexEngine: 'ripgrep',
-      });
-    } finally {
-      await rg.close();
-    }
-  });
+  it.skipIf(TEST_RIPGREP === null)(
+    'reports "ripgrep" when a real binary is available',
+    async () => {
+      const rg = await startHarness(undefined, TEST_RIPGREP);
+      try {
+        const ping = await rg.call('brainstem_ping');
+        expect((ping.structuredContent as { search: { regexEngine: string } }).search).toEqual({
+          regexEngine: 'ripgrep',
+        });
+      } finally {
+        await rg.close();
+      }
+    },
+  );
 });

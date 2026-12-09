@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   createReadStream,
@@ -42,6 +42,7 @@ import {
   RESERVED_DIR,
   TRASH_DIR,
 } from './path-policy.ts';
+import { locateRipgrep, resolveOnPath } from './ripgrep-locate.ts';
 import { applyTextPatches, unifiedDiff } from './text-diff.ts';
 import {
   type BatchReadResult,
@@ -65,7 +66,6 @@ import {
 } from './types.ts';
 import { assertExpectedHash } from './write-gate.ts';
 
-const execFileAsync = promisify(execFile);
 const strictUtf8 = new TextDecoder('utf-8', { fatal: true });
 /** `fs.realpath.native` (not the JS-implemented `fs.promises.realpath`): on Windows and macOS it
  *  asks the OS for the true on-disk spelling of a path instead of relying on a cached lookup, so
@@ -86,13 +86,14 @@ export interface LocalFSOptions {
   realpathNative?: (absPath: string) => Promise<string>;
 }
 
-async function detectRipgrep(): Promise<string | null> {
-  try {
-    await execFileAsync('rg', ['--version']);
-    return 'rg';
-  } catch {
-    return null;
-  }
+/** ripgrep is only ever started by absolute path: on Windows a bare name is looked up in the
+ *  current directory (the vault root) before PATH, so a vault could carry its own `rg.exe`.
+ *  `undefined` looks for one on PATH, a bare name is resolved against PATH here, and an
+ *  absolute path or `null` stands as given. */
+async function resolveRipgrepOption(option: string | null | undefined): Promise<string | null> {
+  if (option === undefined) return (await locateRipgrep()).location?.path ?? null;
+  if (option === null || path.isAbsolute(option)) return option;
+  return resolveOnPath(option, process.env, process.platform);
 }
 
 /** Flips every letter's case; `null` when `name` has no letter to flip (nothing to compare). */
@@ -314,7 +315,7 @@ export class LocalFSAdapter implements StorageAdapter {
   static async create(rootDir: string, opts: LocalFSOptions = {}): Promise<LocalFSAdapter> {
     await fs.mkdir(rootDir, { recursive: true });
     const root = await fs.realpath(rootDir);
-    const rg = opts.ripgrepPath === undefined ? await detectRipgrep() : opts.ripgrepPath;
+    const rg = await resolveRipgrepOption(opts.ripgrepPath);
     const caseInsensitive = opts.caseInsensitive ?? (await detectCaseInsensitive(root));
     return new LocalFSAdapter(
       root,
@@ -1096,7 +1097,11 @@ export class LocalFSAdapter implements StorageAdapter {
     const rg = this.rg;
     const out: Match[] = [];
     return await new Promise<Match[]>((resolve, reject) => {
-      const child = spawn(rg, args, { cwd: this.root, stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn(rg, args, {
+        cwd: this.root,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
       let killedForLimit = false;
       let settled = false;
       const finish = (fn: () => void): void => {
