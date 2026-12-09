@@ -158,4 +158,34 @@ describe('brainstem_ping search.regexEngine', () => {
       }
     },
   );
+
+  it.skipIf(TEST_RIPGREP === null)('brainstem_ping names the ripgrep in use', async () => {
+    const h = await startHarness(undefined, TEST_RIPGREP, undefined, undefined, false, {
+      ripgrep: { location: { path: 'unused', source: 'bundled', version: '16.0.0' } },
+    });
+    try {
+      const ping = await h.call('brainstem_ping');
+      expect((ping.structuredContent as { search: unknown }).search).toEqual({
+        regexEngine: 'ripgrep',
+        ripgrep: { source: 'bundled', version: '16.0.0' },
+      });
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('brainstem_ping carries the reason a bundled ripgrep was not used', async () => {
+    const h = await startHarness(undefined, null, undefined, undefined, false, {
+      ripgrep: { location: null, bundledError: 'EACCES' },
+    });
+    try {
+      const ping = await h.call('brainstem_ping');
+      expect((ping.structuredContent as { search: unknown }).search).toEqual({
+        regexEngine: 'builtin',
+        bundledRipgrepError: 'EACCES',
+      });
+    } finally {
+      await h.close();
+    }
+  });
 });

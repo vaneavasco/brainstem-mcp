@@ -21,6 +21,7 @@ import {
   realpathOrClosestAncestor,
   resolveLocalStateDir,
 } from './storage/local-state.ts';
+import { locateRipgrep } from './storage/ripgrep-locate.ts';
 import { scanLeftoverJournals } from './storage/transaction.ts';
 import {
   createInstructionsProvider,
@@ -306,10 +307,16 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
     }
   }
 
+  // Once, at boot: a ripgrep shipped next to this entry (the Claude Desktop bundle) first, then PATH.
+  const ripgrep = await locateRipgrep({
+    vendorDir: path.join(import.meta.dirname, '..', 'vendor', 'ripgrep'),
+  });
+
   let runtime: VaultRuntime;
   try {
     runtime = await createLocalRuntime({
       vaultPath: vaultConfig.vaultPath,
+      ripgrepPath: ripgrep.location?.path ?? null,
       settings: vaultConfig.vaultSettings,
       watchPollMs: vaultConfig.watchPollMs,
       stateDir,
@@ -340,10 +347,20 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
   // follow. The same fact reaches the model itself via ripgrepAbsentInstructionsNote below and
   // `brainstem_ping`'s `search.regexEngine`.
   const nativeSearch = runtime.adapter.capabilities().nativeSearch;
-  if (!nativeSearch) {
+  if (ripgrep.bundledError) {
+    logger.warn(
+      { reason: ripgrep.bundledError },
+      'the bundled ripgrep could not be run; trying PATH, then the built-in engine',
+    );
+  }
+  if (ripgrep.location) {
     logger.info(
-      'ripgrep not found on PATH: regex search uses the built-in engine (a subset of the ' +
-        'syntax); installing ripgrep is recommended',
+      { source: ripgrep.location.source, version: ripgrep.location.version },
+      'ripgrep ready',
+    );
+  } else if (!nativeSearch) {
+    logger.info(
+      'ripgrep not available: regex search uses the built-in engine (a subset of the syntax)',
     );
   }
 
@@ -421,6 +438,7 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
         instructions: () => instructions.get().then((text) => `${text}${regexNote}`),
         readOnly: vaultConfig.readOnly,
         configWarnings: vaultConfig.warnings,
+        ripgrep,
         localPeers: () => listOtherLivePeers(stateDir, process.pid).then((peers) => peers.length),
       }),
     { onerror: (error) => onTransportError(error) },

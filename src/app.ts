@@ -7,6 +7,7 @@ import { bearerGate, createRateLimiter, createUnauthLimiter, mountAuth } from '.
 import type { Config } from './config.ts';
 import type { Logger } from './logger.ts';
 import { createVaultServer } from './mcp/factory.ts';
+import type { RipgrepProbe } from './storage/ripgrep-locate.ts';
 import type { RuntimeResolver } from './vault/runtime.ts';
 import { SERVER_INFO } from './version.ts';
 
@@ -54,6 +55,8 @@ export interface AppExtras {
   indexOverBudget?: () => boolean;
   /** Per-connection MCP `instructions`; see `FactoryDeps.instructions`. */
   instructions?: () => Promise<string>;
+  /** The entry point's ripgrep probe; see `FactoryDeps.ripgrep`. */
+  ripgrep?: RipgrepProbe;
 }
 
 export function createApp(
@@ -69,6 +72,7 @@ export function createApp(
         resolveRuntime,
         logger,
         instructions: extras.instructions,
+        ripgrep: extras.ripgrep,
         readOnly: config.readOnly,
       }),
     {
