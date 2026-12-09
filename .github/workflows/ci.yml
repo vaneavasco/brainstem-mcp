@@ -5,6 +5,11 @@ on:
     tags: ['v*']
   pull_request:
 
+# Read-only unless a job below says otherwise (a job-level block replaces this one entirely, so
+# each job that needs more lists everything it needs).
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -117,15 +122,16 @@ jobs:
   # the manifest, packs it into release/, then proves the PACKED file (not just the sources) with
   # the same tests/stdio/** suite the `verify`/`platforms` jobs already ran against the source —
   # see vitest.bundle.config.ts. Runs on every push and PR (the artifact is useful for review even
-  # without a tag); a v* tag additionally attests its build provenance (and `bundle-release` attaches
-  # the bundle to that tag's GitHub release, created as a draft if the human hasn't made one yet —
-  # they publish it), so `gh attestation verify` can tie a downloaded .mcpb back to this exact commit
-  # and workflow run.
+  # without a tag). Its build provenance is attested here, in this job, on every push (a fork's
+  # pull request has no write token); only ATTACHING the bundle to a tag's GitHub release waits for
+  # `bundle-platforms`: `bundle-release` creates the release as a draft if the human hasn't made
+  # one yet, and they publish it. So `gh attestation verify` can tie a downloaded .mcpb back to this
+  # exact commit and workflow run.
   bundle:
     needs: [verify, platforms]
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
     steps:
