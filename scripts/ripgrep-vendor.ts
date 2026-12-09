@@ -161,10 +161,16 @@ function unpack(asset: RipgrepAsset, data: Uint8Array): Map<string, Uint8Array> 
 
 /** tmp file + rename inside the destination folder, so a reader never sees half a file. */
 async function writeAtomic(file: string, bytes: Uint8Array | string, mode?: number): Promise<void> {
-  const tmp = `${file}.${process.pid}.tmp`;
-  await fs.writeFile(tmp, bytes, mode === undefined ? undefined : { mode });
-  if (mode !== undefined) await fs.chmod(tmp, mode);
-  await fs.rename(tmp, file);
+  // Dot-prefixed, so a leftover can never be mistaken for a shipped file.
+  const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.tmp`);
+  try {
+    await fs.writeFile(tmp, bytes, mode === undefined ? undefined : { mode });
+    if (mode !== undefined) await fs.chmod(tmp, mode);
+    await fs.rename(tmp, file);
+  } catch (err) {
+    await fs.rm(tmp, { force: true });
+    throw err;
+  }
 }
 
 export async function vendorRipgrep(opts: VendorRipgrepOptions): Promise<VendoredBinary[]> {

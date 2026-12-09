@@ -10,6 +10,7 @@ const assets: readonly RipgrepAsset[] = [
   { target: 'linux-x64', archive: 'a.tar.gz', sha256: '0'.repeat(64), binary: 'rg' },
 ];
 
+const LICENCES = ['COPYING', 'LICENSE-MIT', 'UNLICENSE'].map((n) => `vendor/ripgrep/${n}`);
 const enc = (s: string) => new TextEncoder().encode(s);
 
 describe('verifyPackedBundle', () => {
@@ -33,10 +34,28 @@ describe('verifyPackedBundle', () => {
     const file = await pack([
       'dist/stdio-main.js',
       'manifest.json',
+      ...LICENCES,
       'vendor/ripgrep/NOTICE.md',
       'vendor/ripgrep/linux-x64/rg',
     ]);
     await expect(verifyPackedBundle(file, assets)).resolves.toBeUndefined();
+  });
+
+  it('requires each licence file and names only the missing one', async () => {
+    const file = await pack([
+      'dist/stdio-main.js',
+      'manifest.json',
+      'vendor/ripgrep/NOTICE.md',
+      'vendor/ripgrep/linux-x64/rg',
+      'vendor/ripgrep/COPYING',
+      'vendor/ripgrep/UNLICENSE',
+    ]);
+    const err = await verifyPackedBundle(file, assets).catch((e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain('vendor/ripgrep/LICENSE-MIT');
+    expect((err as Error).message).not.toContain('COPYING');
+    expect((err as Error).message).not.toContain('UNLICENSE');
+    expect((err as Error).message).not.toContain('NOTICE');
   });
 
   it('names every missing entry', async () => {

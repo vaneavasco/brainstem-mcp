@@ -183,6 +183,17 @@ describe('ripgrep vendor script', () => {
     expect(second.map((r) => r.fetched)).toEqual([false, false]);
   });
 
+  it('removes its temporary file when writing the binary fails', async () => {
+    const { assets, fetchArchive } = fixtures();
+    // A folder where the binary should go: the final rename cannot succeed, after the temporary
+    // file was already written.
+    await fs.mkdir(path.join(dir, 'linux-x64', 'rg'), { recursive: true });
+    await expect(
+      vendorRipgrep({ vendorDir: dir, targets: ['linux-x64'], assets, fetchArchive }),
+    ).rejects.toThrow();
+    expect(await fs.readdir(path.join(dir, 'linux-x64'))).toEqual(['rg']);
+  });
+
   it('leaves out a target that has no pinned binary', async () => {
     expect(hostTarget('linux', 'arm64')).toBe('linux-arm64');
     const { assets, fetchArchive } = fixtures();

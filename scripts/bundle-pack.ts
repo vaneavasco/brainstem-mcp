@@ -13,7 +13,13 @@ import { pathToFileURL } from 'node:url';
 import { unzipSync } from 'fflate';
 import { bundleBuild } from './bundle-build.ts';
 import { writeIcon, writeManifest } from './bundle-manifest.ts';
-import { RIPGREP_ASSETS, type RipgrepAsset, vendorRipgrep } from './ripgrep-vendor.ts';
+import {
+  RIPGREP_ASSETS,
+  RIPGREP_LICENSE_FILES,
+  RIPGREP_VERSION,
+  type RipgrepAsset,
+  vendorRipgrep,
+} from './ripgrep-vendor.ts';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 const bundleDir = path.join(repoRoot, 'bundle');
@@ -30,7 +36,7 @@ own OS user against the vault folder you choose during install. The path policy,
 and optimistic-concurrency checks that protect the vault from the model apply exactly as they
 do everywhere else this server runs (Docker + a tunnel, or \`claude mcp add\`).
 
-Search runs on ripgrep 16.0.0, included in this bundle (\`vendor/ripgrep/\`: the unmodified official
+Search runs on ripgrep ${RIPGREP_VERSION}, included in this bundle (\`vendor/ripgrep/\`: the unmodified official
 binaries for Windows x64, macOS arm64 and x64, Linux x64; see \`vendor/ripgrep/NOTICE.md\`). Where it
 cannot run, the server uses \`rg\` from \`PATH\` if there is one, else its builtin engine (a reduced
 regex syntax) — \`brainstem_ping\`'s \`search\` block says which.
@@ -52,10 +58,16 @@ async function copyVendoredRipgrep(): Promise<void> {
   await vendorRipgrep({ vendorDir: source });
   const target = path.join(bundleDir, 'vendor');
   await fs.rm(target, { recursive: true, force: true });
-  await fs.cp(source, path.join(target, 'ripgrep'), {
-    recursive: true,
-    filter: (src) => !path.basename(src).startsWith('.'),
-  });
+  // An allowlist, not a folder copy: only what the pinned table names is shipped, so a stale
+  // target folder or a leftover temporary file in a local vendor/ never reaches the bundle.
+  const copy = async (rel: string, mode?: number): Promise<void> => {
+    const to = path.join(target, 'ripgrep', rel);
+    await fs.mkdir(path.dirname(to), { recursive: true });
+    await fs.copyFile(path.join(source, rel), to);
+    if (mode !== undefined) await fs.chmod(to, mode);
+  };
+  for (const asset of RIPGREP_ASSETS) await copy(path.join(asset.target, asset.binary), 0o755);
+  for (const rel of ['NOTICE.md', ...RIPGREP_LICENSE_FILES]) await copy(rel);
 }
 
 /**
@@ -78,6 +90,7 @@ export async function verifyPackedBundle(
     'dist/stdio-main.js',
     'manifest.json',
     'vendor/ripgrep/NOTICE.md',
+    ...RIPGREP_LICENSE_FILES.map((f) => `vendor/ripgrep/${f}`),
     ...assets.map((a) => `vendor/ripgrep/${a.target}/${a.binary}`),
   ];
   const missing = required.filter((n) => !names.has(n));
