@@ -55,10 +55,10 @@
   "dependencies": {
     "@date-fns/tz": "^1.5.0",
     "@inquirer/prompts": "8.7.0",
-    "@modelcontextprotocol/core": "2.0.0",
-    "@modelcontextprotocol/express": "2.0.0",
-    "@modelcontextprotocol/node": "2.0.0",
-    "@modelcontextprotocol/server": "2.0.0",
+    "@modelcontextprotocol/core": "2.5.0",
+    "@modelcontextprotocol/express": "2.0.2",
+    "@modelcontextprotocol/node": "2.1.2",
+    "@modelcontextprotocol/server": "2.5.0",
     "chokidar": "^5.0.0",
     "commander": "15.0.0",
     "date-fns": "^4.4.0",
@@ -72,7 +72,7 @@
   "devDependencies": {
     "@anthropic-ai/mcpb": "2.1.2",
     "@biomejs/biome": "^2.5.11",
-    "@modelcontextprotocol/client": "2.0.0",
+    "@modelcontextprotocol/client": "2.5.0",
     "@types/express": "^5.0.6",
     "@types/node": "^24.13.3",
     "@types/picomatch": "^4.0.3",

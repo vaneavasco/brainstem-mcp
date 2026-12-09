@@ -8,6 +8,17 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 
 ## [0.9.0] — 2026-12-09
 
+### Security
+
+- Runtime dependencies moved past their published advisories: `@modelcontextprotocol/server` and
+  `/core` 2.0.0 to 2.5.0, `/node` 2.0.0 to 2.1.2, `/express` 2.0.0 to 2.0.2 (GHSA-jm63-cq47-j5jp,
+  GHSA-46jr-4wx8-v453, GHSA-rvq5-wwqv-78pq, GHSA-f897-62hf-6gxq), `body-parser` 2.3.0 to 2.4.0
+  (GHSA-27r3-jxmh-p828), `proxy-addr` 2.0.7 to 2.0.8 (GHSA-jqcg-44mw-7w3h), `hono` and
+  `@hono/node-server` (GHSA-rmxm-3fg6-px4f, GHSA-jpvv-r467-5p4w), `qs` and `zod`.
+  `npm audit --omit=dev --audit-level=moderate` is clean again. The stdio server now keeps
+  answering the calls already running when its input ends, as before, since the newer SDK's
+  stdio transport would have dropped them.
+
 ### Added
 
 - **The Claude Desktop bundle carries ripgrep 16.0.0** (unmodified official release assets for

@@ -1,8 +1,9 @@
 import { promises as fs, constants as fsConstants } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { pathToFileURL } from 'node:url';
-import { serveStdio } from '@modelcontextprotocol/server/stdio';
+import { StdioServerTransport, serveStdio } from '@modelcontextprotocol/server/stdio';
 import { type VaultPathContext, validateVaultPath } from './cli/vault-path.ts';
 import { ConfigError, loadVaultConfig } from './config.ts';
 import { createLogger, type Logger } from './logger.ts';
@@ -432,6 +433,13 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
 
   // Declared before the server so the transport's own error report can end the process too.
   let onTransportError: (error: Error) => void = () => {};
+  // Since the SDK's 2.3 the stdio transport closes itself the moment its input ends and aborts
+  // the calls still running (a client was expected to keep stdin open until it had read its
+  // answers). This server answers them first (`shutdown` below), so the transport reads from a
+  // pass-through that is never ended: the end of the real stdin is seen by `shutdown`, which
+  // closes the transport once the calls have finished and been written out.
+  const transportInput = new PassThrough();
+  process.stdin.pipe(transportInput, { end: false });
   const handle = serveStdio(
     (ctx) =>
       createVaultServer(ctx, {
@@ -443,7 +451,10 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
         ripgrep,
         localPeers: () => listOtherLivePeers(stateDir, process.pid).then((peers) => peers.length),
       }),
-    { onerror: (error) => onTransportError(error) },
+    {
+      onerror: (error) => onTransportError(error),
+      transport: new StdioServerTransport(transportInput, process.stdout),
+    },
   );
 
   // 'transport-error', 'stdin-close' and 'stdout-error' are exactly the signs (see onTransportError
