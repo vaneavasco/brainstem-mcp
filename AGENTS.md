@@ -43,7 +43,8 @@ scripts/              ripgrep-vendor.ts (pinned ripgrep release assets + `npm ru
 vendor/                gitignored output of `npm run vendor:ripgrep`: vendor/ripgrep/<platform>-<arch>/rg[.exe];
                       the stdio entry and the bundle both look in vendor/ripgrep next to the entry's folder
 bundle/, release/     gitignored output of `npm run bundle`: bundle/ is the unpacked extension
-                      (dist/stdio-main.js + manifest.json + icon + LICENSE/README excerpt),
+                      (dist/stdio-main.js + manifest.json + icon + LICENSE/README excerpt +
+                      vendor/ripgrep/: the four binaries, NOTICE.md and the licence files),
                       release/ the packed .mcpb files and SHA256SUMS
 ```
 
@@ -63,11 +64,11 @@ npm run docker:smoke        # end-to-end against the Docker image (needs Docker)
 npm run mcp:call -- --list  # authenticate headlessly and call tools on a running instance
 npm run bundle:build        # esbuild src/stdio-main.ts -> bundle/dist/stdio-main.js (one file)
 npm run bundle:manifest     # generate bundle/manifest.json + icon.png from package.json + the tool registry
-npm run bundle              # build + manifest + LICENSE/README + `mcpb validate`/`pack` -> release/*.mcpb, SHA256SUMS
+npm run bundle              # fetch ripgrep (vendor/, skipped when up to date) + build + manifest + LICENSE/README + `mcpb validate`/`pack` -> release/*.mcpb, SHA256SUMS
 npm run test:bundle         # bundle:build + tests/stdio/** run against the BUNDLED file (vitest.bundle.config.ts)
 ```
 
-CI (`.github/workflows/ci.yml`) runs typecheck, lint, tests, the 40,000-note scale run, `npm audit --omit=dev --audit-level=moderate`, build, the Docker smoke, the Claude Desktop bundle (build + `test:bundle` with `BRAINSTEM_EXPECT_BUNDLED_RIPGREP=1`, uploaded as an artifact; the packed `.mcpb` is then unpacked and its stdio suite run on Linux, macOS and Windows; attested and attached to the release on a tag only after those pass), then publishes images. `npm test` runs on all three systems twice over: as the machine comes (no ripgrep: the fallback path) and, after vendoring the host binary, `npm run test:ripgrep` with `BRAINSTEM_REQUIRE_RIPGREP=1`; the Linux `verify` job runs the whole suite with the vendored binary. A change is not done until CI is green.
+CI (`.github/workflows/ci.yml`) runs typecheck, lint, tests, the 40,000-note scale run, `npm audit --omit=dev --audit-level=moderate`, build, the Docker smoke, the Claude Desktop bundle (build + `test:bundle` with `BRAINSTEM_EXPECT_BUNDLED_RIPGREP=1`, uploaded as an artifact and attested there, in the `bundle` job; the packed `.mcpb` is then unpacked and its stdio suite run on Linux, macOS and Windows, and it is attached to the release on a tag only after those pass), then publishes images. `npm test` runs on all three systems twice over: as the machine comes (no ripgrep: the fallback path) and, after vendoring the host binary, `npm run test:ripgrep` with `BRAINSTEM_REQUIRE_RIPGREP=1`; the Linux `verify` job runs the whole suite with the vendored binary. A change is not done until CI is green.
 
 ## Conventions that will bite you
 
@@ -92,7 +93,7 @@ CI (`.github/workflows/ci.yml`) runs typecheck, lint, tests, the 40,000-note sca
 - OAuth tokens are stored **only as SHA-256 hashes**; the store is safe to sync.
 - No client is trusted silently: every new client passes the consent page, gated by the owner secret (constant-time compare, 5 failures ⇒ 15-minute lockout).
 - Client ID Metadata Documents are fetched only from the allowlist (`CIMD_ALLOWED_HOSTS`, default `claude.ai,claude.com`) through the pinned, redirect-free, size- and time-capped fetch in `src/auth/as/net.ts`. Do not "simplify" it with plain `fetch`.
-- ripgrep is spawned by absolute path only, never a bare command name: on Windows a bare name is looked up in the child's working directory (the vault) before `PATH`, so a file called `rg.exe` in the vault could be run instead.
+- The server spawns ripgrep by absolute path only, never a bare command name: on Windows a bare name is looked up in the child's working directory (the vault) before `PATH`, so a file called `rg.exe` in the vault could be run instead. (`./brainstem doctor`, `src/cli/commands/doctor.ts`, still asks the host for `rg --version` by name, from the repository folder, never with a vault as working directory.) ripgrep is always started with `--no-config`, so a user's ripgrep config file cannot widen a search past the vault (for example `--follow`) or switch the regex engine.
 - The bundled ripgrep binaries are the unmodified official release assets, with the archive SHA-256 pinned in `scripts/ripgrep-vendor.ts` and checked before anything is unpacked.
 - `/mcp` order is fixed: unauthenticated limiter → bearer shape gate → main limiter → handler.
 - Consent page: `Referrer-Policy: same-origin` (a `no-referrer` policy makes the form POST arrive with `Origin: null`) and a per-request CSP `form-action` that includes the client's redirect origin (Chrome enforces `form-action` on the post-submit redirect). Both were found by real-browser testing; keep them.
@@ -115,7 +116,7 @@ Nothing bumps the version for you. Images are published for every commit on main
 
 `tests/release/version-consistency.test.ts` fails on a half-made release. A running server reports `X.Y.Z+<commit>` (`brainstem_ping`, `/health`), so what is deployed can always be told from what is released.
 
-**Moving to a newer ripgrep:** change `RIPGREP_VERSION` and the four archive names and hashes in `scripts/ripgrep-vendor.ts` together (download each asset, hash it, compare with the `.sha256` published next to it on the release page), update the pinned-table test `tests/scripts/ripgrep-vendor.test.ts`, and release.
+**Moving to a newer ripgrep:** change `RIPGREP_VERSION` and the four archive names and hashes in `scripts/ripgrep-vendor.ts` together (download each asset, hash it, compare with the `.sha256` published next to it on the release page), update the pinned-table test `tests/scripts/ripgrep-vendor.test.ts`, and release. The version is also written out by hand in `README.md` (the ripgrep paragraph, the benchmark table header, the "ripgrep is included" paragraph and the `vendor:ripgrep` line under *For developers*) and `SECURITY.md` (*Bundled ripgrep*); `CHANGELOG.md` entries are history and stay as they were. The bundle's own README text in `scripts/bundle-pack.ts` is derived from `RIPGREP_VERSION`.
 
 ## When you finish
 

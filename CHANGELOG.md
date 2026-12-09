@@ -31,12 +31,19 @@ All notable changes to brainstem-mcp are recorded here. The format follows
   looked up in the child's working directory, the vault, before `PATH`).
 - No console window flashes on Windows when ripgrep runs (`windowsHide`).
 - `./brainstem` finds its own folder without the external `dirname`, so a missing Node.js is still reported when `PATH` holds neither (bash 5.3 stopped the launcher on its first line instead).
+- The ripgrep check at start has one deadline of 10 seconds for the whole of it, not 10 seconds per candidate: a bundled binary that hangs can no longer hold the server's start for 20 seconds or more, and a candidate that ignores the first stop signal is abandoned instead of waited for.
+- ripgrep is always started with `--no-config`: a user's `RIPGREP_CONFIG_PATH` file (for example one with `--follow`, which reads through symlinks out of the vault, or `--pcre2`) can no longer change a search.
+- A file ripgrep cannot read (a cloud-sync placeholder that is offline, a file another program holds locked) no longer fails the whole search: the other matches are returned, as the builtin engine does.
+- A malformed regular expression is reported as `INVALID_INPUT` with ripgrep's own explanation, as the builtin engine does, instead of `Search failed.`; the builtin engine's message no longer tells extension users to install ripgrep.
+- On Windows a `PATH` entry without a drive (`\tools`) is no longer searched for ripgrep: only a drive letter or a UNC root qualifies.
+- The bundle is assembled from the pinned ripgrep files only, and a packed bundle without the three licence files is refused.
 
 ### Changed
 
 - CI runs the ripgrep suites and the packed bundle on Linux, macOS and Windows; the stdio suite is
   run against the unpacked `.mcpb` on each, and the release attaches the bundle only after that
   passes. The Docker image is unchanged.
+- CI jobs run with read-only repository permissions unless they publish; the Docker build context leaves out `vendor/`, `bundle/` and `release/`.
 
 ## [0.8.0] — 2026-09-22
 

@@ -624,6 +624,11 @@ CI cannot show what Claude Desktop itself does when it unpacks a downloaded bund
 - [ ] **Windows 11:** install in Claude Desktop, pick a vault, ask "run brainstem_ping". Expected: `search.regexEngine: "ripgrep"`, `search.ripgrep: { source: "bundled", version: "16.0.0" }`, no `bundledRipgrepError`. Run two searches: no console window flashes, no antivirus prompt.
 - [ ] **macOS on Apple Silicon:** the same, and note whether any system dialog about `rg` appears, at install, at start or at the first search.
 - [ ] **Decide from the Mac result.** Clean → merge and release. A dialog, or `bundledRipgrepError` set → remove the two `darwin-*` rows from `RIPGREP_ASSETS` (and from the pinned-table test and the texts), so macOS stays on today's behaviour with no dialog, and release; signing and notarising a Mac binary is then a separate decision with its own cost.
+- [ ] **Time to ready:** the `ms` in the `ripgrep ready` log line on the first start after install (a cold start on Windows is where antivirus scanning would show).
+- [ ] **A cloud file that is online-only, while offline:** a vault holding one; a search must still return its other hits.
+- [ ] **CRLF:** a note with `\r\n` line endings, searched with a `$` pattern (regex mode); record what each engine returns.
+- [ ] **macOS quarantine:** `xattr -l` on the unpacked `rg`, to record whether a quarantine attribute is present.
+- [ ] **Windows with Smart App Control on,** if any colleague has one: does the bundled `rg.exe` run?
 - [ ] **Record the result** in the ADR 0008 addendum.
 
 An organisation that restricts Desktop extensions to an allowlist disables bundles installed from a file; that has to be settled first and is independent of this change.

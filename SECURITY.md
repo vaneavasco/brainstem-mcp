@@ -42,7 +42,8 @@ in the bundle). The SHA-256 of each archive is pinned in
 `scripts/ripgrep-vendor.ts` and checked before anything is unpacked; the build
 fails if it differs. The binary runs as the user who runs Claude Desktop, with
 the vault folder as its working directory and only the vault folder as its
-search path, and is always started by absolute path. A ripgrep release that fixes
+search path, and is always started by absolute path and with `--no-config`, so a ripgrep
+config file of the user cannot widen the search or change its regex engine. A ripgrep release that fixes
 a security issue means a new brainstem-mcp release: the bundled copy does not
 update itself.
 
