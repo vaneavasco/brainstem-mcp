@@ -308,9 +308,11 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
   }
 
   // Once, at boot: a ripgrep shipped next to this entry (the Claude Desktop bundle) first, then PATH.
+  const probeStarted = Date.now();
   const ripgrep = await locateRipgrep({
     vendorDir: path.join(import.meta.dirname, '..', 'vendor', 'ripgrep'),
   });
+  const ripgrepMs = Date.now() - probeStarted;
 
   let runtime: VaultRuntime;
   try {
@@ -341,7 +343,7 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
     return fail(error instanceof Error ? error.message : String(error));
   }
 
-  // Detected once at adapter creation (src/storage/local-fs.ts's detectRipgrep); ripgrep is
+  // Located once at boot (src/storage/ripgrep-locate.ts) and handed to the adapter; ripgrep is
   // recommended, not required — regex search still works either way (see safe-regex.ts) — so
   // this is one info line, not a warning, said exactly once regardless of how many connections
   // follow. The same fact reaches the model itself via ripgrepAbsentInstructionsNote below and
@@ -349,13 +351,13 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
   const nativeSearch = runtime.adapter.capabilities().nativeSearch;
   if (ripgrep.bundledError) {
     logger.warn(
-      { reason: ripgrep.bundledError },
+      { reason: ripgrep.bundledError, ms: ripgrepMs },
       'the bundled ripgrep could not be run; trying PATH, then the built-in engine',
     );
   }
   if (ripgrep.location) {
     logger.info(
-      { source: ripgrep.location.source, version: ripgrep.location.version },
+      { source: ripgrep.location.source, version: ripgrep.location.version, ms: ripgrepMs },
       'ripgrep ready',
     );
   } else if (!nativeSearch) {

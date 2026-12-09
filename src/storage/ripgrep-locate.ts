@@ -9,6 +9,11 @@ import pathWin32 from 'node:path/win32';
  * `rg` on PATH. Every candidate is run once (`--version`) before it is trusted. The module
  * never throws and never logs; the failure code of a bundled binary that exists but cannot run
  * is returned (`bundledError`, a short code, never a path) for the caller to report.
+ *
+ * The whole search shares ONE deadline (`RIPGREP_PROBE_TIMEOUT_MS`): the locator races each probe
+ * against its own timer and never waits for a child to exit. A bundled binary that uses up the
+ * whole budget therefore means no `PATH` probe and the builtin engine; startup is never held
+ * longer than the budget, whatever a candidate does with SIGTERM.
  */
 
 export type RipgrepSource = 'bundled' | 'path';
@@ -28,8 +33,10 @@ export interface LocateRipgrepOptions {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   arch?: string;
-  /** Resolves the stdout of `<file> --version`. */
-  probe?: (file: string) => Promise<string>;
+  /** Resolves the stdout of `<file> --version`; may ignore `timeoutMs`. */
+  probe?: (file: string, timeoutMs: number) => Promise<string>;
+  /** The budget for the whole search, default `RIPGREP_PROBE_TIMEOUT_MS`. */
+  timeoutMs?: number;
 }
 
 export const RIPGREP_PROBE_TIMEOUT_MS = 10_000;
@@ -97,16 +104,26 @@ export async function resolveOnPath(
   return null;
 }
 
-function defaultProbe(file: string): Promise<string> {
+function defaultProbe(file: string, timeoutMs: number): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(
+    const child = execFile(
       file,
       ['--version'],
-      { timeout: RIPGREP_PROBE_TIMEOUT_MS, windowsHide: true },
+      { timeout: timeoutMs, killSignal: 'SIGKILL', windowsHide: true },
       (err, stdout) => (err ? reject(err) : resolve(String(stdout))),
     );
+    // When the locator gives up on this candidate it destroys the child's hold on the process.
+    abandon.set(file, () => {
+      child.kill('SIGKILL');
+      child.unref();
+      child.stdin?.destroy();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    });
   });
 }
+
+const abandon = new Map<string, () => void>();
 
 function failureCode(err: unknown): string {
   if (typeof err !== 'object' || err === null) return 'unknown';
@@ -118,16 +135,36 @@ function failureCode(err: unknown): string {
   return 'unknown';
 }
 
+const TIMED_OUT = Symbol('timed out');
+
 /** The version when `file` runs and answers like ripgrep, else the failure code. */
 async function tryProbe(
-  probe: (file: string) => Promise<string>,
+  probe: (file: string, timeoutMs: number) => Promise<string>,
   file: string,
+  deadline: number,
 ): Promise<{ version: string } | { code: string }> {
+  const remaining = Math.max(0, deadline - Date.now());
+  let timer: NodeJS.Timeout | undefined;
   try {
-    const match = VERSION_LINE.exec(await probe(file));
+    const pending = probe(file, remaining);
+    pending.catch(() => {});
+    const out = await Promise.race([
+      pending,
+      new Promise<typeof TIMED_OUT>((resolve) => {
+        timer = setTimeout(() => resolve(TIMED_OUT), remaining);
+      }),
+    ]);
+    if (out === TIMED_OUT) {
+      abandon.get(file)?.();
+      return { code: 'timeout' };
+    }
+    const match = VERSION_LINE.exec(out);
     return match?.[1] ? { version: match[1] } : { code: 'unexpected-output' };
   } catch (err) {
     return { code: failureCode(err) };
+  } finally {
+    clearTimeout(timer);
+    abandon.delete(file);
   }
 }
 
@@ -145,6 +182,7 @@ export async function locateRipgrep(opts: LocateRipgrepOptions = {}): Promise<Ri
   const platform = opts.platform ?? process.platform;
   const arch = opts.arch ?? process.arch;
   const probe = opts.probe ?? defaultProbe;
+  const deadline = Date.now() + (opts.timeoutMs ?? RIPGREP_PROBE_TIMEOUT_MS);
   let bundledError: string | undefined;
   const result = (location: RipgrepLocation | null): RipgrepProbe =>
     bundledError === undefined ? { location } : { location, bundledError };
@@ -154,16 +192,20 @@ export async function locateRipgrep(opts: LocateRipgrepOptions = {}): Promise<Ri
       for (const candidate of bundledRipgrepCandidates(opts.vendorDir, platform, arch)) {
         if (!(await isFile(candidate))) continue;
         if (platform !== 'win32') await restoreExecuteBit(candidate);
-        const res = await tryProbe(probe, candidate);
+        const res = await tryProbe(probe, candidate, deadline);
         if ('version' in res) {
+          // A result has a bundled location or a bundled error, never both.
+          bundledError = undefined;
           return result({ path: candidate, source: 'bundled', version: res.version });
         }
         bundledError ??= res.code;
+        // The budget is spent (a timeout is the only way a probe uses it up): try nothing more.
+        if (res.code === 'timeout' || Date.now() >= deadline) return result(null);
       }
     }
     const onPath = await resolveOnPath('rg', env, platform);
     if (onPath !== null) {
-      const res = await tryProbe(probe, onPath);
+      const res = await tryProbe(probe, onPath, deadline);
       if ('version' in res) return result({ path: onPath, source: 'path', version: res.version });
     }
   } catch {

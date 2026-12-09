@@ -89,6 +89,102 @@ describe('resolveOnPath', () => {
   });
 });
 
+describe('locateRipgrep deadline and results', () => {
+  const candidateDir = () => path.join(root, 'vendor', `${process.platform}-${process.arch}`);
+
+  it('one deadline covers every candidate', async () => {
+    await put(candidateDir(), exe);
+    const onPath = await put(path.join(root, 'bin'), exe);
+    const calls: string[] = [];
+    const started = Date.now();
+    const res = await locateRipgrep({
+      vendorDir: path.join(root, 'vendor'),
+      env: { PATH: path.dirname(onPath), Path: path.dirname(onPath) },
+      timeoutMs: 100,
+      probe: (file) => {
+        calls.push(file);
+        return new Promise<string>(() => {});
+      },
+    });
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(res).toEqual({ location: null, bundledError: 'timeout' });
+    expect(calls).toHaveLength(1);
+  });
+
+  // SIGTERM handling is not portable: on Windows the signal terminates the process at once.
+  it.skipIf(process.platform === 'win32')(
+    'a candidate that ignores SIGTERM cannot hold the probe',
+    async () => {
+      const file = await put(
+        candidateDir(),
+        'rg',
+        `#!${process.execPath}\nprocess.on('SIGTERM', () => {});\nsetInterval(() => {}, 1000);\n`,
+      );
+      const started = Date.now();
+      const res = await locateRipgrep({
+        vendorDir: path.join(root, 'vendor'),
+        env: { PATH: '', Path: '' },
+        timeoutMs: 300,
+      });
+      try {
+        expect(Date.now() - started).toBeLessThan(2000);
+        expect(res.location).toBeNull();
+        expect(res.bundledError).toBe('timeout');
+      } finally {
+        // The fake dies on SIGKILL only; make sure nothing outlives the test.
+        const { execFileSync } = await import('node:child_process');
+        try {
+          execFileSync('pkill', ['-KILL', '-f', file]);
+        } catch {
+          // already gone
+        }
+      }
+    },
+  );
+
+  it('a PATH hit whose probe fails gives no location and no bundledError', async () => {
+    const onPath = await put(path.join(root, 'bin'), exe);
+    const res = await locateRipgrep({
+      env: { PATH: path.dirname(onPath), Path: path.dirname(onPath) },
+      probe: async () => {
+        throw new Error('x');
+      },
+    });
+    expect(res).toEqual({ location: null });
+  });
+
+  it('a later bundled candidate that works clears the earlier one error', async () => {
+    const vendorDir = path.join(root, 'vendor');
+    // Written at the exact names the locator derives, so this holds on every host. On a POSIX
+    // machine win32.join turns the whole path into one backslash-separated relative name, so the
+    // files land in the working directory under a unique (temp-folder derived) name and are
+    // removed in `finally`.
+    const candidates = bundledRipgrepCandidates(vendorDir, 'win32', 'arm64');
+    const [first, second] = candidates;
+    try {
+      for (const file of candidates) {
+        await fs.mkdir(path.dirname(file), { recursive: true });
+        await fs.writeFile(file, 'x');
+      }
+      const res = await locateRipgrep({
+        vendorDir,
+        platform: 'win32',
+        arch: 'arm64',
+        env: { PATH: '' },
+        probe: async (file) => {
+          if (file === first) throw Object.assign(new Error('x'), { code: 'EACCES' });
+          return ok();
+        },
+      });
+      expect(res.location?.source).toBe('bundled');
+      expect(res.location?.path).toBe(second);
+      expect(res.bundledError).toBeUndefined();
+    } finally {
+      for (const file of candidates) await fs.rm(file, { force: true });
+    }
+  });
+});
+
 describe('locateRipgrep', () => {
   const candidateDir = () => path.join(root, 'vendor', `${process.platform}-${process.arch}`);
 

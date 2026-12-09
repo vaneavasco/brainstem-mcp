@@ -100,7 +100,9 @@ async function main(): Promise<void> {
   const stateDir = config.stateDir ?? path.join(config.storage.vaultPath, '_brainstem');
 
   // Once, at boot: PATH only (the HTTP server runs in Docker, which ships its own ripgrep).
+  const probeStarted = Date.now();
   const ripgrep = await locateRipgrep();
+  const ripgrepMs = Date.now() - probeStarted;
 
   const runtime = await createLocalRuntime({
     vaultPath: config.storage.vaultPath,
@@ -137,7 +139,7 @@ async function main(): Promise<void> {
   const nativeSearch = runtime.adapter.capabilities().nativeSearch;
   if (ripgrep.location) {
     logger.info(
-      { source: ripgrep.location.source, version: ripgrep.location.version },
+      { source: ripgrep.location.source, version: ripgrep.location.version, ms: ripgrepMs },
       'ripgrep ready',
     );
   } else if (!nativeSearch) {
