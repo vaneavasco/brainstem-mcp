@@ -35,3 +35,18 @@ ADR 0005 made this a single-user server reached over HTTP through a tunnel, with
 ## Amendment (2026-09-21, phase 4 implementation)
 
 The index cache promised above ("becomes worth building... deliberately excludes the vault as a location and SQLite as a dependency") is `src/storage/local-cache.ts`: a third machine-local folder, next to but separate from `stateDir` (own env var `BRAINSTEM_CACHE_HOME`, own OS-default cache directory, same `vaultKey` hashing exported from `local-state.ts` and reused rather than duplicated). It differs from the state folder in one deliberate way: a cache that cannot be created or written is never fatal — the server logs one warning line and runs without it, since (unlike the transaction journal) nothing it holds is load-bearing. `FrontmatterIndex.fill` takes the loaded cache as a hint: an entry is upserted without a disk read only when the current boot's own listing shows the same size and modified time the cache recorded; everything else — changed, new, or absent from the cache — is read exactly as before. `createLocalRuntime`'s `indexCache` option keeps the runtime itself free of path or environment logic. Measured on the 40,000-note scale vault: a cold deferred boot to "index ready" is ~19.7 s, a warm one ~3.5 s (about 5.6x faster, a cache file of ~75 MiB); see the plan's Phase 4 for the fuller numbers and the assertions built from them.
+
+## Addendum (2026-12-09, bundled ripgrep)
+
+September's plan left ripgrep out of the bundle ("a later, measured decision"). It is now measured (37,707-note vault, p50: literal search with hits 919-984 ms builtin against 11-13 ms ripgrep; a search matching nothing 4,703 ms against 60 ms) and decided, in `docs/plans/2026-12-09-bundled-ripgrep.md`:
+
+1. **Source.** The official release assets of `BurntSushi/ripgrep` 16.0.0 (MIT or Unlicense), unmodified; archive SHA-256 pinned in `scripts/ripgrep-vendor.ts` and checked before unpacking, not fetched at build time.
+2. **Layout.** `vendor/ripgrep/<platform>-<arch>/rg[.exe]`, the same relative path in a checkout (gitignored) and in the bundle, found from the entry file with `path.join(import.meta.dirname, '..', 'vendor', 'ripgrep')`.
+3. **Probe order at startup, once:** bundled binary, then `rg` on `PATH`, then the builtin engine; a candidate counts only if `--version` prints `ripgrep <x.y.z>` within 10 seconds; the probe never throws.
+4. **Absolute paths only**: on Windows a bare name is looked up in the child's working directory (the vault) first.
+5. **No console window on Windows** (`windowsHide: true`).
+6. **Observable:** `brainstem_ping` `search.ripgrep` (`source`, `version`) and `search.bundledRipgrepError` (a short code, never a path).
+7. **Other platforms** (Linux arm64, anything else): no bundled binary, so `PATH` or the builtin engine. Windows on ARM tries `win32-arm64` (not shipped), then `win32-x64` under emulation.
+8. **Docker image:** unchanged, it keeps Debian's ripgrep from `PATH`.
+
+**Acceptance is pending and gates the merge** (plan Task 8, run by the owner on real machines). It installs the packed `.mcpb` in Claude Desktop on Windows 11 and on a Mac and checks `brainstem_ping`: `search.regexEngine: "ripgrep"`, `search.ripgrep.source: "bundled"`, version 16.0.0, no `bundledRipgrepError`, and no macOS security dialog. CI cannot show two things: what Claude Desktop does when it unpacks a downloaded bundle, and what macOS does with an unsigned downloaded binary (September's reason for deferring, "Gatekeeper would refuse it", was an assumption nobody had tested). The decision already taken for a bad outcome on macOS: the two `darwin-*` rows are removed from the pinned table and Mac users stay on the builtin engine, as today.

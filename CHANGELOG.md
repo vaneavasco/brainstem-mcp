@@ -6,6 +6,35 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **The Claude Desktop bundle carries ripgrep 16.0.0** (unmodified official release assets for
+  Windows x64, macOS Apple silicon and Intel, Linux x64; licence files and a `NOTICE.md` packed
+  with them), so `vault_search` has the full regex syntax and answers in tens of milliseconds
+  with nothing to install. On a 37,707-note vault (2026-12-09, p50): literal search with hits
+  919-984 ms to 11-13 ms, a search matching nothing 4,703 ms to 60 ms. The packed bundle grows
+  from about 0.43 MB to about 7.8 MB. The server looks for ripgrep once at start: bundled, then
+  `rg` on `PATH`, then the builtin engine; a candidate must answer `--version` within 10 seconds.
+- `brainstem_ping` gains `search.ripgrep` (`source`: `bundled` or `path`, and `version`) when
+  ripgrep is in use, and `search.bundledRipgrepError` (a short code, never a path) when a bundled
+  binary exists for the platform but could not be run.
+- `npm run vendor:ripgrep` (`-- --host` for this machine only) fetches the pinned release into the
+  gitignored `vendor/ripgrep/`, checking each archive's SHA-256 before unpacking; a checkout that
+  has run it reports `search.ripgrep.source: "bundled"` too. `npm run test:ripgrep` runs the
+  ripgrep-relevant tests.
+
+### Fixed
+
+- ripgrep is now spawned by absolute path, never by a bare command name (on Windows a bare name is
+  looked up in the child's working directory, the vault, before `PATH`).
+- No console window flashes on Windows when ripgrep runs (`windowsHide`).
+
+### Changed
+
+- CI runs the ripgrep suites and the packed bundle on Linux, macOS and Windows; the stdio suite is
+  run against the unpacked `.mcpb` on each, and the release attaches the bundle only after that
+  passes. The Docker image is unchanged.
+
 ## [0.8.0] — 2026-09-22
 
 For colleagues who install the bundle on a folder and don't know Obsidian: a plain-words tour and

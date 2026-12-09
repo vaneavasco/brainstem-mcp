@@ -32,6 +32,20 @@ Out of scope: vulnerabilities in Docker, cloudflared, Node.js or Claude itself
 (report those upstream), and attacks that require the owner secret or the
 host machine.
 
+## Bundled ripgrep
+
+The Claude Desktop bundle contains a third-party executable: ripgrep 16.0.0
+(`vendor/ripgrep/<platform>-<arch>/rg`, four platforms), used by `vault_search`.
+It is the unmodified official release asset from the `BurntSushi/ripgrep`
+GitHub releases (MIT or Unlicense; the licence files and a `NOTICE.md` travel
+in the bundle). The SHA-256 of each archive is pinned in
+`scripts/ripgrep-vendor.ts` and checked before anything is unpacked; the build
+fails if it differs. The binary runs as the user who runs Claude Desktop, with
+the vault folder as its working directory and only the vault folder as its
+search path, and is always started by absolute path. A ripgrep release that fixes
+a security issue means a new brainstem-mcp release: the bundled copy does not
+update itself.
+
 ## Design notes for reviewers
 
 `README.md` → *Security model* summarises the guarantees; the binding design is

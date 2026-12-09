@@ -25,7 +25,7 @@ src/auth/store/       FileTokenStore (JSON, atomic writes, mtime reload)
 src/auth/mount.ts     rate limiters, bearer gate, router mounting
 src/mcp/factory.ts    McpServer per request; instructions; brainstem_ping, brainstem_guide
 src/tools/            the 30 vault_* tools (read/write/search/manage/daily/canvas/analytics/graph/query/tx/template)
-src/storage/          LocalFSAdapter, path policy (reserved `_brainstem/`), frontmatter, limits, write-gate, transaction,
+src/storage/          LocalFSAdapter, ripgrep-locate.ts (finds a runnable ripgrep: bundled, then PATH, else builtin), path policy (reserved `_brainstem/`), frontmatter, limits, write-gate, transaction,
                       local-state (stdio's machine-local state folder), local-peers (instances/<pid>.json, localPeers),
                       local-cache (stdio's machine-local frontmatter-index cache)
 src/vault/            runtime, frontmatter index, note-parse, graph, link-rewrite, query, sections, templates,
@@ -36,9 +36,12 @@ src/vault/safe-regex.ts  the linear-time engine both vault_query's `regex` op an
                       JS fallback build on (compileSafeSearch: unanchored, a required-literal
                       prefilter, cannotMatch) — see the module's own doc comment for the syntax
 tests/                mirrors src/; tests/tools/harness.ts boots a real server + MCP client
-scripts/              docker-smoke.sh, mcp-call.ts (headless OAuth + tool calls),
+scripts/              ripgrep-vendor.ts (pinned ripgrep release assets + `npm run vendor:ripgrep`),
+                      docker-smoke.sh, mcp-call.ts (headless OAuth + tool calls),
                       bundle-build.ts/bundle-manifest.ts/bundle-icon.ts/bundle-pack.ts (the
                       Claude Desktop .mcpb — esbuild bundle, generated manifest, packed release)
+vendor/                gitignored output of `npm run vendor:ripgrep`: vendor/ripgrep/<platform>-<arch>/rg[.exe];
+                      the stdio entry and the bundle both look in vendor/ripgrep next to the entry's folder
 bundle/, release/     gitignored output of `npm run bundle`: bundle/ is the unpacked extension
                       (dist/stdio-main.js + manifest.json + icon + LICENSE/README excerpt),
                       release/ the packed .mcpb files and SHA256SUMS
@@ -48,7 +51,9 @@ bundle/, release/     gitignored output of `npm run bundle`: bundle/ is the unpa
 
 ```bash
 npm ci                      # dev install (the ./brainstem launcher installs runtime-only)
-npm test                    # vitest; 10 ripgrep-only tests skip when `rg` is not installed (regex-result tests run either way, against the builtin engine)
+npm test                    # vitest; the ripgrep-only tests skip unless `rg` is on `PATH` or `npm run vendor:ripgrep -- --host` has fetched one (regex-result tests run either way, against the builtin engine)
+npm run vendor:ripgrep      # fetch the pinned ripgrep release for all four bundle targets into vendor/ (`-- --host`: this machine only)
+npm run test:ripgrep        # the ripgrep-relevant test files; BRAINSTEM_REQUIRE_RIPGREP=1 makes them fail instead of skip
 npm run test:scale          # 40,000-note run: memory, build time, bounded results (about a minute)
 npm run typecheck           # tsc --noEmit
 npm run lint                # biome check .   (npm run lint:fix to apply)
@@ -62,7 +67,7 @@ npm run bundle              # build + manifest + LICENSE/README + `mcpb validate
 npm run test:bundle         # bundle:build + tests/stdio/** run against the BUNDLED file (vitest.bundle.config.ts)
 ```
 
-CI (`.github/workflows/ci.yml`) runs typecheck, lint, tests, the 40,000-note scale run, `npm audit --omit=dev --audit-level=moderate`, build, the Docker smoke, the Claude Desktop bundle (build + `test:bundle`, uploaded as an artifact, attested and attached to the release on a tag), then publishes images. A change is not done until CI is green.
+CI (`.github/workflows/ci.yml`) runs typecheck, lint, tests, the 40,000-note scale run, `npm audit --omit=dev --audit-level=moderate`, build, the Docker smoke, the Claude Desktop bundle (build + `test:bundle` with `BRAINSTEM_EXPECT_BUNDLED_RIPGREP=1`, uploaded as an artifact; the packed `.mcpb` is then unpacked and its stdio suite run on Linux, macOS and Windows; attested and attached to the release on a tag only after those pass), then publishes images. `npm test` runs on all three systems twice over: as the machine comes (no ripgrep: the fallback path) and, after vendoring the host binary, `npm run test:ripgrep` with `BRAINSTEM_REQUIRE_RIPGREP=1`; the Linux `verify` job runs the whole suite with the vendored binary. A change is not done until CI is green.
 
 ## Conventions that will bite you
 
@@ -87,6 +92,8 @@ CI (`.github/workflows/ci.yml`) runs typecheck, lint, tests, the 40,000-note sca
 - OAuth tokens are stored **only as SHA-256 hashes**; the store is safe to sync.
 - No client is trusted silently: every new client passes the consent page, gated by the owner secret (constant-time compare, 5 failures ⇒ 15-minute lockout).
 - Client ID Metadata Documents are fetched only from the allowlist (`CIMD_ALLOWED_HOSTS`, default `claude.ai,claude.com`) through the pinned, redirect-free, size- and time-capped fetch in `src/auth/as/net.ts`. Do not "simplify" it with plain `fetch`.
+- ripgrep is spawned by absolute path only, never a bare command name: on Windows a bare name is looked up in the child's working directory (the vault) before `PATH`, so a file called `rg.exe` in the vault could be run instead.
+- The bundled ripgrep binaries are the unmodified official release assets, with the archive SHA-256 pinned in `scripts/ripgrep-vendor.ts` and checked before anything is unpacked.
 - `/mcp` order is fixed: unauthenticated limiter → bearer shape gate → main limiter → handler.
 - Consent page: `Referrer-Policy: same-origin` (a `no-referrer` policy makes the form POST arrive with `Origin: null`) and a per-request CSP `form-action` that includes the client's redirect origin (Chrome enforces `form-action` on the post-submit redirect). Both were found by real-browser testing; keep them.
 - `PUBLIC_URL_FILE` is honoured only in `TUNNEL_MODE=quick`.
@@ -107,6 +114,8 @@ Nothing bumps the version for you. Images are published for every commit on main
 4. After the merge: `git tag vX.Y.Z <merge commit> && git push origin vX.Y.Z` (CI then publishes `vX.Y.Z` and `latest`, and fails if the tag disagrees with package.json), and `gh release create vX.Y.Z` with the changelog section as notes.
 
 `tests/release/version-consistency.test.ts` fails on a half-made release. A running server reports `X.Y.Z+<commit>` (`brainstem_ping`, `/health`), so what is deployed can always be told from what is released.
+
+**Moving to a newer ripgrep:** change `RIPGREP_VERSION` and the four archive names and hashes in `scripts/ripgrep-vendor.ts` together (download each asset, hash it, compare with the `.sha256` published next to it on the release page), update the pinned-table test `tests/scripts/ripgrep-vendor.test.ts`, and release.
 
 ## When you finish
 

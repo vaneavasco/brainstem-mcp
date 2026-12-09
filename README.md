@@ -86,7 +86,20 @@ claude mcp add brainstem -- /path/to/brainstem stdio
 
 A second vault is a second entry with its own name: `claude mcp add brainstem-work -- /path/to/brainstem stdio --vault <path>`. `--vault <path>` overrides `VAULT_PATH` from `.env` if you have one. The index builds in the background so the connection is never blocked on a large vault: tools that need it wait briefly and, if it's still building, say so (`brainstem_ping`'s `index.building`/`index.indexed`/`index.total`); `vault_read` and the daily-note/canvas reads work immediately regardless.
 
-**Recommended: install ripgrep.** `vault_search` works either way: with ripgrep on `PATH` it has the full regular-expression syntax and reads the vault in parallel; without it, a builtin linear-time engine runs instead, with a reduced syntax (the tool's description lists it) on a single thread. Measured on a real vault of 37,707 notes: about 30 ms per search with ripgrep, about 1 s without (a literal search costs the same second: it is the reading of the files, not the matching), and up to 6 s for a pattern with alternation and counted repeats. On a vault of a few thousand notes the difference is not noticeable. The server detects ripgrep at start and `brainstem_ping` reports which engine is in use (`search.regexEngine`).
+**ripgrep.** `vault_search` works either way: with ripgrep it has the full regular-expression syntax and reads the vault in parallel; without it, a builtin linear-time engine runs instead, with a reduced syntax (the tool's description lists it) on a single thread. At start the server looks for ripgrep once, in this order: a copy bundled next to the server (`vendor/ripgrep/`), then `rg` on `PATH`, then the builtin engine. A candidate counts only if `rg --version` answers within 10 seconds, and ripgrep is always run by absolute path. The Claude Desktop bundle carries one (see "Claude Desktop" below); on a checkout, the `vendor:ripgrep` script run with `--host` (see "For developers") fetches the official release 16.0.0 for this machine into `vendor/ripgrep/` (gitignored, hash-checked), or you can install ripgrep yourself. The Docker image is unchanged: it uses its own ripgrep from `PATH`. `brainstem_ping` reports which engine is in use: `search.regexEngine` (`ripgrep` or `builtin`) and, when ripgrep is in use, `search.ripgrep` (`source`: `bundled` or `path`, and `version`).
+
+Measured on 2026-12-09 on a real vault of 37,707 notes (read-only stdio server, same queries, p50 of 4-5 runs), builtin engine against ripgrep 16.0.0:
+
+| `vault_search` | builtin engine | ripgrep 16.0.0 |
+|---|---|---|
+| literal, with hits | 919-984 ms | 11-13 ms |
+| literal, no match (whole vault read) | 4,703 ms | 60 ms |
+| regex, with hits | 983 ms | 13 ms |
+| regex, no match | 4,465 ms | 59 ms |
+| literal + `where` narrowing | 1,385 ms | 40 ms |
+| literal + `pathPrefix` | 113 ms | 14 ms |
+
+On a vault of a few thousand notes the difference is not noticeable. To install ripgrep yourself instead of vendoring it:
 
 ```bash
 brew install ripgrep                          # macOS
@@ -143,7 +156,7 @@ and, for the stronger check (that it was built by GitHub Actions from this exact
 gh attestation verify brainstem-mcp-X.Y.Z.mcpb --repo vaneavasco/brainstem-mcp
 ```
 
-**Recommended: install ripgrep** (see above): the full regex syntax, and searches in tens of milliseconds instead of about a second on a large vault — the same either way, whether Claude reaches the server through the bundle or through `claude mcp add`.
+**ripgrep is included.** The bundle carries ripgrep 16.0.0 (unmodified official release, for Windows x64, macOS Apple silicon and Intel, and Linux x64; its licence files are in the bundle), so there is nothing to install: the full regex syntax, and searches in tens of milliseconds on a large vault (table above). To check, ask Claude to run `brainstem_ping`: `search.regexEngine` should say `ripgrep` and `search.ripgrep.source` should say `bundled`. If the bundled binary could not be run on a machine, search falls back to `rg` on `PATH` and then to the builtin engine, and `search.bundledRipgrepError` says why in a short code. The bundle is about 7.8 MB because of this (about 0.43 MB without).
 
 ### Prompts in the + menu
 
@@ -283,6 +296,7 @@ npm run typecheck && npm run lint
 npm run dev                        # run the server directly, without Docker
 npm run brainstem -- <command>     # run the CLI without the launcher's checks
 npm run docker:smoke               # end-to-end smoke test against the Docker image
+npm run vendor:ripgrep -- --host   # fetch the pinned ripgrep 16.0.0 for this machine into vendor/ (gitignored); without --host, all four bundle targets
 npm run mcp:call -- --list         # headless OAuth + tool calls against a running instance
 ```
 
