@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { describe, expect, it } from 'vitest';
-import { sha256hex } from '../../src/auth/hash.ts';
+import { vaultKey } from '../../src/storage/local-state.ts';
 import { removeMachineHomes, testMachineHomeEnv } from '../helpers/state-home.ts';
 import { startStdioClient } from '../helpers/stdio-client.ts';
 
@@ -24,7 +24,7 @@ describe('an instance file that cannot be written', () => {
     const homes = testMachineHomeEnv();
     await fs.writeFile(path.join(root, 'note.md'), '# Note\n\nAn invented sentence.\n');
     // a FILE where the `instances` folder should be
-    const stateDir = path.join(homes.BRAINSTEM_STATE_HOME, sha256hex(root).slice(0, 16));
+    const stateDir = path.join(homes.BRAINSTEM_STATE_HOME, vaultKey(root));
     await fs.mkdir(stateDir, { recursive: true });
     await fs.writeFile(path.join(stateDir, 'instances'), 'in the way');
     let session: Awaited<ReturnType<typeof startStdioClient>> | undefined;
@@ -50,12 +50,17 @@ describe('an instance file that cannot be written', () => {
       const warning = stderr()
         .split('\n')
         .find((line) => line.includes("could not write this server's instance file"));
-      expect(warning).toBeDefined(); // the logger redacts the `code` value itself
+      // a recursive mkdir over a file reports EEXIST (seen on Linux; Node gives the same on
+      // Windows and macOS as far as I know, not measured here); ENOTDIR is accepted for a system
+      // that reports the file in a folder's place that way
+      expect(warning).toMatch(/"errorCode":"(ENOTDIR|EEXIST)"/);
+      expect(warning).not.toContain('[REDACTED]');
       expect(warning).not.toContain(homes.BRAINSTEM_STATE_HOME); // the code only, never a path
 
       await client.close();
-      await until(() => stderr().includes('shutting down'));
-      await new Promise((r) => setTimeout(r, 200)); // time for a failure line to show up
+      const exit = await session.exited();
+      expect(exit).toEqual({ code: 0, signal: null });
+      expect(stderr()).toContain('shutting down');
       expect(stderr()).not.toContain('shutdown failed');
     } finally {
       await session?.client.close().catch(() => {});

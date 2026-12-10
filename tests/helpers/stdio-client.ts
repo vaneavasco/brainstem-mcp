@@ -1,3 +1,4 @@
+import type { ChildProcess } from 'node:child_process';
 import type { Readable } from 'node:stream';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
@@ -27,6 +28,13 @@ export interface StdioClientSession {
    * and the child's last stderr. A call that succeeds is returned as it is.
    */
   guard<T>(call: Promise<T>): Promise<T>;
+  /**
+   * Waits (bounded) for the child to exit and gives its exit code and signal; null when it has
+   * not exited within `timeoutMs`. The SDK exposes no exit information, so this reads the
+   * transport's private child handle (`_process`); if a later SDK renames it, this says so
+   * instead of guessing.
+   */
+  exited(timeoutMs?: number): Promise<{ code: number | null; signal: string | null } | null>;
 }
 
 const STDERR_END_WAIT_MS = 2_000;
@@ -101,5 +109,29 @@ export async function startStdioClient(opts: StdioClientOptions): Promise<StdioC
     await transport.close().catch(() => {});
     throw error;
   }
-  return { client, transport, stderr, guard };
+  const child = (transport as unknown as { _process?: ChildProcess })._process;
+  const exit = new Promise<{ code: number | null; signal: string | null }>((resolve, reject) => {
+    if (!child) {
+      reject(new Error('the SDK transport no longer exposes its child process (_process)'));
+      return;
+    }
+    if (child.exitCode !== null || child.signalCode !== null) {
+      resolve({ code: child.exitCode, signal: child.signalCode });
+      return;
+    }
+    child.once('exit', (code, signal) => resolve({ code, signal }));
+  });
+  exit.catch(() => {}); // surfaced by exited(), not as an unhandled rejection
+  const exited = async (timeoutMs = 10_000) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), timeoutMs);
+    });
+    try {
+      return await Promise.race([exit, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  return { client, transport, stderr, guard, exited };
 }
