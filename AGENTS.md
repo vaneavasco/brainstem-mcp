@@ -92,7 +92,7 @@ CI (`.github/workflows/ci.yml`) runs typecheck, lint, tests, the 40,000-note sca
 
 ## Security invariants — do not weaken without an adversarial review
 
-- `_brainstem/` is reserved: every tool refuses to list, read, write or search it (`src/storage/path-policy.ts`).
+- `_brainstem/` is reserved: every tool refuses to list, read, write or search it, whatever the path is called — another letter case or Unicode form of the name, a Windows short name, or a link that leads there. The name rule is `isReservedName` in `src/storage/path-policy.ts`; where a path really leads is checked in `assertInsideRoot` (`src/storage/local-fs.ts`), which every path operation passes. Hidden (dot) folders are refused the same two ways.
 - OAuth tokens are stored **only as SHA-256 hashes**; the store is safe to sync.
 - No client is trusted silently: every new client passes the consent page, gated by the owner secret (constant-time compare, 5 failures ⇒ 15-minute lockout).
 - Client ID Metadata Documents are fetched only from the allowlist (`CIMD_ALLOWED_HOSTS`, default `claude.ai,claude.com`) through the pinned, redirect-free, size- and time-capped fetch in `src/auth/as/net.ts`. Do not "simplify" it with plain `fetch`.

@@ -10,6 +10,16 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 
 ### Security
 
+- The reserved folder and hidden folders could be reached through a path that was not spelled
+  that way: on Windows by the folder's 8.3 short name, which any tool call could type (confirmed
+  on a Windows machine: read, list, search, and a file created inside `_brainstem/`); on any
+  system through a link inside the vault that points there; and an on-disk folder named
+  `_brainstem` in another letter case was treated as an ordinary folder. All three are now
+  refused: the name is reserved in every spelling, and every path operation checks where the path
+  really leads. Affects every earlier version. Behaviour that changes: a top-level folder named
+  like `_brainstem` in any letter case is invisible to the tools; a link inside the vault that
+  leads into a hidden folder no longer works through the tools (a link to an ordinary folder works
+  as before).
 - Runtime dependencies moved past their published advisories (`npm audit --omit=dev
   --audit-level=moderate` is clean again):
   - `@modelcontextprotocol/server` and `/core` 2.0.0 to 2.4.0 (GHSA-jm63-cq47-j5jp,

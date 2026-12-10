@@ -273,7 +273,7 @@ The HTTP server keeps all of its own state inside `<vault>/_brainstem/` (tokens,
 - OAuth tokens are stored only as SHA-256 hashes in `_brainstem/state.json`, so a synced copy of that file leaks nothing usable.
 - Every new client goes through a consent screen that shows the redirect hostname before granting access — no client is trusted silently.
 - Client discovery (Client ID Metadata Documents) is restricted to an allowlist (`claude.ai,claude.com` by default) and fetched with an SSRF-hardened client: no redirects, private/loopback addresses rejected, size and time capped.
-- `_brainstem/` is a reserved folder: every tool (list, search, read, write) refuses to touch it, so it's invisible to Claude.
+- `_brainstem/` is a reserved folder: every tool (list, search, read, write) refuses to touch it, so it's invisible to Claude — however the path is spelled, and also through a link inside the vault that leads there (so are hidden folders such as `.obsidian`).
 
 ## Troubleshooting
 

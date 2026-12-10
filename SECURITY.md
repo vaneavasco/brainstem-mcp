@@ -53,3 +53,14 @@ update itself. The binaries statically include PCRE2; the server never enables i
 `README.md` → *Security model* summarises the guarantees; the binding design is
 `docs/superpowers/specs/2026-08-28-single-user-local-tunnel-design.md`, and the
 adversarial reviews that shaped the implementation are in `docs/reviews/`.
+
+The reserved folder `_brainstem/` and hidden (dot) folders are protected two ways, so that no
+spelling of a path and no link reaches them: the name rule (`isReservedName`,
+`src/storage/path-policy.ts`) covers another letter case or Unicode form of the name, and
+`assertInsideRoot` (`src/storage/local-fs.ts`), which every path operation passes (named search
+paths and `vault_transaction` included), resolves where the path really leads, so a Windows short
+name (`_BRAIN~1`) or a link inside the vault that points there is refused. Not covered: a hidden
+file reached by its own Windows short name (the last path component is not resolved, on purpose:
+resolving it opens the file); hard links to a file inside `_brainstem/`; a Linux process working
+over a shared Windows or macOS disk, where the system does not report the real name, so only the
+name rule applies; and the window between the check and the write.
