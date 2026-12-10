@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.ts';
 import { loadConfig } from '../src/config.ts';
 import { createLogger } from '../src/logger.ts';
+import { LocalFSAdapter } from '../src/storage/local-fs.ts';
 import { createLocalRuntime, type VaultRuntime } from '../src/vault/runtime.ts';
 import { createTestAuth } from './helpers/auth.ts';
 import { baseEnv } from './helpers/env.ts';
@@ -30,7 +31,18 @@ let auth: Awaited<ReturnType<typeof createTestAuth>>;
 
 beforeAll(async () => {
   vaultRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-app-'));
-  runtime = await createLocalRuntime({ vaultPath: vaultRoot, ripgrepPath: null });
+  runtime = await createLocalRuntime({
+    vaultPath: vaultRoot,
+    ripgrepPath: null,
+    // The runtime runs one pass once the watcher's first scan is done, which would set
+    // `reconciledAt` at a moment these tests do not control; they check it is null until their
+    // own reconcile. A watcher that never reports ready keeps that pass from ever starting.
+    createAdapter: async (...args) => {
+      const adapter = await LocalFSAdapter.create(...args);
+      adapter.watchReady = () => new Promise<void>(() => {});
+      return adapter;
+    },
+  });
   auth = await createTestAuth(config, vaultRoot);
   token = await auth.issueAccessToken();
   const { app } = createApp(config, logger, async () => runtime, auth.auth, {
