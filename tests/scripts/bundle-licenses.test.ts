@@ -207,11 +207,12 @@ describe('renderThirdPartyLicenses', () => {
     expect(text).toContain('PCRE2 10.45');
     expect(text).toContain(
       'They statically include PCRE2 10.45, whose licence follows. They also\n' +
-        'contain other components compiled in by the ripgrep project - Rust crates, the\n' +
-        'Rust standard library and, in the Linux build, the musl C library - under\n' +
-        "their own licences, which are not reproduced one by one here (see ripgrep's\n" +
-        'Cargo.lock at the 16.0.0 tag). This extension never asks ripgrep to use\n' +
-        'PCRE2: it does not pass -P, and it starts ripgrep with --no-config.\n',
+        'contain other components compiled in by the ripgrep project - Rust crates\n' +
+        "(listed in ripgrep's Cargo.lock at the 16.0.0 tag), the Rust standard\n" +
+        'library and, in the Linux build, the musl C library - under their own\n' +
+        'licences, which are not reproduced one by one here. This extension never asks\n' +
+        'ripgrep to use PCRE2: it does not pass -P, and it starts ripgrep with\n' +
+        '--no-config.\n',
     );
     expect(text).toContain('[PCRE2 LICENCE.md]\n\nPCRE2 TEXT\n');
     expect(text.endsWith('PCRE2 TEXT\n'.concat('='.repeat(80), '\n'))).toBe(true);
