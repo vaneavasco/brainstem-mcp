@@ -124,6 +124,10 @@ function revokeFamilyIn(doc: Doc, familyId: string, now: number): number {
   return count;
 }
 
+function serialize(doc: Doc): string {
+  return `${JSON.stringify(doc, null, 2)}\n`;
+}
+
 function storeWrites(doc: Doc, writes: TokenWrite[]): void {
   for (const w of writes) doc.tokens[w.hash] = { ...w.record };
 }
@@ -156,18 +160,21 @@ export class FileTokenStore implements TokenStore {
 
   static async open(filePath: string): Promise<FileTokenStore> {
     await fs.mkdir(path.dirname(filePath), { recursive: true });
+    // Stat first, then read (as `reloadIfChanged` does): a replacement landing between the two
+    // then pairs newer content with an older stamp, and the next step reloads it.
     let text: string | null = null;
+    let st: BigIntStats | null = null;
     try {
+      st = await fs.stat(filePath, { bigint: true });
       text = await fs.readFile(filePath, 'utf8');
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
     }
-    if (text === null) {
+    if (text === null || st === null) {
       const stamp = await writeAtomic(filePath, EMPTY);
       return new FileTokenStore(filePath, structuredClone(EMPTY), stamp);
     }
     const doc = parseDoc(filePath, text);
-    const st = await fs.stat(filePath, { bigint: true });
     return new FileTokenStore(filePath, doc, stampOf(st));
   }
 
@@ -216,10 +223,16 @@ export class FileTokenStore implements TokenStore {
     return this.enqueue(async () => {
       await this.reloadIfChanged();
       const snapshot = structuredClone(this.doc);
+      const before = serialize(this.doc);
       try {
         const result = fn(this.doc);
-        // After the rename inside writeAtomic nothing here can throw.
-        this.stamp = await writeAtomic(this.filePath, this.doc);
+        // Write only when the document changed: a request that changes nothing (an unknown
+        // refresh token, a sweep of nothing) must not rewrite the synced file, and must still
+        // answer when the disk is read-only or full. After the rename inside writeAtomic
+        // nothing here can throw.
+        if (serialize(this.doc) !== before) {
+          this.stamp = await writeAtomic(this.filePath, this.doc);
+        }
         return result;
       } catch (err) {
         // The mutation was applied to `this.doc` in place but never (successfully)
@@ -297,12 +310,12 @@ export class FileTokenStore implements TokenStore {
       const rec = doc.codes[hash];
       if (!rec || rec.expiresAt <= now) return { status: 'invalid' };
       if (rec.usedAt !== undefined) {
-        if (!grant.bound(rec)) return { status: 'invalid' };
+        if (!grant.bound({ ...rec })) return { status: 'invalid' };
         return { status: 'reused', revoked: revokeFamilyIn(doc, familyId, now) };
       }
       rec.usedAt = now;
-      if (!grant.bound(rec)) return { status: 'invalid' };
-      storeWrites(doc, grant.mint(rec));
+      if (!grant.bound({ ...rec })) return { status: 'invalid' };
+      storeWrites(doc, grant.mint({ ...rec }));
       return { status: 'ok', record: { ...rec } };
     });
   }
@@ -339,7 +352,7 @@ export class FileTokenStore implements TokenStore {
       // First rotation wins: a retry inside the grace window must not push the
       // grace deadline further out each time it's hit.
       if (rec.rotatedAt === undefined) rec.rotatedAt = now;
-      storeWrites(doc, mint(rec));
+      storeWrites(doc, mint({ ...rec }));
       return { status: 'ok', record: { ...rec } };
     });
   }
@@ -402,9 +415,9 @@ export { StoreCorruptError };
  * Atomically writes the empty v1 document to `filePath` (creating its parent
  * directory), which is how `revoke-all --reset` clears the auth state and how
  * a corrupt file is recovered. Deliberately a *write*, not an unlink: a
- * running app only notices a change through the file's mtime/size, so a
- * deleted file would leave its in-memory document — and every token in it —
- * untouched.
+ * running app only notices a change through the file's stamp (inode,
+ * modification time and size), and a rewrite through the same tmp+rename path
+ * changes all three.
  */
 export async function writeEmptyStateFile(filePath: string): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
@@ -443,7 +456,7 @@ async function writeAtomic(filePath: string, doc: Doc): Promise<Stamp> {
   const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   let stamp: Stamp;
   try {
-    await fs.writeFile(tmp, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    await fs.writeFile(tmp, serialize(doc), { mode: 0o600 });
     stamp = stampOf(await fs.stat(tmp, { bigint: true }));
     await fs.rename(tmp, filePath);
   } catch (err) {

@@ -122,6 +122,18 @@ function redirectCode(
   res.redirect(302, url.href);
 }
 
+/** The 400 page for a pending request that is gone, expired or already used. */
+function sessionExpired(res: Response): void {
+  res
+    .status(400)
+    .send(
+      renderErrorPage(
+        'Session expired',
+        'This authorization request has expired or was already used. Go back to Claude and start again.',
+      ),
+    );
+}
+
 export function createAuthorizeRouter(config: Config, logger: Logger, auth: AuthDeps): Router {
   const router = Router();
   const iss = config.publicUrl.href;
@@ -284,14 +296,7 @@ export function createAuthorizeRouter(config: Config, logger: Logger, auth: Auth
       const pending = await auth.store.getPending(pendingId);
       if (!pending || pending.expiresAt <= now) {
         if (pending) await auth.store.deletePending(pendingId);
-        res
-          .status(400)
-          .send(
-            renderErrorPage(
-              'Session expired',
-              'This authorization request has expired or was already used. Go back to Claude and start again.',
-            ),
-          );
+        sessionExpired(res);
         return;
       }
       if (pending.nonce !== nonce) {
@@ -366,14 +371,7 @@ export function createAuthorizeRouter(config: Config, logger: Logger, auth: Auth
         expiresAt: now + CODE_TTL_MS,
       });
       if (!issued) {
-        res
-          .status(400)
-          .send(
-            renderErrorPage(
-              'Session expired',
-              'This authorization request has expired or was already used. Go back to Claude and start again.',
-            ),
-          );
+        sessionExpired(res);
         return;
       }
       logger.info({ clientName: pending.clientName }, 'oauth authorization code issued');

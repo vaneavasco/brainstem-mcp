@@ -37,6 +37,8 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 
 ### Fixed
 
+- The OAuth state file is no longer rewritten when a request changes nothing (an unknown refresh
+  token, a sweep with nothing expired); it used to be rewritten in the synced vault each time.
 - The HTTP server had no limit on the time to receive a request (`requestTimeout` was 0, with a
   comment claiming it protected long responses; it never did, it only limits receiving the
   request). It is now Node's default of 5 minutes, so a client that sends a request very slowly is

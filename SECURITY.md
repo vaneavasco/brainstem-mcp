@@ -74,13 +74,15 @@ Limits:
   change at its next step, but a write that lands between that step's reload and its rename can be
   overwritten. For certainty stop the app, run it, then start the app.
 - For 60 seconds after a rotation the same refresh token is still accepted (network retries). A
-  thief who uses it in that window gets a chain of their own, which the next reuse of any token of
-  the family then revokes.
+  thief who uses it in that window gets a chain of their own. It stays valid until a token of the
+  family is revoked (for example an old refresh token replayed after the window, `/oauth/revoke`,
+  or `./brainstem revoke-all`); nothing revokes it on its own.
 - Whoever holds an access token can end that client's session (presented as `refresh_token`, or at
   `/oauth/revoke`).
 - A first presentation of a code with a wrong verifier spends the code; the client asks again.
-- A sync client that restores an older state file restores what that file held, revocations
-  included.
+- A code presented again after its 60 seconds are over is simply unknown: it revokes nothing.
+- A sync client that restores an older state file restores what that file held: tokens revoked
+  since then are valid again.
 
 ## Design notes for reviewers
 

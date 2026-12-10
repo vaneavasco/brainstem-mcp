@@ -45,13 +45,20 @@ async function startApp(slowPendingRead = false): Promise<AppCtx> {
     },
   });
   if (slowPendingRead) {
-    // Both approvals read the pending row before either writes.
+    // Both approvals read the pending row before either writes: each read waits until both
+    // requests have read it (no fixed sleep decides this).
+    let reads = 0;
+    let bothRead: () => void = () => {};
+    const both = new Promise<void>((resolve) => {
+      bothRead = resolve;
+    });
     auth.store = new Proxy(store, {
       get(target, key) {
         if (key === 'getPending') {
           return async (id: string) => {
             const rec = await target.getPending(id);
-            await new Promise((r) => setTimeout(r, 60));
+            if (++reads >= 2) bothRead();
+            await both;
             return rec;
           };
         }

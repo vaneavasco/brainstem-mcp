@@ -6,7 +6,7 @@ import path from 'node:path';
 import { OAuthError, OAuthErrorCode } from '@modelcontextprotocol/server';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../../src/app.ts';
-import { sha256hex } from '../../src/auth/hash.ts';
+import { randomToken, sha256hex } from '../../src/auth/hash.ts';
 import type { FileTokenStore } from '../../src/auth/store/file-store.ts';
 import type { TokenRecord, TokenStore } from '../../src/auth/store/types.ts';
 import { loadConfig } from '../../src/config.ts';
@@ -402,17 +402,30 @@ describe('a reused authorization code', () => {
   });
 
   describe('a refresh held just before its store step', () => {
-    const delayRefresh = (s: FileTokenStore): TokenStore =>
-      wrapStore(s, {
+    // The wrapper reports that the refresh reached the store, then waits for `release()`; no
+    // sleep decides the order.
+    let entered: Promise<void>;
+    let release: () => void;
+    const gated = (s: FileTokenStore): TokenStore => {
+      let signal: () => void = () => {};
+      entered = new Promise<void>((resolve) => {
+        signal = resolve;
+      });
+      const open = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return wrapStore(s, {
         rotateRefresh: async (...args: Parameters<TokenStore['rotateRefresh']>) => {
-          await new Promise((r) => setTimeout(r, 120));
+          signal();
+          await open;
           return s.rotateRefresh(...args);
         },
       });
-    const restartWithDelay = async (): Promise<void> => {
+    };
+    const restartGated = async (): Promise<void> => {
       await stopApp(ctx);
       now = Date.now();
-      ctx = await startApp(() => now, delayRefresh);
+      ctx = await startApp(() => now, gated);
       base = ctx.base;
       store = ctx.store;
     };
@@ -426,19 +439,21 @@ describe('a reused authorization code', () => {
       );
 
     it('while /oauth/revoke runs: the refresh fails and no token is accepted', async () => {
-      await restartWithDelay();
+      await restartGated();
       const first = await exchange(await getCode());
       const refresh = post({
         grant_type: 'refresh_token',
         refresh_token: first.refresh_token,
         client_id: CLIENT,
       });
-      await new Promise((r) => setTimeout(r, 20));
-      await fetch(`${base}/oauth/revoke`, {
+      await entered;
+      const revoked = await fetch(`${base}/oauth/revoke`, {
         method: 'POST',
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({ token: first.access_token }),
       });
+      expect(revoked.status).toBe(200);
+      release();
       const res = await refresh;
       expect(res.status).toBe(400);
       expect(((await res.json()) as { error: string }).error).toBe('invalid_grant');
@@ -446,7 +461,7 @@ describe('a reused authorization code', () => {
     });
 
     it('while the family code is presented again: the refresh fails and no token is accepted', async () => {
-      await restartWithDelay();
+      await restartGated();
       const code = await getCode();
       const first = await exchange(code);
       const refresh = post({
@@ -454,11 +469,87 @@ describe('a reused authorization code', () => {
         refresh_token: first.refresh_token,
         client_id: CLIENT,
       });
-      await new Promise((r) => setTimeout(r, 20));
+      await entered;
       expect((await post(exchangeBody(code))).status).toBe(400);
+      release();
       expect((await refresh).status).toBe(400);
       for (const rec of await stateTokens()) expect(rec.revokedAt).toBeTypeOf('number');
     });
+  });
+
+  it('a refresh with an unknown token answers invalid_grant and does not rewrite the state file', async () => {
+    const statePath = path.join(ctx.root, '_brainstem', 'state.json');
+    const stamp = async () => {
+      const st = await fs.stat(statePath, { bigint: true });
+      return `${st.ino}:${st.mtimeNs}:${st.size}`;
+    };
+    await exchange(await getCode());
+    const before = await stamp();
+    const res = await post({
+      grant_type: 'refresh_token',
+      refresh_token: randomToken(),
+      client_id: CLIENT,
+    });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toBe('invalid_grant');
+    expect(await stamp()).toBe(before);
+  });
+
+  it('every row of a state file produced by real grants has only the 0.9.0 keys', async () => {
+    const first = await exchange(await getCode());
+    const second = (await (
+      await post({
+        grant_type: 'refresh_token',
+        refresh_token: first.refresh_token,
+        client_id: CLIENT,
+      })
+    ).json()) as Tokens;
+    await store.touchToken(sha256hex(second.access_token), now);
+    await fetch(`${base}/oauth/revoke`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ token: second.access_token }),
+    });
+    const doc = JSON.parse(
+      await fs.readFile(path.join(ctx.root, '_brainstem', 'state.json'), 'utf8'),
+    ) as {
+      codes: Record<string, object>;
+      tokens: Record<string, Record<string, unknown>>;
+    };
+    expect(Object.keys(doc).sort()).toEqual(['clients', 'codes', 'pending', 'tokens', 'version']);
+    const codeKeys = [
+      'clientId',
+      'clientName',
+      'codeChallenge',
+      'expiresAt',
+      'pendingId',
+      'redirectUri',
+      'resource',
+      'scope',
+      'usedAt',
+    ];
+    const rows = Object.values(doc.codes);
+    expect(rows).toHaveLength(1);
+    expect(Object.keys(rows[0] ?? {}).sort()).toEqual(codeKeys);
+    const required = [
+      'clientId',
+      'clientName',
+      'expiresAt',
+      'familyId',
+      'kind',
+      'resource',
+      'scope',
+    ];
+    const optional = ['lastUsedAt', 'revokedAt', 'rotatedAt'];
+    const tokens = Object.values(doc.tokens);
+    expect(tokens).toHaveLength(4);
+    for (const row of tokens) {
+      const keys = Object.keys(row);
+      for (const k of required) expect(keys).toContain(k);
+      for (const k of keys) expect([...required, ...optional]).toContain(k);
+    }
+    // the optional fields each appeared on a real row
+    for (const k of optional) expect(tokens.some((r) => k in r)).toBe(true);
   });
 
   it('two refreshes of one token at once inside the grace window each get a pair', async () => {

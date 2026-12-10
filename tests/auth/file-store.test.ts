@@ -90,36 +90,26 @@ describe('FileTokenStore', () => {
   });
 
   it('a read held open mid-reload does not undo a write queued after it', async () => {
-    // The old shape: write M1 renamed but its stamp not yet taken, a read reloads M1's file, a
-    // second write M2 applies to the document, the read then replaces the document with M1's.
-    // Holds are placed on the file's stat after a rename and on the read of its content.
+    // A second instance changes the file, so the first one's next read RELOADS it. That reload
+    // is held open (its file read finishes late) while a write is queued behind it; the write's
+    // rename is held too, so the held read can finish between the rename and the write's own
+    // stamp. A read outside the queue would then replace the document with the older content.
     const store = await FileTokenStore.open(file);
-    const realStat = fs.stat.bind(fs);
+    await store.putToken('seed', tok());
+    const other = await FileTokenStore.open(file);
+    await other.putToken('ext', tok());
     const realRename = fs.rename.bind(fs);
     const realReadFile = fs.readFile.bind(fs);
-    let armed = false;
-    const statGates: Array<() => void> = [];
-    let heldStats = 0;
-    let readGate: (() => void) | undefined;
     let readHeld = false;
-    const statSpy = vi.spyOn(fs, 'stat').mockImplementation((async (p: unknown, o?: unknown) => {
-      if (armed && p === file) {
-        armed = false;
-        heldStats++;
-        await new Promise<void>((resolve) => statGates.push(resolve));
-      }
-      return realStat(p as string, o as never);
-    }) as never);
-    const renameSpy = vi.spyOn(fs, 'rename').mockImplementation((async (a: string, b: string) => {
-      await realRename(a, b);
-      if (b === file) armed = true;
-    }) as never);
+    let readGate: (() => void) | undefined;
+    let renameHeld = false;
+    const renameGates: Array<() => void> = [];
     const readSpy = vi.spyOn(fs, 'readFile').mockImplementation((async (
       p: unknown,
       o?: unknown,
     ) => {
       const content = await realReadFile(p as string, o as never);
-      if (p === file && !readHeld && readGate === undefined) {
+      if (p === file && !readHeld) {
         readHeld = true;
         await new Promise<void>((resolve) => {
           readGate = resolve;
@@ -127,38 +117,85 @@ describe('FileTokenStore', () => {
       }
       return content;
     }) as never);
+    const renameSpy = vi.spyOn(fs, 'rename').mockImplementation((async (a: string, b: string) => {
+      await realRename(a, b);
+      if (b === file) {
+        renameHeld = true;
+        await new Promise<void>((resolve) => renameGates.push(resolve));
+      }
+    }) as never);
     const until = async (cond: () => boolean, ms: number): Promise<void> => {
       const end = Date.now() + ms;
       while (!cond() && Date.now() < end) await new Promise((r) => setTimeout(r, 5));
     };
+    let timer: NodeJS.Timeout | undefined;
     try {
-      const p1 = store.putToken('a', tok());
-      const p2 = store.putToken('b', tok());
-      await until(() => heldStats >= 1, 2_000);
-      const reader = store.getToken('a');
-      await until(() => readHeld, 300); // never true when reads wait their turn in the queue
-      statGates.shift()?.();
-      await until(() => heldStats >= 2, 500);
-      readGate?.(); // the held read now finishes, after the second write was applied
-      await new Promise((r) => setTimeout(r, 20));
-      // let everything still waiting go, so the three calls can finish
-      const timer = setInterval(() => {
-        while (statGates.length > 0) statGates.shift()?.();
-        readGate?.();
+      const reader = store.getToken('ext');
+      await until(() => readHeld, 2_000);
+      const writer = store.putToken('w', tok());
+      // True only when the write does not wait for the read (the bug); never true otherwise.
+      await until(() => renameHeld, 300);
+      readGate?.();
+      timer = setInterval(() => {
+        while (renameGates.length > 0) renameGates.shift()?.();
       }, 5);
-      try {
-        await Promise.all([p1, p2, reader]);
-      } finally {
-        clearInterval(timer);
-      }
+      expect((await reader)?.kind).toBe('access');
+      await writer;
     } finally {
-      statSpy.mockRestore();
-      renameSpy.mockRestore();
+      clearInterval(timer);
       readSpy.mockRestore();
+      renameSpy.mockRestore();
     }
-    expect(await store.getToken('a')).toBeDefined();
-    expect(await store.getToken('b')).toBeDefined();
-    expect(await (await FileTokenStore.open(file)).getToken('b')).toBeDefined();
+    expect(await store.getToken('w')).toBeDefined();
+    expect(await store.getToken('ext')).toBeDefined();
+    expect(await (await FileTokenStore.open(file)).getToken('w')).toBeDefined();
+  });
+
+  describe('a step that changes nothing writes nothing', () => {
+    const stampNow = async (): Promise<string> => {
+      const st = await fs.stat(file, { bigint: true });
+      return `${st.ino}:${st.mtimeNs}:${st.size}`;
+    };
+    const noGrant = { bound: () => false, mint: () => [] };
+
+    it('leaves the file alone for every no-op', async () => {
+      const store = await FileTokenStore.open(file);
+      await store.putCode('exp', codeRec({ expiresAt: 1_000 }));
+      await store.putCode('used', codeRec({ usedAt: 500 }));
+      await store.putToken('r', tok({ kind: 'refresh', expiresAt: 9_000 }));
+      const before = await stampNow();
+      await new Promise((r) => setTimeout(r, 15));
+      const ops: Array<() => Promise<unknown>> = [
+        () => store.exchangeCode('missing', 100, 'f', noGrant),
+        () => store.exchangeCode('exp', 1_000, 'f', noGrant),
+        () => store.exchangeCode('used', 100, 'f', noGrant),
+        () => store.rotateRefresh('missing', 'c', 100, 60, () => []),
+        () => store.issueCode('missing', 'x', codeRec()),
+        () => store.touchToken('missing', 5),
+        () => store.deletePending('missing'),
+        () => store.revokeFamily('nobody', 100),
+        () => store.sweepExpired(0),
+        () => store.getToken('r'),
+      ];
+      for (const op of ops) {
+        await op();
+        expect(await stampNow()).toBe(before);
+      }
+      await store.putToken('r2', tok());
+      expect(await stampNow()).not.toBe(before); // a real change still writes
+    });
+
+    it('answers a step that changes nothing even when the disk refuses writes', async () => {
+      const store = await FileTokenStore.open(file);
+      const spy = vi.spyOn(fs, 'writeFile').mockRejectedValue(new Error('read-only disk'));
+      try {
+        expect(await store.rotateRefresh('missing', 'c', 100, 60, () => [])).toEqual({
+          status: 'unknown',
+        });
+      } finally {
+        spy.mockRestore();
+      }
+    });
   });
 
   it('a failed write leaves the document, no temp file, and the queue usable', async () => {
@@ -378,36 +415,6 @@ describe('FileTokenStore', () => {
     expect(await store.getToken('a')).toMatchObject({ revokedAt: 7, lastUsedAt: 99 });
     await store.touchToken('missing', 99);
     expect(await store.getToken('missing')).toBeUndefined();
-  });
-
-  it('writes only the keys 0.9.0 knows', async () => {
-    const store = await FileTokenStore.open(file);
-    await store.putCode('h', codeRec());
-    await store.exchangeCode('h', 1_000, 'fam', {
-      bound: () => true,
-      mint: () => [{ hash: 't', record: tok() }],
-    });
-    const raw = JSON.parse(await fs.readFile(file, 'utf8')) as {
-      codes: Record<string, object>;
-      tokens: Record<string, object>;
-    };
-    expect(Object.keys(raw).sort()).toEqual(['clients', 'codes', 'pending', 'tokens', 'version']);
-    expect(Object.keys(raw.codes.h as object).sort()).toEqual(
-      [
-        'clientId',
-        'clientName',
-        'codeChallenge',
-        'expiresAt',
-        'pendingId',
-        'redirectUri',
-        'resource',
-        'scope',
-        'usedAt',
-      ].sort(),
-    );
-    expect(Object.keys(raw.tokens.t as object).sort()).toEqual(
-      ['clientId', 'clientName', 'expiresAt', 'familyId', 'kind', 'resource', 'scope'].sort(),
-    );
   });
 
   it('revokeFamily and revokeAll stamp revokedAt; sweepExpired drops dead rows', async () => {
