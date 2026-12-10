@@ -2057,6 +2057,135 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     expect(f.events).toEqual([{ type: 'delete', path: 'bad/b.md' }]);
   });
 
+  it("a sub-folder's listing failure stays reported until its own listing works, whatever its parent sees", async () => {
+    await write('sub/a.md');
+    const f = start({ retryMs: BY_HAND });
+    await f.watcher.ready;
+    let fail = true;
+    const real = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi
+      .spyOn(fs, 'readdir')
+      .mockImplementation(((p: unknown, ...rest: unknown[]) =>
+        fail && path.basename(String(p)) === 'sub'
+          ? Promise.reject(Object.assign(new Error('i/o error'), { code: 'EIO' }))
+          : real(p, ...rest)) as never);
+    try {
+      f.fire('sub', 'a.md', 'rename');
+      await f.watcher.whenIdle();
+      expect(codes(f)).toEqual(['EIO']);
+      // The parent's `lstat` of the name works (Windows names a sub-folder in its parent's events
+      // for every change inside it): that says nothing about the sub-folder's own listing.
+      f.fire('', 'sub', 'change');
+      await f.watcher.whenIdle();
+      f.fire('sub', 'a.md', 'rename');
+      await f.watcher.whenIdle();
+      expect(codes(f)).toEqual(['EIO']);
+      // Its own listing works: the failure is over, and a new one is reported again.
+      fail = false;
+      f.fire('sub', 'a.md', 'rename');
+      await f.watcher.whenIdle();
+      expect(f.watcher.stats().failed).toBe(0);
+      fail = true;
+      f.fire('sub', 'a.md', 'rename');
+      await f.watcher.whenIdle();
+      expect(codes(f)).toEqual(['EIO', 'EIO']);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("a file's failure and a folder's failure under one name never hide each other", async () => {
+    await write('x', 'a file');
+    const f = start({ retryMs: BY_HAND });
+    await f.watcher.ready;
+    const realLstat = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const realReaddir = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    let failLstat = true;
+    const lstatSpy = vi
+      .spyOn(fs, 'lstat')
+      .mockImplementation(((p: unknown, ...rest: unknown[]) =>
+        failLstat && path.basename(String(p)) === 'x'
+          ? Promise.reject(Object.assign(new Error('i/o error'), { code: 'EIO' }))
+          : realLstat(p, ...rest)) as never);
+    const readdirSpy = vi
+      .spyOn(fs, 'readdir')
+      .mockImplementation(((p: unknown, ...rest: unknown[]) =>
+        path.basename(String(p)) === 'x'
+          ? Promise.reject(Object.assign(new Error('another i/o error'), { code: 'EIO2' }))
+          : realReaddir(p, ...rest)) as never);
+    try {
+      // The file's `lstat` fails: reported.
+      f.fire('', 'x', 'change');
+      await f.watcher.whenIdle();
+      expect(codes(f)).toEqual(['EIO']);
+      // A folder of that name replaces it, and its first listing fails: reported too.
+      failLstat = false;
+      await fs.rm(path.join(root, 'x'));
+      await write('x/in.md');
+      f.fire('', 'x', 'rename');
+      await f.watcher.whenIdle();
+      expect(codes(f)).toEqual(['EIO', 'EIO2']);
+      expect(f.events).toEqual([{ type: 'delete', path: 'x' }]);
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 1 });
+    } finally {
+      lstatSpy.mockRestore();
+      readdirSpy.mockRestore();
+    }
+  });
+
+  it("a parent's mark for a name whose lstat failed lasts while the name is listed, and no longer", async () => {
+    await write('x/in.md');
+    const f = start({ retryMs: BY_HAND });
+    await f.watcher.ready;
+    const marks = () =>
+      (
+        f.watcher as unknown as { folders: Map<string, { reported: { entries: Set<string> } }> }
+      ).folders.get('')?.reported.entries;
+    let deny = false;
+    const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi
+      .spyOn(fs, 'lstat')
+      .mockImplementation(((p: unknown, ...rest: unknown[]) =>
+        deny && path.basename(String(p)) === 'x'
+          ? Promise.reject(Object.assign(new Error('i/o error'), { code: 'EIO' }))
+          : real(p, ...rest)) as never);
+    const step = async (name: 'change' | 'rename') => {
+      f.fire('', 'x', name);
+      await f.watcher.whenIdle();
+    };
+    try {
+      // The `lstat` of the sub-folder's name fails: reported once, marked on the parent.
+      deny = true;
+      await step('change');
+      expect(codes(f)).toEqual(['EIO']);
+      // The sub-folder is removed while the name is still listed (a file took its place): the
+      // mark stays, so a further failure of the name is not reported again.
+      deny = false;
+      await fs.rm(path.join(root, 'x'), { recursive: true });
+      await write('x', 'a file now');
+      await step('rename');
+      expect(sorted(f.events)).toEqual(['create x', 'delete x/in.md']);
+      deny = true;
+      await step('change');
+      expect(codes(f)).toEqual(['EIO']);
+      expect([...(marks() ?? [])]).toEqual(['x']);
+      // One end: an `lstat` of it works, the mark goes, and a new failure is reported.
+      deny = false;
+      await step('change');
+      expect([...(marks() ?? [])]).toEqual([]);
+      deny = true;
+      await step('change');
+      expect(codes(f)).toEqual(['EIO', 'EIO']);
+      // The other end: the name leaves the listing, the mark goes with it.
+      deny = false;
+      await fs.rm(path.join(root, 'x'));
+      await step('rename');
+      expect([...(marks() ?? [])]).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('a sub-folder whose listing always answers gone costs its parent one listing, then nothing', async () => {
     await write('top.md');
     await write('ghost/g.md');
