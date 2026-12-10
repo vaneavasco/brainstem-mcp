@@ -546,75 +546,85 @@ describe('the move planner reads the incremental graph as a full rebuild would',
     ];
   }
 
-  for (const seed of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]) {
-    it(`seed ${seed}`, async () => {
-      const r = prng(seed * 7919);
-      const specs = new Map<string, Spec>();
-      const put = (p: string, spec: Spec) => {
-        specs.set(p, spec);
-        index.upsert(entry(p, render(spec)));
-      };
-      while (specs.size < 60) put(randomNotePath(r), randomSpec(r));
-      for (let i = 0; i < 8; i += 1) index.addAsset(randomAssetPath(r));
+  /**
+   * One seed: a vault, the graph built once, random churn through the index with no query, then
+   * a random move planned from the graph as production plans it, and planned again after a full
+   * rebuild. `overflow` adds more changed paths than the pending cap: the plan then comes from a
+   * rebuild too, so those seeds check the rebuild path, not the incremental one.
+   */
+  async function plannerSeed(seed: number, overflow: boolean): Promise<void> {
+    const r = prng(seed * 7919);
+    const specs = new Map<string, Spec>();
+    const put = (p: string, spec: Spec) => {
+      specs.set(p, spec);
+      index.upsert(entry(p, render(spec)));
+    };
+    while (specs.size < 60) put(randomNotePath(r), randomSpec(r));
+    for (let i = 0; i < 8; i += 1) index.addAsset(randomAssetPath(r));
 
-      const graph = new VaultGraph(index);
-      graph.orphans(); // built once; from here on nothing queries it before the plan
-      const adapter = await LocalFSAdapter.create(root, { ripgrepPath: null });
-      const warnings: unknown[] = [];
-      const tc = {
-        runtime: { index, graph, adapter } as unknown as VaultRuntime,
-        log: (e: unknown) => warnings.push(e),
-        readOnly: false,
-      } satisfies ToolContext;
+    const graph = new VaultGraph(index);
+    graph.orphans(); // built once; from here on nothing queries it before the plan
+    const adapter = await LocalFSAdapter.create(root, { ripgrepPath: null });
+    const warnings: unknown[] = [];
+    const tc = {
+      runtime: { index, graph, adapter } as unknown as VaultRuntime,
+      log: (e: unknown) => warnings.push(e),
+      readOnly: false,
+    } satisfies ToolContext;
 
-      const batches = 1 + Math.floor(r() * 4);
-      for (let b = 0; b < batches; b += 1) {
-        const size = 1 + Math.floor(r() * 40);
-        for (let i = 0; i < size; i += 1) randomOp(r, specs, put);
+    const batches = 1 + Math.floor(r() * 4);
+    for (let b = 0; b < batches; b += 1) {
+      const size = 1 + Math.floor(r() * 40);
+      for (let i = 0; i < size; i += 1) randomOp(r, specs, put);
+    }
+    if (overflow) {
+      for (let i = 0; i <= MAX_INCREMENTAL_CHANGES; i += 1) {
+        index.upsert(entry(`bulk/${i}.md`, `[[${pick(r, NAMES)}]] [[a/${pick(r, NAMES)}#Intro]]`));
       }
-      // Every fourth seed crosses the pending cap, so the plan reads a graph that overflowed.
-      if (seed % 4 === 0) {
-        for (let i = 0; i <= MAX_INCREMENTAL_CHANGES; i += 1) {
-          index.upsert(
-            entry(`bulk/${i}.md`, `[[${pick(r, NAMES)}]] [[a/${pick(r, NAMES)}#Intro]]`),
-          );
-        }
-      }
+    }
 
-      // The move's source is chosen among what something links to, read from a separate
-      // reference graph (querying it leaves the incremental one untouched).
-      const ref = new VaultGraph(index, { incremental: false });
-      const linked = (p: string) => ref.backlinks(p).some((b) => b.link.target !== '');
-      const notes = [...specs.keys()].sort().filter(linked);
-      const assets = [...index.assets()].sort().filter(linked);
-      const folders = ['a', 'A', 'b', 'c', 'c/d'].filter((f) =>
-        under(f).some((e) => linked(e.path)),
-      );
-      const kind = r();
-      let src: string;
-      let dst: string;
-      if ((kind < 0.5 || (folders.length === 0 && assets.length === 0)) && notes.length > 0) {
-        src = pick(r, notes);
-        dst = `moved/${src.replace(/\//g, '-')}`;
-      } else if ((kind < 0.8 || assets.length === 0) && folders.length > 0) {
-        src = pick(r, folders);
-        dst = `moved-${src.replace(/\//g, '-')}`;
-      } else {
-        src = pick(r, assets.length > 0 ? assets : [...index.assets()].sort());
-        dst = `moved/${src.replace(/\//g, '-')}`;
-      }
+    // The move's source is chosen among what something links to, read from a separate
+    // reference graph (querying it leaves the incremental one untouched).
+    const ref = new VaultGraph(index, { incremental: false });
+    const linked = (p: string) => ref.backlinks(p).some((b) => b.link.target !== '');
+    const notes = [...specs.keys()].sort().filter(linked);
+    const assets = [...index.assets()].sort().filter(linked);
+    const folders = ['a', 'A', 'b', 'c', 'c/d'].filter((f) => under(f).some((e) => linked(e.path)));
+    const kind = r();
+    let src: string;
+    let dst: string;
+    if ((kind < 0.5 || (folders.length === 0 && assets.length === 0)) && notes.length > 0) {
+      src = pick(r, notes);
+      dst = `moved/${src.replace(/\//g, '-')}`;
+    } else if ((kind < 0.8 || assets.length === 0) && folders.length > 0) {
+      src = pick(r, folders);
+      dst = `moved-${src.replace(/\//g, '-')}`;
+    } else {
+      src = pick(r, assets.length > 0 ? assets : [...index.assets()].sort());
+      dst = `moved/${src.replace(/\//g, '-')}`;
+    }
 
-      const incFirst = await planMove(tc, src, dst, under(src), undefined);
-      const incremental = shape(incFirst, replanInLock(tc, incFirst, under(src)));
-      const rebuildsBefore = graph.stats().rebuilds;
-      graph.refresh();
-      const refFirst = await planMove(tc, src, dst, under(src), undefined);
-      const reference = shape(refFirst, replanInLock(tc, refFirst, under(src)));
+    const incFirst = await planMove(tc, src, dst, under(src), undefined);
+    const incremental = shape(incFirst, replanInLock(tc, incFirst, under(src)));
+    const rebuildsBefore = graph.stats().rebuilds;
+    graph.refresh();
+    const refFirst = await planMove(tc, src, dst, under(src), undefined);
+    const reference = shape(refFirst, replanInLock(tc, refFirst, under(src)));
 
-      expect(incremental, `seed ${seed}: move ${src} -> ${dst}`).toEqual(reference);
-      expect(warnings).toEqual([]);
-      // The plan really came from the incremental path, except where the churn overflowed it.
-      expect(rebuildsBefore).toBe(seed % 4 === 0 ? 2 : 1);
-    });
+    expect(incremental, `seed ${seed}: move ${src} -> ${dst}`).toEqual(reference);
+    expect(warnings).toEqual([]);
+    // The plan came from the incremental path (one rebuild: the first build), or, past the
+    // cap, from the rebuild the overflow forces.
+    expect(rebuildsBefore).toBe(overflow ? 2 : 1);
+  }
+
+  // Each seed stays on the incremental path (asserted above). Two deliberate breaks of the
+  // incremental update (no dirtying by token; a changed note not re-resolved) failed 24 and 30 of
+  // these 120 seeds; with the first twelve alone each failed one.
+  for (let seed = 1; seed <= 120; seed += 1) {
+    it(`incremental path, seed ${seed}`, () => plannerSeed(seed, false));
+  }
+  for (const seed of [1001, 1002, 1003]) {
+    it(`rebuild path (past the pending cap), seed ${seed}`, () => plannerSeed(seed, true));
   }
 });
