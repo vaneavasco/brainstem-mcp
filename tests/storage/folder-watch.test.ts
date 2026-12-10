@@ -1501,6 +1501,63 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     expect(fileLstats).toBe(0);
   });
 
+  it('stamps are dropped when the listing throws in the tick that opens the watch again', async () => {
+    await write('keep/a.md', 'one');
+    const failFor = ['keep'];
+    const f = start({ retryMs: BY_HAND, settleTicks: 10 }, failFor);
+    await f.watcher.ready;
+    const keep = () =>
+      (
+        f.watcher as unknown as {
+          folders: Map<string, { stamped: boolean; failed: boolean; files: Map<string, string> }>;
+        }
+      ).folders.get('keep');
+    expect(keep()?.stamped).toBe(true);
+    // The tick that opens its watch again throws while it brings the folder in line, once.
+    type Reconcile = (...args: unknown[]) => Promise<void>;
+    const proto = FolderWatcher.prototype as unknown as { reconcile: Reconcile };
+    const original = proto.reconcile;
+    let throwOnce = true;
+    const spy = vi.spyOn(proto, 'reconcile').mockImplementation(function (
+      this: unknown,
+      ...args: unknown[]
+    ) {
+      if (throwOnce && (args[0] as { rel: string }).rel === 'keep') {
+        throwOnce = false;
+        return Promise.reject(new Error('reconcile broke'));
+      }
+      return original.apply(this, args);
+    });
+    failFor.length = 0;
+    try {
+      await tick(f.watcher);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(throwOnce).toBe(false);
+    // Watched again: no stamps kept, whatever happened to that listing.
+    expect(keep()?.failed).toBe(false);
+    expect(keep()?.stamped).toBe(false);
+    expect([...(keep()?.files.values() ?? [])]).toEqual(['']);
+    // A later listing of it (its own event) looks at no file of it.
+    const keepAbs = path.join(root, 'keep');
+    let fileLstats = 0;
+    const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const lstatSpy = vi.spyOn(fs, 'lstat').mockImplementation(((p: unknown, ...rest: unknown[]) => {
+      if (path.dirname(path.resolve(String(p))) === keepAbs) fileLstats += 1;
+      return real(p, ...rest);
+    }) as never);
+    try {
+      await write('keep/b.md');
+      f.fire('keep', 'b.md', 'rename');
+      await f.watcher.whenIdle();
+    } finally {
+      lstatSpy.mockRestore();
+    }
+    expect(f.events).toEqual([{ type: 'create', path: 'keep/b.md' }]);
+    expect(fileLstats).toBe(0);
+  });
+
   it('a same-size edit a fraction of a millisecond later is seen by its stamp', async (ctx) => {
     await write('bad/b.md', 'one');
     const b = path.join(root, 'bad', 'b.md');

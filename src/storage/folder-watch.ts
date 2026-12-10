@@ -1147,6 +1147,9 @@ export class FolderWatcher {
           confirmed = await this.refresh(folder, new Set());
         } catch (error) {
           this.reportPassFailure(folder, error);
+          // Watched again all the same: its events say what changes from now on (the report
+          // makes the caller reconcile what this listing did not get to).
+          if (folder.stamped && folder.handle !== null && !folder.failed) this.dropStamps(folder);
           continue;
         }
         if (wasLost && folder.rel === '' && (this.rootLost || !confirmed)) {
