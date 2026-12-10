@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { FileTokenStore } from '../../src/auth/store/file-store.ts';
+import { statusDepsOf, upDepsOf, urlDepsOf } from '../../src/cli/brainstem.ts';
 import { runDown } from '../../src/cli/commands/down.ts';
 import { runLogs } from '../../src/cli/commands/logs.ts';
 import { runRevokeAll } from '../../src/cli/commands/revoke-all.ts';
@@ -744,6 +745,47 @@ describe('local health probes', () => {
           fetchImpl: recording(urls),
           localBaseUrl: baseUrl,
         }),
+      );
+      expect(new Set(urls)).toEqual(new Set([expected]));
+    });
+  });
+
+  describe('the deps the launcher builds from the .env map', () => {
+    const env = new Map([
+      ['BIND_ADDRESS', '[::1]'],
+      ['PORT', '3456'],
+      ['TUNNEL_MODE', 'none'],
+    ]);
+    const expected = 'http://[::1]:3456/health';
+
+    it('url', async () => {
+      const urls: string[] = [];
+      await runUrl({ ...urlDepsOf(env, () => {}), fetchImpl: recording(urls) });
+      expect(urls).toEqual([expected]);
+    });
+
+    it('status', async () => {
+      const urls: string[] = [];
+      await runStatus({
+        ...statusDepsOf('/proj', env, () => {}),
+        compose: new FakeCompose(''),
+        vaultCtx: vaultCtx(),
+        fetchImpl: recording(urls),
+      });
+      expect(urls).toEqual([expected]);
+    });
+
+    it('up', async () => {
+      const urls: string[] = [];
+      await runUp(
+        {},
+        {
+          ...upDepsOf('/proj', env, () => {}),
+          compose: new FakeCompose(),
+          fetchImpl: recording(urls),
+          sleep: async () => {},
+          imageTag: async () => 'sha-abc1234',
+        },
       );
       expect(new Set(urls)).toEqual(new Set([expected]));
     });

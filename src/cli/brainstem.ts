@@ -18,12 +18,12 @@ import { runRevokeAll } from './commands/revoke-all.ts';
 import { runSecretRotate, runSecretShow } from './commands/secret.ts';
 import { runSetup, type SetupDeps, type SetupIO, type SetupMode } from './commands/setup.ts';
 import { runStart } from './commands/start.ts';
-import { runStatus } from './commands/status.ts';
-import { runUp } from './commands/up.ts';
+import { runStatus, type StatusDeps } from './commands/status.ts';
+import { runUp, type UpDeps } from './commands/up.ts';
 import { runUpdate } from './commands/update.ts';
-import { runUrl } from './commands/url.ts';
+import { runUrl, type UrlDeps } from './commands/url.ts';
 import { runVaultSet, runVaultShow } from './commands/vault.ts';
-import { createComposeRunner } from './docker.ts';
+import { type ComposeRunner, createComposeRunner } from './docker.ts';
 import { parseEnv } from './env-file.ts';
 import { resolveImageTag } from './image-tag.ts';
 import { localBaseUrlOf } from './local-address.ts';
@@ -146,6 +146,47 @@ async function loadEnvMap(repoDir: string): Promise<Map<string, string>> {
   return env;
 }
 
+/**
+ * The deps each of these commands runs with, built from the `.env` map: every request to the
+ * local app goes to `localBaseUrlOf(env)`, i.e. the address the port is published on.
+ */
+export function urlDepsOf(env: Map<string, string>, print: (line: string) => void): UrlDeps {
+  return { fetchImpl: globalThis.fetch, print, localBaseUrl: localBaseUrlOf(env) };
+}
+
+export function statusDepsOf(
+  repoDir: string,
+  env: Map<string, string>,
+  print: (line: string) => void,
+): StatusDeps {
+  return {
+    env,
+    vaultCtx: createVaultCtx(repoDir),
+    compose: createComposeRunner(repoDir),
+    fetchImpl: globalThis.fetch,
+    print,
+    localBaseUrl: localBaseUrlOf(env),
+  };
+}
+
+export function upDepsOf(
+  repoDir: string,
+  env: Map<string, string>,
+  print: (line: string) => void,
+  compose: ComposeRunner = createComposeRunner(repoDir),
+): UpDeps {
+  return {
+    compose,
+    env,
+    print,
+    fetchImpl: globalThis.fetch,
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    localBaseUrl: localBaseUrlOf(env),
+    imageTag: () => resolveImageTag(createSystemProbe().exec, repoDir),
+    tunnelUrl: tunnelUrlReader(env),
+  };
+}
+
 function stateFileOf(env: Map<string, string>): string {
   const vaultPath = env.get('VAULT_PATH') ?? '';
   if (vaultPath === '') {
@@ -263,19 +304,7 @@ export function buildProgram(
               ),
             up: async () => {
               const env = await loadEnvMap(repoDir);
-              return runUp(
-                { build: opts.build },
-                {
-                  compose: createComposeRunner(repoDir),
-                  env,
-                  print,
-                  fetchImpl: globalThis.fetch,
-                  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-                  localBaseUrl: localBaseUrlOf(env),
-                  imageTag: () => resolveImageTag(createSystemProbe().exec, repoDir),
-                  tunnelUrl: tunnelUrlReader(env),
-                },
-              );
+              return runUp({ build: opts.build }, upDepsOf(repoDir, env, print));
             },
           }),
         );
@@ -344,16 +373,7 @@ export function buildProgram(
         const env = await loadEnvMap(repoDir);
         return runUp(
           { build: opts.build },
-          {
-            compose: createComposeRunner(repoDir),
-            env,
-            print: (line) => console.log(line),
-            fetchImpl: globalThis.fetch,
-            sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-            localBaseUrl: localBaseUrlOf(env),
-            imageTag: () => resolveImageTag(createSystemProbe().exec, repoDir),
-            tunnelUrl: tunnelUrlReader(env),
-          },
+          upDepsOf(repoDir, env, (line) => console.log(line)),
         );
       });
     });
@@ -364,11 +384,7 @@ export function buildProgram(
     .action(async () => {
       await runAction(async () => {
         const env = await loadEnvMap(repoDir);
-        return runUrl({
-          fetchImpl: globalThis.fetch,
-          print: (line) => console.log(line),
-          localBaseUrl: localBaseUrlOf(env),
-        });
+        return runUrl(urlDepsOf(env, (line) => console.log(line)));
       });
     });
 
@@ -378,14 +394,7 @@ export function buildProgram(
     .action(async () => {
       await runAction(async () => {
         const env = await loadEnvMap(repoDir);
-        return runStatus({
-          env,
-          vaultCtx: createVaultCtx(repoDir),
-          compose: createComposeRunner(repoDir),
-          fetchImpl: globalThis.fetch,
-          print: (line) => console.log(line),
-          localBaseUrl: localBaseUrlOf(env),
-        });
+        return runStatus(statusDepsOf(repoDir, env, (line) => console.log(line)));
       });
     });
 
@@ -530,19 +539,7 @@ export function buildProgram(
             // Re-read .env: `up` must see the VAULT_PATH just written, not the one loaded before.
             up: async () => {
               const env = await loadEnvMap(repoDir);
-              return runUp(
-                {},
-                {
-                  compose,
-                  env,
-                  print,
-                  fetchImpl: globalThis.fetch,
-                  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-                  localBaseUrl: localBaseUrlOf(env),
-                  imageTag: () => resolveImageTag(createSystemProbe().exec, repoDir),
-                  tunnelUrl: tunnelUrlReader(env),
-                },
-              );
+              return runUp({}, upDepsOf(repoDir, env, print, compose));
             },
           },
         );
