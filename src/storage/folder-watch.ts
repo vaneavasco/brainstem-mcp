@@ -229,10 +229,50 @@ export class FolderWatcher {
 
   // ---- listing -------------------------------------------------------------
 
-  /** Names and kinds of the folder's regular files and subfolders; ignored names and links left out. */
-  private async list(folder: Folder): Promise<Map<string, Kind>> {
+  /**
+   * Names and kinds of the folder's regular files and subfolders; ignored names and links left
+   * out. The name of a folder came from its parent's listing, and `readdir` follows a link, so
+   * after EVERY listing the folder is `lstat`ed once more and the listing is used only when it is
+   * still a real directory. Otherwise (a link, a file, gone) the listing is discarded and the
+   * folder is dropped like any vanished folder (`delete` for what was known under it). When the
+   * re-check itself fails the listing cannot be confirmed: it is discarded, the error is reported
+   * once, and nothing is deleted (a new folder is forgotten so its parent's next listing tries
+   * again; a known one counts as failed until a later listing is confirmed). Returns null when the
+   * listing was discarded. What this cannot see is a swap after the re-check, and a swap of an
+   * ANCESTOR: `lstat` follows links in the middle of a path, so a subfolder's own re-check never
+   * catches that; the ancestor's next listing does.
+   */
+  private async list(folder: Folder, isNew = false): Promise<Map<string, Kind> | null> {
     const entries = await fs.readdir(folder.abs, { withFileTypes: true });
+    const live = () => !this.closed && this.folders.get(folder.rel) === folder;
+    if (!live()) return null;
+    if (folder.rel !== '') {
+      let real = false;
+      try {
+        real = (await fs.lstat(folder.abs)).isDirectory();
+      } catch (error) {
+        if (!live()) return null;
+        if (!isGone(error)) {
+          this.failOnce(folder.rel, error);
+          if (isNew) {
+            this.closeHandle(folder);
+            this.folders.delete(folder.rel);
+            this.detachFromParent(folder.rel);
+          } else if (this.pollMs === null) {
+            folder.failed = true;
+          }
+          return null;
+        }
+      }
+      if (!live()) return null;
+      if (!real) {
+        this.removeSubtree(folder.rel);
+        return null;
+      }
+    }
     this.failing.delete(folder.rel);
+    this.failing.delete(`${folder.rel}/`);
+    if (this.pollMs === null && folder.handle) folder.failed = false;
     const listing = new Map<string, Kind>();
     for (const entry of entries) {
       if (this.ignoredName(folder.rel, entry.name)) continue;
@@ -240,6 +280,12 @@ export class FolderWatcher {
       else if (entry.isDirectory()) listing.set(entry.name, 'dir');
     }
     return listing;
+  }
+
+  private detachFromParent(rel: string): void {
+    if (rel === '') return;
+    const slash = rel.lastIndexOf('/');
+    this.folders.get(slash < 0 ? '' : rel.slice(0, slash))?.subs.delete(rel.slice(slash + 1));
   }
 
   /** The `size:mtimeMs` stamp of a regular file; null when it is gone or not a regular file;
@@ -286,15 +332,14 @@ export class FolderWatcher {
     };
     this.folders.set(rel, folder);
     this.attach(folder);
-    let listing: Map<string, Kind>;
+    let listing: Map<string, Kind> | null;
     try {
-      listing = await this.list(folder);
+      listing = await this.list(folder, true);
     } catch (error) {
       this.listFailed(folder, error);
       return;
     }
-    if (this.closed || this.folders.get(rel) !== folder) return;
-    if (rel !== '' && !(await this.stillFolder(folder))) return;
+    if (!listing || this.closed || this.folders.get(rel) !== folder) return;
     const stamps = await this.stampAll(folder, listing);
     if (this.closed || this.folders.get(rel) !== folder) return;
     for (const [name, kind] of listing) {
@@ -310,35 +355,6 @@ export class FolderWatcher {
         if (this.closed || this.folders.get(rel) !== folder) return;
       }
     }
-  }
-
-  /**
-   * The name came from a listing, but it may have been swapped for a link (or removed) since:
-   * check once more that it is a real folder. If not, drop it silently: the watch just attached
-   * is closed and nothing under it was recorded. (A swap after this check is not detectable.)
-   */
-  private async stillFolder(folder: Folder): Promise<boolean> {
-    let real = false;
-    try {
-      real = (await fs.lstat(folder.abs)).isDirectory();
-    } catch (error) {
-      if (!isGone(error)) {
-        if (!this.closed && this.folders.get(folder.rel) === folder) {
-          this.failOnce(folder.rel, error);
-        }
-        return true;
-      }
-    }
-    if (this.closed || this.folders.get(folder.rel) !== folder) return false;
-    if (real) return true;
-    this.closeHandle(folder);
-    this.folders.delete(folder.rel);
-    this.dropFailing(folder.rel, true);
-    const slash = folder.rel.lastIndexOf('/');
-    this.folders
-      .get(slash < 0 ? '' : folder.rel.slice(0, slash))
-      ?.subs.delete(folder.rel.slice(slash + 1));
-    return false;
   }
 
   /** Stamps of the listed files in polling mode (bounded concurrency); '' for all in events mode. */
@@ -382,11 +398,7 @@ export class FolderWatcher {
       for (const name of folder.files.keys()) this.emit('delete', this.childRel(folder.rel, name));
     }
     this.dropFailing(rel, true);
-    if (rel !== '') {
-      const slash = rel.lastIndexOf('/');
-      const parent = this.folders.get(slash < 0 ? '' : rel.slice(0, slash));
-      parent?.subs.delete(rel.slice(slash + 1));
-    }
+    this.detachFromParent(rel);
   }
 
   /**
@@ -400,6 +412,14 @@ export class FolderWatcher {
     queued: Set<string | null>,
   ): Promise<void> {
     const live = () => !this.closed && this.folders.get(folder.rel) === folder;
+    // A direct child that is no longer listed has no failure left to remember.
+    const prefix = folder.rel === '' ? '' : `${folder.rel}/`;
+    for (const key of [...this.failing]) {
+      const child = key.slice(prefix.length);
+      if (key.startsWith(prefix) && child !== '' && !child.includes('/') && !listing.has(child)) {
+        this.failing.delete(key);
+      }
+    }
     for (const [name, kind] of listing) {
       if (!live()) return;
       const childRel = this.childRel(folder.rel, name);
@@ -529,11 +549,15 @@ export class FolderWatcher {
         ),
       );
     };
-    let listing: Map<string, Kind>;
+    let listing: Map<string, Kind> | null;
     try {
       listing = await this.list(folder);
     } catch (error) {
       this.listFailed(folder, error);
+      noticeIfNull();
+      return;
+    }
+    if (!listing) {
       noticeIfNull();
       return;
     }
@@ -583,13 +607,14 @@ export class FolderWatcher {
       if (this.closed) return;
       const folder = this.folders.get(rel);
       if (!folder) continue;
-      let listing: Map<string, Kind>;
+      let listing: Map<string, Kind> | null;
       try {
         listing = await this.list(folder);
       } catch (error) {
         this.listFailed(folder, error);
         continue;
       }
+      if (!listing) continue;
       try {
         const stamps = await this.stampAll(folder, listing);
         await this.reconcile(folder, listing, stamps, new Set());

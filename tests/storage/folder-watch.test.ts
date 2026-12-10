@@ -116,7 +116,24 @@ function gateFs(method: 'readdir' | 'lstat', name: string) {
     signal();
     return held.then(() => real(p, ...rest));
   }) as never);
-  return { reached, release, spy };
+  /** `reached`, bounded: a gate nobody walks into fails the test with a clear message. */
+  const waitReached = async (ms = 5_000): Promise<void> => {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        reached,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`no ${method} of "${name}" reached the gate`)),
+            ms,
+          );
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  return { reached, waitReached, release, spy };
 }
 
 describe('isWatchIgnoredPath', () => {
@@ -489,12 +506,213 @@ describe('FolderWatcher (events, fake watches)', () => {
     }
   });
 
+  it('a known folder swapped for a link is dropped, not listed through the link (events)', async (ctx) => {
+    await write('X/old.md');
+    await write('other/leak.md');
+    const f = start();
+    await f.watcher.ready;
+    await fs.rm(path.join(root, 'X'), { recursive: true });
+    try {
+      await linkDir('other', 'X');
+    } catch (e) {
+      // Creating a link can need a privilege the machine does not grant.
+      if ((e as NodeJS.ErrnoException).code === 'EPERM') ctx.skip();
+      throw e;
+    }
+    f.fire('X', 'new.md');
+    await f.watcher.whenIdle();
+    expect(f.events).toEqual([{ type: 'delete', path: 'X/old.md' }]);
+    expect(f.closed.has('X')).toBe(true);
+    expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 0 });
+  });
+
+  it('a known folder swapped for a link is dropped, not listed through the link (polling)', async (ctx) => {
+    await write('X/old.md');
+    await write('other/leak.md');
+    const events: ChangeEvent[] = [];
+    const watcher = new FolderWatcher({ root, pollMs: 20, onChange: (e) => events.push(e) });
+    watchers.push(watcher);
+    await watcher.ready;
+    // Swap X after the root's listing of the pass but before X's own: the stale root listing
+    // still names X as a folder, and X's `readdir` then follows the link.
+    const real = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    let swapped = false;
+    const spy = vi.spyOn(fs, 'readdir').mockImplementation((async (
+      p: string,
+      ...rest: unknown[]
+    ) => {
+      const result = await real(p, ...rest);
+      if (!swapped && path.resolve(String(p)) === root) {
+        swapped = true;
+        await fs.rm(path.join(root, 'X'), { recursive: true });
+        try {
+          await linkDir('other', 'X');
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code === 'EPERM') ctx.skip();
+          throw e;
+        }
+      }
+      return result;
+    }) as never);
+    try {
+      await waitFor(() => events.some((e) => e.type === 'delete' && e.path === 'X/old.md'));
+      await watcher.whenIdle();
+      expect(events).toEqual([{ type: 'delete', path: 'X/old.md' }]);
+      expect(watcher.stats()).toEqual({ mode: 'polling', folders: 2, failed: 0 });
+    } finally {
+      spy.mockRestore();
+    }
+  }, 15_000);
+
+  it('discards a listing it cannot confirm: a new folder is forgotten, a known one kept', async () => {
+    await write('K/old.md');
+    const f = start();
+    await f.watcher.ready;
+    let deny = true;
+    const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi
+      .spyOn(fs, 'lstat')
+      .mockImplementation(((p: string, ...rest: unknown[]) =>
+        deny && ['K', 'N'].includes(path.basename(String(p)))
+          ? Promise.reject(Object.assign(new Error('denied'), { code: 'EACCES' }))
+          : real(p, ...rest)) as never);
+    try {
+      // A known folder: its listing is not used, nothing is deleted, it counts as failed.
+      await write('K/new.md');
+      f.fire('K', 'new.md');
+      await f.watcher.whenIdle();
+      expect(f.events).toEqual([]);
+      expect(f.errors).toHaveLength(1);
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 1 });
+      // A new folder: not recorded, its watch is closed, the parent's next listing retries.
+      await write('N/a.md');
+      f.fire('', 'N');
+      await f.watcher.whenIdle();
+      expect(f.events).toEqual([]);
+      expect(f.errors).toHaveLength(2);
+      expect(f.closed.has('N')).toBe(true);
+      expect(f.watcher.stats().folders).toBe(2);
+      deny = false;
+      f.fire('K', 'new.md');
+      f.fire('', 'N');
+      await f.watcher.whenIdle();
+      expect(sorted(f.events)).toEqual(['create K/new.md', 'create N/a.md']);
+      expect(f.errors).toHaveLength(2);
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 3, failed: 0 });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('discards a listing it cannot confirm in a polling pass, and recovers (polling)', async () => {
+    await write('K/old.md');
+    const events: ChangeEvent[] = [];
+    const errors: unknown[] = [];
+    const watcher = new FolderWatcher({
+      root,
+      pollMs: 20,
+      onChange: (e) => events.push(e),
+      onError: (e) => errors.push(e),
+    });
+    watchers.push(watcher);
+    await watcher.ready;
+    let deny = true;
+    const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi
+      .spyOn(fs, 'lstat')
+      .mockImplementation(((p: string, ...rest: unknown[]) =>
+        deny && path.basename(String(p)) === 'K'
+          ? Promise.reject(Object.assign(new Error('denied'), { code: 'EACCES' }))
+          : real(p, ...rest)) as never);
+    try {
+      await write('K/new.md');
+      await waitFor(() => errors.length === 1);
+      await write('tick.md'); // a later pass ran over the unconfirmed folder
+      await waitFor(() => events.some((e) => e.path === 'tick.md'));
+      expect(events.filter((e) => e.path.startsWith('K/'))).toEqual([]);
+      expect(errors).toHaveLength(1);
+      deny = false;
+      await waitFor(() => events.some((e) => e.type === 'create' && e.path === 'K/new.md'));
+      expect(watcher.stats().folders).toBe(2);
+    } finally {
+      spy.mockRestore();
+    }
+  }, 15_000);
+
+  it('forgets the failure of a file that was never recorded once it is no longer listed', async () => {
+    await write('u.md');
+    const events: ChangeEvent[] = [];
+    const errors: unknown[] = [];
+    const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi
+      .spyOn(fs, 'lstat')
+      .mockImplementation(((p: string, ...rest: unknown[]) =>
+        path.basename(String(p)) === 'u.md'
+          ? Promise.reject(Object.assign(new Error('denied'), { code: 'EACCES' }))
+          : real(p, ...rest)) as never);
+    try {
+      const watcher = new FolderWatcher({
+        root,
+        pollMs: 20,
+        onChange: (e) => events.push(e),
+        onError: (e) => errors.push(e),
+      });
+      watchers.push(watcher);
+      await watcher.ready;
+      expect(errors).toHaveLength(1);
+      await fs.rm(path.join(root, 'u.md'));
+      await write('tick.md');
+      await waitFor(() => events.some((e) => e.path === 'tick.md'));
+      await write('u.md'); // unreadable again
+      await waitFor(() => errors.length === 2);
+      expect(events.some((e) => e.path === 'u.md')).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  }, 15_000);
+
+  it('reports a folder listing that fails, succeeds, then fails again, twice', async () => {
+    await write('K/old.md');
+    const events: ChangeEvent[] = [];
+    const errors: unknown[] = [];
+    const watcher = new FolderWatcher({
+      root,
+      pollMs: 20,
+      onChange: (e) => events.push(e),
+      onError: (e) => errors.push(e),
+    });
+    watchers.push(watcher);
+    await watcher.ready;
+    let deny = false;
+    const real = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi
+      .spyOn(fs, 'readdir')
+      .mockImplementation(((p: string, ...rest: unknown[]) =>
+        deny && path.basename(String(p)) === 'K'
+          ? Promise.reject(Object.assign(new Error('denied'), { code: 'EACCES' }))
+          : real(p, ...rest)) as never);
+    try {
+      deny = true;
+      await waitFor(() => errors.length === 1);
+      deny = false;
+      await write('tick.md');
+      await waitFor(() => events.some((e) => e.path === 'tick.md'));
+      await write('K/more.md'); // a confirmed listing of K: its failure is cleared
+      await waitFor(() => events.some((e) => e.path === 'K/more.md'));
+      deny = true;
+      await waitFor(() => errors.length === 2);
+      expect(errors).toHaveLength(2);
+    } finally {
+      spy.mockRestore();
+    }
+  }, 15_000);
+
   it('close() during the initial scan leaves no open handle and reports nothing', async () => {
     await write('sub/a.md');
     const gate = gateFs('readdir', 'sub');
     try {
       const f = start();
-      await gate.reached;
+      await gate.waitReached();
       f.watcher.close();
       gate.release();
       await f.watcher.ready;
@@ -517,7 +735,7 @@ describe('FolderWatcher (events, fake watches)', () => {
     try {
       await write('a.md', 'changed');
       f.fire('', 'a.md');
-      await gate.reached;
+      await gate.waitReached();
       f.watcher.close();
       gate.release();
       await f.watcher.whenIdle();
@@ -539,7 +757,7 @@ describe('FolderWatcher (events, fake watches)', () => {
     try {
       await write('a.md', 'changed');
       f.fire('', 'a.md');
-      await gate.reached;
+      await gate.waitReached();
       await write('b.md', 'changed');
       f.fire('', 'b.md');
       gate.release();
