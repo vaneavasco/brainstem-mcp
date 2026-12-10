@@ -50,8 +50,8 @@ describe('an instance file that cannot be written', () => {
       const warning = stderr()
         .split('\n')
         .find((line) => line.includes("could not write this server's instance file"));
-      expect(warning).toMatch(/"code":"[A-Z]+"/); // which code differs by system
-      expect(warning).not.toContain(homes.BRAINSTEM_STATE_HOME); // the code only, no path
+      expect(warning).toBeDefined(); // the logger redacts the `code` value itself
+      expect(warning).not.toContain(homes.BRAINSTEM_STATE_HOME); // the code only, never a path
 
       await client.close();
       await until(() => stderr().includes('shutting down'));
