@@ -428,10 +428,23 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
   // so two processes booting at nearly the same moment still see each other; its heartbeat (F5)
   // keeps this process's own instance file from ever looking stale to another one's scan, and is
   // stopped on the way out, in `shutdown` below.
+  //
+  // The file is bookkeeping for the other servers, nothing a tool call needs: a first write that
+  // fails (a locked folder, an antivirus holding the file on Windows) is one warning with the
+  // error's code, and this process goes on without a registration. The scan below already
+  // answers an unreadable folder with "no peers", `registered` is then null (there is no
+  // heartbeat to stop), and unregistering a file that was never written is a no-op.
   const registered = await registerInstance(stateDir, {
     pid: process.pid,
     startedAt: new Date().toISOString(),
     version: SERVER_INFO.version,
+  }).catch((error: unknown) => {
+    const code = (error as { code?: unknown } | null)?.code;
+    logger.warn(
+      { code: typeof code === 'string' ? code : 'unknown' },
+      "could not write this server's instance file; other local servers on this vault will not see this one",
+    );
+    return null;
   });
   const otherPeers = await listOtherLivePeers(stateDir, process.pid);
   if (otherPeers.length > 0) {
@@ -491,7 +504,7 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
     // Stopped up front, synchronously: once shutdown has started, nothing should touch the
     // instance file again behind unregisterInstance's back (a heartbeat tick racing the removal
     // below could otherwise re-create it a moment after it was deleted).
-    registered.stopHeartbeat();
+    registered?.stopHeartbeat();
     // Order matters: the calls already running finish and are answered while the transport is
     // still open (a burst of writes followed by a disconnect used to leave nothing on disk);
     // only then is the transport closed, and the runtime last. The instance file is removed
