@@ -335,7 +335,26 @@ describe('incremental graph equals a full rebuild', () => {
     expect(stats.rebuilds).toBe(1);
     // The table is private; its size is the one thing this test needs from it.
     const interned = (inc as unknown as { interned: Map<string, string> }).interned;
+    // live tokens here: 2 (`b:x`, and the one `hub.md` link at the end)
     expect(interned.size).toBeLessThanOrEqual(INTERN_FLOOR);
+  });
+
+  it('does not walk the dependency records on a write that adds no tokens', () => {
+    const links = Array.from({ length: INTERN_FLOOR + 500 }, (_, i) => `[[target-${i}]]`);
+    index.upsert(entry('big.md', links.join(' ')));
+    index.upsert(entry('small.md', '[[target-1]]'));
+    const inc = new VaultGraph(index);
+    inc.orphans();
+    const table = () => (inc as unknown as { interned: Map<string, string> }).interned;
+    expect(table().size).toBeGreaterThan(INTERN_FLOOR);
+    const before = table();
+    for (let i = 0; i < 20; i += 1) {
+      index.upsert(entry('small.md', i % 2 === 0 ? '[[target-2]]' : '[[target-1]]'));
+      inc.orphans();
+    }
+    expect(table()).toBe(before); // a prune would have replaced the table
+    expect(inc.stats()).toEqual({ rebuilds: 1, updates: 20 });
+    compare(inc, 'after quiet writes');
   });
 
   it('batches several changes between two queries into one update', () => {

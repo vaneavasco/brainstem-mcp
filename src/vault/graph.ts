@@ -31,7 +31,7 @@ export interface Backlink {
 export const MAX_INCREMENTAL_CHANGES = 2_000;
 
 /** The intern table is rebuilt from the dependency records once it holds more than this many
- *  times the tokens they reference (and more than `INTERN_FLOOR`). */
+ *  times its size at the last rebuild (and more than `INTERN_FLOOR`). */
 export const INTERN_SLACK = 2;
 export const INTERN_FLOOR = 10_000;
 
@@ -96,6 +96,9 @@ export class VaultGraph {
   /** Shares one string per distinct token across the dependency records. Pruned in
    *  `pruneInterned`: tokens of links that no longer exist would otherwise accumulate. */
   private interned = new Map<string, string>();
+  /** Size of `interned` right after it was last rebuilt (a full rebuild or a prune): what the
+   *  growth check compares with, so deciding whether to prune is O(1) per update. */
+  private internBaseline = 0;
   /** target -> source -> that source's links resolving to the target, in link order. */
   private backlinksBySource = new Map<string, Map<string, Backlink[]>>();
   /** Keys with more than one path (paths differing only in letter case): all the members. */
@@ -403,6 +406,7 @@ export class VaultGraph {
       }
     }
 
+    this.internBaseline = this.interned.size;
     this.rebuildTags(entries);
   }
 
@@ -454,10 +458,11 @@ export class VaultGraph {
    * very strings the new table is made of, so sharing is preserved.
    */
   private pruneInterned(): void {
-    if (this.interned.size <= INTERN_FLOOR) return;
+    if (this.interned.size <= Math.max(INTERN_FLOOR, INTERN_SLACK * this.internBaseline)) return;
     const live = new Map<string, string>();
     for (const record of this.deps.values()) for (const t of record) live.set(t, t);
-    if (this.interned.size > INTERN_SLACK * live.size) this.interned = live;
+    this.interned = live;
+    this.internBaseline = live.size;
   }
 
   private intern(token: string): string {
