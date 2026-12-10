@@ -106,9 +106,11 @@ the target of a link. The rule was run on a real NTFS disk mounted on Linux duri
 watcher do not walk into links; a link named as the base folder or inside a named path is followed
 only when it leads to an ordinary place inside the vault (the watcher and
 the index's own events do not pass `assertInsideRoot`: the watcher, `src/storage/folder-watch.ts`,
-only lists folders and `lstat`s entries, never follows a link, never opens a file, takes new names
-only from a folder's listing and skips dot names and the reserved name; the index asks the adapter
-before it adds anything).
+only lists folders and `lstat`s entries and never opens a file; it does not walk into an entry that
+is a link, and each time it has read a folder (a listing, or `lstat`s of names in it) it `lstat`s
+the folder itself again and uses what it read only if the folder is still a real directory, so a
+listing made through a link is thrown away; it takes new names only from a folder's listing and
+skips dot names and the reserved name; the index asks the adapter before it adds anything).
 
 Not covered:
 
@@ -119,6 +121,10 @@ Not covered:
 - A real name of the `NAME~1` shape inside a folder that can be entered but not listed is refused.
 - Hard links to a file inside `_brainstem/` or inside a hidden folder.
 - The window between the check and the write.
+- A folder replaced by a link while the server runs is noticed at the next listing of that folder
+  (or of the replaced ancestor); until then the watcher can report paths below it. The adapter's
+  own path check still refuses to read through a link that leads outside the vault or into
+  `_brainstem/`.
 
 Not run, which is a statement about testing and not a known hole: the HTTP server in Docker
 Desktop on Windows and on macOS.

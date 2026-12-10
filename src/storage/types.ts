@@ -132,7 +132,8 @@ export interface WatchStats {
   mode: 'events' | 'polling';
   /** Folders tracked right now, the vault root included. */
   folders: number;
-  /** Tracked folders that have no live OS watch (always 0 in polling mode). */
+  /** Tracked folders that have no live OS watch (events mode), or whose last listing failed or
+   *  could not be confirmed (either mode), until a later listing of them succeeds. */
   failed: number;
 }
 
@@ -176,7 +177,8 @@ export interface StorageAdapter {
    *  optional so adapters/tests that don't wire it stay valid. */
   watch?(onChange: (e: ChangeEvent) => void, onError?: (error: unknown) => void): Unsubscribe;
   /** Stats of the most recently started watcher only (folders tracked, folders without a live
-   *  watch or whose listing failed); null once that one is stopped, even if an earlier one still runs. */
+   *  watch or whose last listing failed or could not be confirmed); null once that one is stopped,
+   *  even if an earlier one still runs. */
   watchStats?(): WatchStats | null;
   capabilities(): Caps;
   /** True when the adapter detected (or was told) that the filesystem holding the vault folds

@@ -97,6 +97,25 @@ async function waitFor(cond: () => boolean, ms = 5000): Promise<void> {
 const linkDir = (target: string, at: string) =>
   fs.symlink(path.join(root, target), path.join(root, at), 'junction');
 
+/** Whether this machine lets a test make a link to a folder (creating one can need a privilege
+ *  the machine does not grant). Tried in a scratch folder of its own, outside the vault. */
+async function canLink(): Promise<boolean> {
+  const scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'folder-watch-link-'));
+  try {
+    await fs.mkdir(path.join(scratch, 'target'));
+    await fs.symlink(path.join(scratch, 'target'), path.join(scratch, 'link'), 'junction');
+    return true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'EPERM') return false;
+    throw e;
+  } finally {
+    await fs.rm(scratch, { recursive: true, force: true });
+  }
+}
+
+/** Rejects like `lstat` does on a transient I/O error. */
+const ioError = () => Promise.reject(Object.assign(new Error('i/o error'), { code: 'EIO' }));
+
 /** Holds the first `fs.<method>` call whose path ends in `name` until `release()`; the call then
  *  goes on to the real function. `reached` resolves once a call is being held. */
 function gateFs(method: 'readdir' | 'lstat', name: string) {
@@ -413,6 +432,8 @@ describe('FolderWatcher (events, fake watches)', () => {
   });
 
   it('does not watch a listed folder that was swapped for a link before the re-check', async (ctx) => {
+    // Decided before the spy exists: inside the mock a skip would be caught as a listing failure.
+    if (!(await canLink())) ctx.skip();
     await write('other/leak.md');
     const f = start();
     await f.watcher.ready;
@@ -424,13 +445,7 @@ describe('FolderWatcher (events, fake watches)', () => {
     ) => {
       if (path.basename(String(p)) === 'X') {
         await fs.rm(p, { recursive: true });
-        try {
-          await linkDir('other', 'X');
-        } catch (e) {
-          // Creating a link can need a privilege the machine does not grant.
-          if ((e as NodeJS.ErrnoException).code === 'EPERM') ctx.skip();
-          throw e;
-        }
+        await linkDir('other', 'X');
       }
       return real(p, ...rest);
     }) as never);
@@ -526,7 +541,44 @@ describe('FolderWatcher (events, fake watches)', () => {
     expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 0 });
   });
 
+  it('an event for a known name in a folder swapped for a link reports nothing from the target', async (ctx) => {
+    if (!(await canLink())) ctx.skip();
+    await write('X/old.md', 'old');
+    // Same name in the link's target, with a different size and time.
+    await write('other/old.md', 'a different and longer text');
+    const past = new Date('2001-02-03T04:05:06Z');
+    await fs.utimes(path.join(root, 'other', 'old.md'), past, past);
+    const f = start();
+    await f.watcher.ready;
+    await fs.rm(path.join(root, 'X'), { recursive: true });
+    await linkDir('other', 'X');
+    f.fire('X', 'old.md');
+    await f.watcher.whenIdle();
+    expect(f.events).toEqual([{ type: 'delete', path: 'X/old.md' }]);
+    expect(f.errors).toEqual([]);
+    expect(f.closed.has('X')).toBe(true);
+    expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 0 });
+  });
+
+  it('a handle error on a folder swapped for a link removes the folder, not counts it failed', async (ctx) => {
+    if (!(await canLink())) ctx.skip();
+    await write('X/old.md');
+    await write('other/leak.md');
+    const f = start();
+    await f.watcher.ready;
+    await fs.rm(path.join(root, 'X'), { recursive: true });
+    await linkDir('other', 'X');
+    f.handleErrors.get('X')?.(new Error('watch broke'));
+    await f.watcher.whenIdle();
+    expect(f.events).toEqual([{ type: 'delete', path: 'X/old.md' }]);
+    expect(f.errors).toEqual([]);
+    expect(f.closed.has('X')).toBe(true);
+    expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 0 });
+  });
+
   it('a known folder swapped for a link is dropped, not listed through the link (polling)', async (ctx) => {
+    // Decided before the spy exists: inside the mock a skip would be caught as a listing failure.
+    if (!(await canLink())) ctx.skip();
     await write('X/old.md');
     await write('other/leak.md');
     const events: ChangeEvent[] = [];
@@ -545,12 +597,7 @@ describe('FolderWatcher (events, fake watches)', () => {
       if (!swapped && path.resolve(String(p)) === root) {
         swapped = true;
         await fs.rm(path.join(root, 'X'), { recursive: true });
-        try {
-          await linkDir('other', 'X');
-        } catch (e) {
-          if ((e as NodeJS.ErrnoException).code === 'EPERM') ctx.skip();
-          throw e;
-        }
+        await linkDir('other', 'X');
       }
       return result;
     }) as never);
@@ -564,7 +611,7 @@ describe('FolderWatcher (events, fake watches)', () => {
     }
   }, 15_000);
 
-  it('discards a listing it cannot confirm: a new folder is forgotten, a known one kept', async () => {
+  it('discards a listing it cannot confirm; the folder stays watched, counts as failed, is retried', async () => {
     await write('K/old.md');
     const f = start();
     await f.watcher.ready;
@@ -584,25 +631,120 @@ describe('FolderWatcher (events, fake watches)', () => {
       expect(f.events).toEqual([]);
       expect(f.errors).toHaveLength(1);
       expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 1 });
-      // A new folder: not recorded, its watch is closed, the parent's next listing retries.
+      // A new folder: recorded with nothing in it, watched, counted as failed.
       await write('N/a.md');
       f.fire('', 'N');
       await f.watcher.whenIdle();
       expect(f.events).toEqual([]);
       expect(f.errors).toHaveLength(2);
-      expect(f.closed.has('N')).toBe(true);
-      expect(f.watcher.stats().folders).toBe(2);
-      deny = false;
+      expect(f.listeners.has('N')).toBe(true);
+      expect(f.closed.has('N')).toBe(false);
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 3, failed: 2 });
+      // Still unconfirmable: tried again, reported no more.
       f.fire('K', 'new.md');
-      f.fire('', 'N');
+      f.fire('N', 'a.md');
       await f.watcher.whenIdle();
-      expect(sorted(f.events)).toEqual(['create K/new.md', 'create N/a.md']);
+      expect(f.events).toEqual([]);
       expect(f.errors).toHaveLength(2);
+      deny = false;
+      // K by its own event.
+      f.fire('K', 'new.md');
+      await f.watcher.whenIdle();
+      expect(f.events).toEqual([{ type: 'create', path: 'K/new.md' }]);
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 3, failed: 1 });
+      // N by its parent's next listing.
+      await write('tick.md');
+      f.fire('', 'tick.md');
+      await f.watcher.whenIdle();
+      expect(sorted(f.events)).toEqual(['create K/new.md', 'create N/a.md', 'create tick.md']);
+      expect(f.errors).toHaveLength(2);
+      expect(f.closed.has('N')).toBe(false);
       expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 3, failed: 0 });
     } finally {
       spy.mockRestore();
     }
   });
+
+  it('a transient error on a folder confirmation in the scan leaves it watched and failed (events)', async () => {
+    await write('N/a.md');
+    await write('N/b.md');
+    await write('N/deep/c.md');
+    await write('S/s.md');
+    let denied = 0;
+    const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(fs, 'lstat').mockImplementation(((p: string, ...rest: unknown[]) => {
+      if (denied === 0 && path.basename(String(p)) === 'N') {
+        denied += 1;
+        return ioError();
+      }
+      return real(p, ...rest);
+    }) as never);
+    try {
+      const f = start();
+      await f.watcher.ready;
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 3, failed: 1 });
+      expect(f.errors).toHaveLength(1);
+      expect((f.errors[0] as NodeJS.ErrnoException).code).toBe('EIO');
+      expect(f.listeners.has('N')).toBe(true);
+      expect(f.listeners.has('N/deep')).toBe(false);
+      // The sibling is unaffected.
+      await write('S/t.md');
+      f.fire('S', 't.md');
+      await f.watcher.whenIdle();
+      expect(f.events).toEqual([{ type: 'create', path: 'S/t.md' }]);
+      f.events.length = 0;
+      // N's own next event lists it: what was there all along is reported now.
+      f.fire('N', 'a.md');
+      await f.watcher.whenIdle();
+      expect(sorted(f.events)).toEqual(['create N/a.md', 'create N/b.md', 'create N/deep/c.md']);
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 4, failed: 0 });
+      expect(f.closed.has('N')).toBe(false);
+      expect(f.errors).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('a transient error on a folder confirmation in the scan counts as failed until the next pass (polling)', async () => {
+    await write('N/a.md');
+    await write('N/b.md');
+    await write('N/deep/c.md');
+    await write('S/s.md');
+    let denied = 0;
+    const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(fs, 'lstat').mockImplementation(((p: string, ...rest: unknown[]) => {
+      if (denied === 0 && path.basename(String(p)) === 'N') {
+        denied += 1;
+        return ioError();
+      }
+      return real(p, ...rest);
+    }) as never);
+    try {
+      const events: ChangeEvent[] = [];
+      const errors: unknown[] = [];
+      const watcher = new FolderWatcher({
+        root,
+        pollMs: 50,
+        onChange: (e) => events.push(e),
+        onError: (e) => errors.push(e),
+      });
+      watchers.push(watcher);
+      await watcher.ready;
+      // Read before the first pass can run: the pass timer is armed only once the scan is done.
+      expect(watcher.stats()).toEqual({ mode: 'polling', folders: 3, failed: 1 });
+      expect(errors).toHaveLength(1);
+      expect((errors[0] as NodeJS.ErrnoException).code).toBe('EIO');
+      await write('S/t.md');
+      const want = ['create N/a.md', 'create N/b.md', 'create N/deep/c.md', 'create S/t.md'];
+      await waitFor(() => sorted(events).length >= want.length);
+      await watcher.whenIdle();
+      expect(sorted(events)).toEqual(want);
+      expect(watcher.stats()).toEqual({ mode: 'polling', folders: 4, failed: 0 });
+      expect(errors).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+    }
+  }, 15_000);
 
   it('discards a listing it cannot confirm in a polling pass, and recovers (polling)', async () => {
     await write('K/old.md');
@@ -631,9 +773,11 @@ describe('FolderWatcher (events, fake watches)', () => {
       await waitFor(() => events.some((e) => e.path === 'tick.md'));
       expect(events.filter((e) => e.path.startsWith('K/'))).toEqual([]);
       expect(errors).toHaveLength(1);
+      expect(watcher.stats()).toEqual({ mode: 'polling', folders: 2, failed: 1 });
       deny = false;
       await waitFor(() => events.some((e) => e.type === 'create' && e.path === 'K/new.md'));
-      expect(watcher.stats().folders).toBe(2);
+      await watcher.whenIdle();
+      expect(watcher.stats()).toEqual({ mode: 'polling', folders: 2, failed: 0 });
     } finally {
       spy.mockRestore();
     }
@@ -671,37 +815,50 @@ describe('FolderWatcher (events, fake watches)', () => {
     }
   }, 15_000);
 
-  it('reports a folder listing that fails, succeeds, then fails again, twice', async () => {
+  it('reports a reconcile that keeps failing for one folder once, and again after a pass succeeded', async () => {
     await write('K/old.md');
-    const events: ChangeEvent[] = [];
-    const errors: unknown[] = [];
-    const watcher = new FolderWatcher({
-      root,
-      pollMs: 20,
-      onChange: (e) => events.push(e),
-      onError: (e) => errors.push(e),
+    await write('S/s.md');
+    type Reconcile = (...args: unknown[]) => Promise<void>;
+    const proto = FolderWatcher.prototype as unknown as { reconcile: Reconcile };
+    const original = proto.reconcile;
+    let failing = false;
+    let failedCalls = 0;
+    let okCalls = 0;
+    const spy = vi.spyOn(proto, 'reconcile').mockImplementation(function (
+      this: unknown,
+      ...args: unknown[]
+    ) {
+      if ((args[0] as { rel: string }).rel === 'K') {
+        if (failing) {
+          failedCalls += 1;
+          return Promise.reject(new Error('reconcile broke'));
+        }
+        okCalls += 1;
+      }
+      return original.apply(this, args);
     });
-    watchers.push(watcher);
-    await watcher.ready;
-    let deny = false;
-    const real = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
-    const spy = vi
-      .spyOn(fs, 'readdir')
-      .mockImplementation(((p: string, ...rest: unknown[]) =>
-        deny && path.basename(String(p)) === 'K'
-          ? Promise.reject(Object.assign(new Error('denied'), { code: 'EACCES' }))
-          : real(p, ...rest)) as never);
     try {
-      deny = true;
-      await waitFor(() => errors.length === 1);
-      deny = false;
-      await write('tick.md');
-      await waitFor(() => events.some((e) => e.path === 'tick.md'));
-      await write('K/more.md'); // a confirmed listing of K: its failure is cleared
-      await waitFor(() => events.some((e) => e.path === 'K/more.md'));
-      deny = true;
-      await waitFor(() => errors.length === 2);
+      const errors: unknown[] = [];
+      const watcher = new FolderWatcher({
+        root,
+        pollMs: 20,
+        onChange: () => {},
+        onError: (e) => errors.push(e),
+      });
+      watchers.push(watcher);
+      await watcher.ready;
+      failing = true;
+      await waitFor(() => failedCalls >= 5);
+      expect(errors).toHaveLength(1);
+      expect((errors[0] as Error).message).toBe('reconcile broke');
+      const okBefore = okCalls;
+      failing = false;
+      await waitFor(() => okCalls > okBefore);
+      const failedBefore = failedCalls;
+      failing = true;
+      await waitFor(() => failedCalls >= failedBefore + 5);
       expect(errors).toHaveLength(2);
+      expect((errors[1] as Error).message).toBe('reconcile broke');
     } finally {
       spy.mockRestore();
     }

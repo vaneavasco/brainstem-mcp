@@ -68,7 +68,9 @@ const PingOutput = z.looseObject({
      *  neither `indexed` nor `notes`; the reconcile pass picks up the ones that become readable. */
     unreadable: z.number().optional(),
     /** The vault watcher while one runs: `events` (one OS watch per folder) or `polling`;
-     *  `failed` counts folders the watcher could not watch (the reconcile covers them). */
+     *  `failed` counts folders without a live OS watch (events mode) or whose last listing failed
+     *  or could not be confirmed (either mode, until a later one succeeds); the reconcile covers
+     *  them. */
     watch: z.looseObject({ mode: z.string(), folders: z.number(), failed: z.number() }).optional(),
     /** THIS boot's use of the machine-local index cache (stdio only — see
      *  `src/storage/local-cache.ts`); absent when no cache was configured (the HTTP server, or
