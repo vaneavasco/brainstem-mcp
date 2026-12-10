@@ -1603,6 +1603,56 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     expect(retryTimerOf(f.watcher)).not.toBeNull();
   });
 
+  it('a watch that breaks while the tick that reopened it is still listing is not counted as alive', async () => {
+    await write('share/a.md');
+    const f = start({ retryMs: BY_HAND, settleTicks: 3 });
+    await f.watcher.ready;
+    const broke = () => Object.assign(new Error('watch broke'), { code: 'EBROKE' });
+    f.handleErrors.get('share')?.(broke());
+    await f.watcher.whenIdle();
+    expect(codes(f)).toEqual(['EBROKE']);
+    // The reopening tick's listing of `share` runs with the new watch already open: it breaks
+    // there, before the tick has finished.
+    let pending = true;
+    const real = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(fs, 'readdir').mockImplementation(((p: string, ...rest: unknown[]) => {
+      if (pending && path.basename(String(p)) === 'share') {
+        pending = false;
+        f.handleErrors.get('share')?.(broke());
+      }
+      return real(p, ...rest);
+    }) as never);
+    try {
+      await tick(f.watcher);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(pending).toBe(false);
+    expect(f.opens.get('share')).toBe(2);
+    expect(f.closes.get('share')).toBe(2);
+    expect(f.watcher.stats().failed).toBe(1);
+    expect(heldOf(f.watcher, 'share')).toBe(0);
+    expect(codes(f)).toEqual(['EBROKE']);
+    expect(retryTimerOf(f.watcher)).not.toBeNull();
+    // The next tick opens it again; the resume waits for a tick that finds that watch alive.
+    await tick(f.watcher);
+    expect(f.opens.get('share')).toBe(3);
+    expect(f.watcher.stats().failed).toBe(0);
+    expect(heldOf(f.watcher, 'share')).toBe(0);
+    expect(codes(f)).toEqual(['EBROKE']);
+    await tick(f.watcher);
+    expect(heldOf(f.watcher, 'share')).toBe(1);
+    expect(codes(f)).toEqual(['EBROKE', WATCH_RESUMED_CODE]);
+    await tick(f.watcher);
+    expect(heldOf(f.watcher, 'share')).toBe(2);
+    expect(retryTimerOf(f.watcher)).not.toBeNull();
+    await tick(f.watcher);
+    expect(heldOf(f.watcher, 'share')).toBe(0);
+    expect(retryTimerOf(f.watcher)).toBeNull();
+    expect(f.opens.get('share')).toBe(3);
+    expect(codes(f)).toEqual(['EBROKE', WATCH_RESUMED_CODE]);
+  });
+
   it('a listing that fails inside an open episode gets its own recovery report', async () => {
     await write('K/a.md');
     const f = start({ retryMs: BY_HAND, settleTicks: 3 });
