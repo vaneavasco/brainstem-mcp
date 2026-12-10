@@ -18,7 +18,7 @@ The watcher behind `LocalFSAdapter.watch()` was chokidar, which puts one OS watc
 
 ## Consequences
 
-- Watches fall from one per file to one per folder; `watchStats()` reports the folders tracked and how many have no live watch.
+- Watches fall from one per file to one per folder; `watchStats()` reports the folders tracked and how many are without a live watch or had a listing or `lstat` fail.
 - Native events on macOS stay untested in CI (the runners deliver none); polling and an injected watch seam cover the logic there.
 - A missed event is repaired by the periodic reconcile pass, as before.
 - A file created and removed again before its new folder has been listed is never reported.

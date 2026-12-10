@@ -17,7 +17,7 @@ import {
   ripgrepAbsentInstructionsNote,
   writeInstructionsTemplateIfMissing,
 } from './vault/instructions.ts';
-import { createLocalRuntime } from './vault/runtime.ts';
+import { createLocalRuntime, watchErrorCode } from './vault/runtime.ts';
 
 const PUBLIC_URL_WAIT_TIMEOUT_MS = 120_000;
 const PUBLIC_URL_WAIT_POLL_MS = 1_000;
@@ -121,12 +121,7 @@ async function main(): Promise<void> {
     onReconcileError: () => logger.warn('index reconcile failed; the next pass will retry'),
     onWatchError: (error) =>
       logger.warn(
-        {
-          code:
-            typeof (error as { code?: unknown } | null)?.code === 'string'
-              ? (error as { code: string }).code
-              : 'unknown',
-        },
+        { code: watchErrorCode(error) },
         'vault watcher error; the index reconciles instead',
       ),
     onReconcile: (result) => {

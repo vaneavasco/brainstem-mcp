@@ -1401,7 +1401,10 @@ export class LocalFSAdapter implements StorageAdapter {
     };
   }
 
-  /** Stats of the watcher the most recent `watch()` started; null when none is running. */
+  /**
+   * Stats of the watcher the most recent `watch()` started, and of that one only. Once it is
+   * stopped this returns `null`, even if an earlier watcher is still running.
+   */
   watchStats(): WatchStats | null {
     return this.watcher ? this.watcher.stats() : null;
   }

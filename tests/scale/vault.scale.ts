@@ -3,6 +3,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { CLIENT_SAFE_RESULT_CHARS } from '../../src/storage/limits.ts';
@@ -109,10 +110,13 @@ async function seed(root: string): Promise<void> {
   }
 }
 
+/** An `import` specifier (a quoted file URL) for a repo file: a bare absolute path is not valid on Windows. */
+const fileUrl = (file: string) => JSON.stringify(pathToFileURL(path.resolve(file)).href);
+
 /** Runs in a child with an exposed GC: heap can only be measured honestly there. */
 const MEASURE = `
 import { performance } from 'node:perf_hooks';
-import { createLocalRuntime } from ${JSON.stringify(path.resolve('src/vault/runtime.ts'))};
+import { createLocalRuntime } from ${fileUrl('src/vault/runtime.ts')};
 const heap = () => { global.gc(); global.gc(); return process.memoryUsage().heapUsed; };
 const before = heap();
 const t0 = performance.now();
@@ -123,12 +127,16 @@ runtime.graph.backlinks('hub.md');
 const afterGraph = heap();
 const pass = await runtime.index.reconcile(runtime.adapter);
 const reconciledAt = runtime.index.reconciledAt?.getTime();
-const { FolderWatcher } = await import(${JSON.stringify(path.resolve('src/storage/folder-watch.ts'))});
+const { FolderWatcher } = await import(${fileUrl('src/storage/folder-watch.ts')});
 const tw = performance.now();
 const watcher = new FolderWatcher({ root: process.argv[1], onChange: () => {} });
-await watcher.ready;
-const watch = { readyMs: performance.now() - tw, folders: watcher.stats().folders };
-watcher.close();
+let watch;
+try {
+  await watcher.ready;
+  watch = { readyMs: performance.now() - tw, folders: watcher.stats().folders };
+} finally {
+  watcher.close();
+}
 const out = {
   watch, notes: runtime.index.size(), buildMs, indexBytes: runtime.index.byteSize(),
   indexHeap: afterIndex - before, withGraphHeap: afterGraph - before, pass,
@@ -160,9 +168,9 @@ import { performance } from 'node:perf_hooks';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createLocalRuntime } from ${JSON.stringify(path.resolve('src/vault/runtime.ts'))};
-import { createIndexCacheHandle, resolveLocalCacheDir } from ${JSON.stringify(path.resolve('src/storage/local-cache.ts'))};
-import { evaluateQuery } from ${JSON.stringify(path.resolve('src/vault/query.ts'))};
+import { createLocalRuntime } from ${fileUrl('src/vault/runtime.ts')};
+import { createIndexCacheHandle, resolveLocalCacheDir } from ${fileUrl('src/storage/local-cache.ts')};
+import { evaluateQuery } from ${fileUrl('src/vault/query.ts')};
 
 const heap = () => { global.gc(); global.gc(); return process.memoryUsage().heapUsed; };
 const root = process.argv[1];

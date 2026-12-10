@@ -324,8 +324,8 @@ describe('reserved _brainstem directory', () => {
 // event: a retrying canary (a freshly named file, each attempt waited on individually) saw NOTHING
 // across 20 s and dozens of attempts, while `watchPollMs` polling mode — exercised by the very
 // next test, on the very same adapter — worked and passed. That rules out a path-computation bug
-// in `rel()`/`watch()` here (the two modes share every line of that code; only the watcher's
-// `usePolling` option differs) and points at the native backend itself being unavailable in this
+// in `rel()`/`watch()` here (the two modes share every line of that code; only whether the
+// watcher listens to the OS or re-lists each folder on a timer differs) and points at the native backend itself being unavailable in this
 // specific sandboxed/virtualized environment — a known category of limitation for GitHub Actions
 // macOS runners, not something a developer's own Mac is expected to hit. `CI_DARWIN_NATIVE_WATCH_BROKEN`
 // names that finding so it reads as a decision, not a silent skip, and is scoped to CI so a real
@@ -348,17 +348,16 @@ describe('watch', () => {
       // the whole job just sat there until GitHub's own 6 h ceiling killed it. `unsubscribe()`
       // now runs unconditionally, first, in `finally`, however this test ends.
       try {
-        // A fixed sleep to "let the watcher finish its initial scan" is exactly the kind of race
+        // A fixed sleep to "let the watcher finish its first scan" is exactly the kind of race
         // that showed up on CI as flat-out missing events (docs/plans/2026-09-21-claude-desktop
-        // -integration.md phase 6 triage, item H). Reproduced locally on Linux with the ORIGINAL
-        // 300ms-sleep version of this test: the watcher's own initial directory scan is
-        // asynchronous, and a file created before that scan has observed the directory is
-        // indistinguishable, to the watcher, from one that was already there when watching began —
-        // with `ignoreInitial: true` that file's own "create" is simply never emitted, no matter
-        // how long anything then waits. A single canary has the identical race, so this retries a
-        // fresh one — a real, escalating wait, not a hope — until the watcher proves, by actually
-        // emitting a create for a file created after this loop starts probing, that its scan is
-        // behind it and new files are being tracked for real.
+        // -integration.md phase 6 triage, item H). The watcher's first scan is asynchronous and
+        // reports nothing for what it finds, so a file created before that scan has listed the
+        // folder is indistinguishable, to the watcher, from one that was already there when
+        // watching began: its "create" is never emitted, however long anything then waits. A
+        // single canary has the identical race, so this retries a fresh one — a real, escalating
+        // wait, not a hope — until the watcher proves, by actually emitting a create for a file
+        // created after this loop starts probing, that its first scan is behind it and new files
+        // are being tracked for real.
         await proveWatching({
           write: (name) => fs.writeFile(path.join(root, name), 'x'),
           seen: (name) => events.some((e) => e.path === name && e.type === 'create'),

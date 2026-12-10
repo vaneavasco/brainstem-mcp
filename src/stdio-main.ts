@@ -34,7 +34,7 @@ import {
   ripgrepAbsentInstructionsNote,
   writeInstructionsTemplateIfMissing,
 } from './vault/instructions.ts';
-import { createLocalRuntime, type VaultRuntime } from './vault/runtime.ts';
+import { createLocalRuntime, type VaultRuntime, watchErrorCode } from './vault/runtime.ts';
 import { SERVER_INFO } from './version.ts';
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
@@ -345,12 +345,7 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
       onReconcileError: () => logger.warn('index reconcile failed; the next pass will retry'),
       onWatchError: (error) =>
         logger.warn(
-          {
-            code:
-              typeof (error as { code?: unknown } | null)?.code === 'string'
-                ? (error as { code: string }).code
-                : 'unknown',
-          },
+          { code: watchErrorCode(error) },
           'vault watcher error; the index reconciles instead',
         ),
       onIndexOverBudget: (state) =>

@@ -213,6 +213,13 @@ export interface LocalRuntimeOptions {
   indexCacheDeadClientSkipNotes?: number;
 }
 
+/** The `code` of a watcher error when it is a string, `'unknown'` otherwise: the only part of a
+ *  file-system error that is safe to log (the rest carries an absolute path). */
+export function watchErrorCode(error: unknown): string {
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  return typeof code === 'string' ? code : 'unknown';
+}
+
 export function mergeSettings(overrides: LocalRuntimeOptions['settings']): VaultSettings {
   return {
     dailyNotes: { ...DEFAULT_DAILY_NOTE_SETTINGS, ...(overrides?.dailyNotes ?? {}) },

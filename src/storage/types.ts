@@ -175,7 +175,8 @@ export interface StorageAdapter {
   /** `onError` surfaces the underlying watcher's own error event (e.g. an inotify overflow);
    *  optional so adapters/tests that don't wire it stay valid. */
   watch?(onChange: (e: ChangeEvent) => void, onError?: (error: unknown) => void): Unsubscribe;
-  /** Stats of the running watcher (folders tracked, folders without an OS watch); null when none. */
+  /** Stats of the most recently started watcher only (folders tracked, folders without a live
+   *  watch or whose listing failed); null once that one is stopped, even if an earlier one still runs. */
   watchStats?(): WatchStats | null;
   capabilities(): Caps;
   /** True when the adapter detected (or was told) that the filesystem holding the vault folds
