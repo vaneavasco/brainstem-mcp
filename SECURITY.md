@@ -62,17 +62,20 @@ covers another letter case or Unicode form of the name. `assertInsideRoot`
 the part that exists yet, so a Windows short name (`_BRAIN~1`) or a link inside the vault that
 points there is refused; a link that leads to the vault root itself is refused as a path. The
 reserved folder is also recognised by identity (same device and file number), for disks that do not
-report real names. Listing, search, the index and the file watcher follow no links (the watcher and
+report real names; this was confirmed on an NTFS disk mounted on Linux (Docker Desktop on Windows
+itself was not run). A name that opens an entry but is not in its folder's listing (a Windows short
+name) is refused, for folders and files, on any disk. Listing, search, the index and the file
+watcher do not walk into links; a link named as the base folder or inside a named path is followed
+only when it leads to an ordinary place inside the vault (the watcher and
 the index's own events do not pass `assertInsideRoot`: the watcher's `ignored` rule and
 `followSymlinks: false` cover them, and the index asks the adapter before it adds anything).
 
 Not covered:
 
-- The HTTP server in Docker Desktop on Windows or macOS (a Linux container working over the
-  host's disk), or a Linux host with the vault on an NTFS or FAT disk: the container cannot learn
-  real names, so a hidden folder typed by its Windows short name is not recognised there (the
-  reserved folder is, by identity).
-- A hidden file reached by its own Windows short name, on any Windows setup: the last path
-  component is not resolved, on purpose, because resolving it opens the file.
+- A short name set by hand that does not have the usual `NAME~1` shape (this needs prior access
+  to the disk).
 - Hard links to a file inside `_brainstem/` or inside a hidden folder.
 - The window between the check and the write.
+
+Not run, which is a statement about testing and not a known hole: the HTTP server in Docker
+Desktop on Windows and on macOS.
