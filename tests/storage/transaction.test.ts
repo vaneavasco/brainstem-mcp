@@ -746,6 +746,7 @@ describe('a folder that cannot be created', () => {
     expect(text).not.toContain(root);
     expect(text).not.toContain(path.basename(root));
     expect(text).not.toContain('mkdir');
+    expect(result.results[0]?.error).toContain('IO: Could not create folder notes/dangdir.');
     expect(await exists('_brainstem/newdir')).toBe(false);
   });
 });
@@ -759,5 +760,21 @@ describe('describeError', () => {
     const text = describeError(new Error(`ENOENT: no such file, mkdir '${root}'`));
     expect(text).not.toContain(root);
     expect(text).toMatch(/^INTERNAL: /);
+  });
+
+  it('keeps the error code of an unexpected error, never its message or path', () => {
+    const error = Object.assign(new Error(`ENOSPC: no space left, write '${root}/x.md'`), {
+      code: 'ENOSPC',
+    });
+    const text = describeError(error);
+    expect(text).toMatch(/^INTERNAL \(ENOSPC\): unexpected error/);
+    expect(text).not.toContain(root);
+    expect(text).not.toContain('no space left');
+  });
+
+  it.each(['/tmp/x', 42, 'enoent', 'E NOENT'])('does not echo a code of %j', (value) => {
+    const text = describeError(Object.assign(new Error('boom'), { code: value }));
+    expect(text).toMatch(/^INTERNAL: unexpected error/);
+    expect(text).not.toContain(String(value));
   });
 });

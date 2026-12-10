@@ -344,7 +344,11 @@ export function describeError(error: unknown): string {
   if (error instanceof VaultError) return `${error.code}: ${error.message}`;
   // Anything else is an unexpected failure whose message may carry the vault's location on disk;
   // it is reported the way the plain tools report it (see `src/tools/results.ts`).
-  return 'INTERNAL: unexpected error; try again or report it.';
+  // Only a system-style code (ENOSPC, EACCES, EXDEV) is kept, so "disk full" and "permission
+  // denied" can be told apart; it never carries a path, and the message is still dropped.
+  const code = (error as { code?: unknown } | null)?.code;
+  const kept = typeof code === 'string' && /^[A-Z0-9_]+$/.test(code) ? ` (${code})` : '';
+  return `INTERNAL${kept}: unexpected error; try again or report it.`;
 }
 
 /** `<ISO compact>-<6 hex>`, e.g. `20260830T121314123Z-9f2ab1`. */
