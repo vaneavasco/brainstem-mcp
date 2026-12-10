@@ -1,4 +1,4 @@
-import { MAX_BATCH, MAX_INDEX_BYTES } from '../storage/limits.ts';
+import { MAX_BATCH, MAX_INDEX_BYTES, WATCH_REFRESH_CONCURRENCY } from '../storage/limits.ts';
 import { isMarkdownPath, isReservedPath } from '../storage/path-policy.ts';
 import { type Note, type StorageAdapter, type Unsubscribe, VaultError } from '../storage/types.ts';
 import {
@@ -602,7 +602,32 @@ export class FrontmatterIndex {
     // create must not finish after a later delete of the same path and re-add it, and a burst of
     // events must not start an unbounded number of concurrent checks.
     let assetChain: Promise<void> = Promise.resolve();
-    return adapter.watch((event) => {
+    // Note events: at most WATCH_REFRESH_CONCURRENCY refreshes in flight. A path waits at most
+    // once; an event for a path being refreshed queues exactly one more refresh after it (what
+    // is on disk last wins).
+    const waiting = new Set<string>();
+    const inFlight = new Set<string>();
+    const again = new Set<string>();
+    let closed = false;
+    const pump = (): void => {
+      while (!closed && inFlight.size < WATCH_REFRESH_CONCURRENCY) {
+        const next = waiting.values().next();
+        if (next.done) return;
+        const path = next.value;
+        waiting.delete(path);
+        inFlight.add(path);
+        void this.refreshPath(adapter, path)
+          .catch(() => {
+            /* a transient read failure leaves the previous entry in place; the next event or the reconcile pass fixes it */
+          })
+          .finally(() => {
+            inFlight.delete(path);
+            if (again.delete(path) && !closed) waiting.add(path);
+            pump();
+          });
+      }
+    };
+    const unwatch = adapter.watch((event) => {
       if (!isMarkdownPath(event.path)) {
         const path = event.path;
         assetChain = assetChain.then(async () => {
@@ -620,12 +645,21 @@ export class FrontmatterIndex {
         return;
       }
       if (event.type === 'delete') {
+        // applied at once; remove() also makes an in-flight refresh of this path drop its result
+        waiting.delete(event.path);
+        again.delete(event.path);
         this.remove(event.path);
         return;
       }
-      void this.refreshPath(adapter, event.path).catch(() => {
-        /* a transient read failure leaves the previous entry in place; the next event or the reconcile pass fixes it */
-      });
+      if (inFlight.has(event.path)) again.add(event.path);
+      else waiting.add(event.path);
+      pump();
     }, onError);
+    return () => {
+      closed = true;
+      waiting.clear();
+      again.clear();
+      unwatch();
+    };
   }
 }

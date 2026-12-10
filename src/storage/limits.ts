@@ -216,3 +216,7 @@ export function extensionAllowedFor(mime: string, path: string): boolean {
   const lower = path.toLowerCase();
   return exts.some((ext) => lower.endsWith(ext));
 }
+
+/** How many note reads the index starts at once for watcher events. A moved-in folder arrives as
+ *  one synchronous burst of creates; the rest wait their turn. */
+export const WATCH_REFRESH_CONCURRENCY = 16;

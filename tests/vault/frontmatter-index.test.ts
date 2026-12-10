@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { sha256hex } from '../../src/auth/hash.ts';
+import { WATCH_REFRESH_CONCURRENCY } from '../../src/storage/limits.ts';
 import { LocalFSAdapter } from '../../src/storage/local-fs.ts';
 import type { StorageAdapter } from '../../src/storage/types.ts';
 import {
@@ -383,6 +384,186 @@ describe('attach, asset events', () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(index.assets().has('late.png')).toBe(false);
     detach();
+  });
+});
+
+describe('attach, note events', () => {
+  type Ev = { type: string; path: string };
+  interface Read {
+    path: string;
+    settle(hash: string): void;
+    fail(): void;
+  }
+
+  /** A watching adapter whose every `read` stays pending until the test settles it. */
+  function controlled() {
+    let emit: (event: Ev) => void = () => {};
+    const reads: Read[] = [];
+    let inFlight = 0;
+    let peak = 0;
+    const adapter = {
+      capabilities: () => ({ watch: true }),
+      watch: (cb: (event: Ev) => void) => {
+        emit = cb;
+        return () => {};
+      },
+      read: (p: string) =>
+        new Promise((resolve, reject) => {
+          inFlight += 1;
+          peak = Math.max(peak, inFlight);
+          reads.push({
+            path: p,
+            settle: (hash) => {
+              inFlight -= 1;
+              resolve({
+                path: p,
+                content: hash,
+                frontmatter: {},
+                body: hash,
+                hasFrontmatter: false,
+                meta: { size: hash.length, modifiedAt: new Date(0).toISOString() },
+                hash,
+              });
+            },
+            fail: () => {
+              inFlight -= 1;
+              reject(new Error('transient'));
+            },
+          });
+        }),
+    } as unknown as StorageAdapter;
+    return {
+      adapter,
+      reads,
+      emit: (e: Ev) => emit(e),
+      peak: () => peak,
+    };
+  }
+  const tick = () => new Promise((r) => setTimeout(r, 10));
+
+  it('200 creates never have more than WATCH_REFRESH_CONCURRENCY reads in flight, and all are indexed', async () => {
+    const index = FrontmatterIndex.empty();
+    const c = controlled();
+    const detach = index.attach(c.adapter);
+    try {
+      for (let i = 0; i < 200; i += 1) c.emit({ type: 'create', path: `n${i}.md` });
+      let done = 0;
+      while (done < 200) {
+        await tick();
+        expect(c.reads.length - done).toBeLessThanOrEqual(WATCH_REFRESH_CONCURRENCY);
+        for (; done < c.reads.length; done += 1) c.reads[done]?.settle(`h${done}`);
+      }
+      await tick();
+      expect(c.peak()).toBe(WATCH_REFRESH_CONCURRENCY);
+      for (let i = 0; i < 200; i += 1) expect(index.get(`n${i}.md`)).toBeDefined();
+    } finally {
+      detach();
+    }
+  });
+
+  it('two events for a path that is waiting start one read', async () => {
+    const index = FrontmatterIndex.empty();
+    const c = controlled();
+    const detach = index.attach(c.adapter);
+    try {
+      for (let i = 0; i < WATCH_REFRESH_CONCURRENCY; i += 1)
+        c.emit({ type: 'create', path: `busy${i}.md` });
+      c.emit({ type: 'create', path: 'w.md' });
+      c.emit({ type: 'update', path: 'w.md' });
+      for (const r of [...c.reads]) r.settle('x');
+      await tick();
+      expect(c.reads.filter((r) => r.path === 'w.md').length).toBe(1);
+    } finally {
+      detach();
+    }
+  });
+
+  it('an event during the read queues one more read, and the later result wins', async () => {
+    const index = FrontmatterIndex.empty();
+    const c = controlled();
+    const detach = index.attach(c.adapter);
+    try {
+      c.emit({ type: 'create', path: 'a.md' });
+      await tick();
+      c.emit({ type: 'update', path: 'a.md' });
+      c.emit({ type: 'update', path: 'a.md' });
+      await tick();
+      expect(c.reads.length).toBe(1);
+      c.reads[0]?.settle('first');
+      await tick();
+      expect(c.reads.length).toBe(2);
+      c.reads[1]?.settle('second');
+      await tick();
+      expect(c.reads.length).toBe(2);
+      expect(index.get('a.md')?.hash).toBe('second');
+    } finally {
+      detach();
+    }
+  });
+
+  it('a delete while the refresh is waiting means no read', async () => {
+    const index = FrontmatterIndex.empty();
+    const c = controlled();
+    const detach = index.attach(c.adapter);
+    try {
+      for (let i = 0; i < WATCH_REFRESH_CONCURRENCY; i += 1)
+        c.emit({ type: 'create', path: `busy${i}.md` });
+      c.emit({ type: 'create', path: 'gone.md' });
+      c.emit({ type: 'delete', path: 'gone.md' });
+      for (const r of [...c.reads]) r.settle('x');
+      await tick();
+      expect(c.reads.some((r) => r.path === 'gone.md')).toBe(false);
+      expect(index.get('gone.md')).toBeUndefined();
+    } finally {
+      detach();
+    }
+  });
+
+  it('a delete while the read is pending leaves the entry absent', async () => {
+    const index = FrontmatterIndex.empty();
+    const c = controlled();
+    const detach = index.attach(c.adapter);
+    try {
+      c.emit({ type: 'create', path: 'gone.md' });
+      await tick();
+      c.emit({ type: 'delete', path: 'gone.md' });
+      c.reads[0]?.settle('late');
+      await tick();
+      expect(index.get('gone.md')).toBeUndefined();
+      expect(c.reads.length).toBe(1);
+    } finally {
+      detach();
+    }
+  });
+
+  it('after unsubscribe no further read starts', async () => {
+    const index = FrontmatterIndex.empty();
+    const c = controlled();
+    const detach = index.attach(c.adapter);
+    for (let i = 0; i < WATCH_REFRESH_CONCURRENCY + 5; i += 1)
+      c.emit({ type: 'create', path: `n${i}.md` });
+    detach();
+    for (const r of [...c.reads]) r.settle('x');
+    await tick();
+    expect(c.reads.length).toBe(WATCH_REFRESH_CONCURRENCY);
+  });
+
+  it('a failed refresh does not stop the pool', async () => {
+    const index = FrontmatterIndex.empty();
+    const c = controlled();
+    const detach = index.attach(c.adapter);
+    try {
+      for (let i = 0; i < WATCH_REFRESH_CONCURRENCY + 1; i += 1)
+        c.emit({ type: 'create', path: `n${i}.md` });
+      c.reads[0]?.fail();
+      await tick();
+      expect(c.reads.length).toBe(WATCH_REFRESH_CONCURRENCY + 1);
+      c.reads[WATCH_REFRESH_CONCURRENCY]?.settle('ok');
+      await tick();
+      expect(index.get(`n${WATCH_REFRESH_CONCURRENCY}.md`)?.hash).toBe('ok');
+    } finally {
+      detach();
+    }
   });
 });
 
