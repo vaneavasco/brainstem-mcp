@@ -1,0 +1,320 @@
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { planMove, replanInLock } from '../../src/tools/move.ts';
+import type { ToolContext } from '../../src/tools/register.ts';
+import { type Harness, startHarness, text } from './harness.ts';
+
+/**
+ * vault_move splices each rewritten link at offsets taken from the index entry the link graph
+ * resolved. These tests hold it to one rule: a splice only ever lands in the very text those
+ * offsets were computed from. A note that changed in between is rewritten from a fresh plan when
+ * the move can still see the change under its lock, and is otherwise left byte-for-byte as the
+ * change left it and reported in `failed`.
+ */
+
+interface MoveResult {
+  linksUpdated: { path: string; count: number }[];
+  failed: { path: string; error: string }[];
+}
+
+const CHANGED = 'changed while the move ran';
+
+let h: Harness;
+
+beforeEach(async () => {
+  h = await startHarness();
+});
+
+afterEach(async () => {
+  await h.close();
+});
+
+/** A write as a tool makes it: through the adapter, then into the index. */
+async function toolWrite(p: string, content: string): Promise<void> {
+  h.runtime.index.applyNote(await h.runtime.adapter.write(p, content));
+}
+
+async function read(p: string): Promise<string> {
+  return text(await h.call('vault_read', { path: p }));
+}
+
+async function move(from: string, to: string): Promise<MoveResult> {
+  const mv = await h.call('vault_move', { from, to });
+  expect(mv.isError, text(mv)).toBeFalsy();
+  return mv.structuredContent as MoveResult;
+}
+
+/** Resolves once vault_move asks the write gate for its lock set, i.e. after its first plan. */
+function onMoveLock(src: string, before?: () => Promise<void>): Promise<void> {
+  const gate = h.runtime.gate;
+  const original = gate.withLock.bind(gate);
+  let signal!: () => void;
+  const reached = new Promise<void>((resolve) => {
+    signal = resolve;
+  });
+  gate.withLock = (async <T>(paths: readonly string[], fn: () => Promise<T>): Promise<T> => {
+    if (paths.includes(src)) {
+      signal();
+      if (before) await before();
+    }
+    return original(paths, fn);
+  }) as typeof gate.withLock;
+  return reached;
+}
+
+/** Runs `after` right after the move has renamed the file: after the plan made under the lock. */
+function afterAdapterMove(after: () => Promise<void>): void {
+  const adapter = h.runtime.adapter;
+  const original = adapter.move.bind(adapter);
+  adapter.move = (async (...args: Parameters<typeof original>) => {
+    const result = await original(...args);
+    await after();
+    return result;
+  }) as typeof original;
+}
+
+describe('vault_move rewrites only the text its link offsets came from', () => {
+  it('a note written while the move waits for its lock is rewritten at its new position', async () => {
+    await h.call('vault_write', { path: 'b.md', content: 'B\n' });
+    await h.call('vault_write', { path: 'a.md', content: 'see [[b]] here\n' });
+    const planned = onMoveLock('b.md');
+    // Holds a.md as a tool write would; the move, once planned, queues behind it.
+    const writer = h.runtime.gate.withLock(['a.md'], async () => {
+      await planned;
+      await toolWrite('a.md', 'A longer first line pushes the link along. see [[b]] here\n');
+    });
+    const result = move('b.md', 'notes/b2.md');
+    await writer;
+    const body = await result;
+    expect(body.failed).toEqual([]);
+    expect(body.linksUpdated).toEqual([{ path: 'a.md', count: 1 }]);
+    expect(await read('a.md')).toBe('A longer first line pushes the link along. see [[b2]] here\n');
+  });
+
+  it('a note whose index entry is replaced after the plan under the lock is reported, not written', async () => {
+    await h.call('vault_write', { path: 'b.md', content: 'B\n' });
+    await h.call('vault_write', { path: 'a.md', content: 'see [[b]] here\n' });
+    await h.call('vault_write', { path: 'c.md', content: 'also [[b]]\n' });
+    const edited = 'A longer first line pushes the link along. see [[b]] here\n';
+    afterAdapterMove(() => toolWrite('a.md', edited));
+    const body = await move('b.md', 'notes/b2.md');
+    expect(await read('a.md')).toBe(edited);
+    expect(body.failed).toEqual([
+      { path: 'a.md', error: expect.stringContaining(`${CHANGED}; its links to notes/b2.md`) },
+    ]);
+    expect(body.linksUpdated).toEqual([{ path: 'c.md', count: 1 }]);
+    expect(await read('c.md')).toBe('also [[b2]]\n');
+  });
+
+  it('a note changed on disk that the index has not seen yet is reported, not written', async () => {
+    await h.call('vault_write', { path: 'b.md', content: 'B\n' });
+    await h.call('vault_write', { path: 'a.md', content: 'see [[b]] here\n' });
+    const edited = 'A longer first line pushes the link along. see [[b]] here\n';
+    afterAdapterMove(() => fs.writeFile(path.join(h.root, 'a.md'), edited));
+    const body = await move('b.md', 'notes/b2.md');
+    expect(await fs.readFile(path.join(h.root, 'a.md'), 'utf8')).toBe(edited);
+    expect(body.failed).toEqual([{ path: 'a.md', error: expect.stringContaining(CHANGED) }]);
+    expect(body.linksUpdated).toEqual([]);
+  });
+
+  it('a link the graph hands back that is not in its note’s current entry is reported and warned', async () => {
+    await h.call('vault_write', { path: 'b.md', content: 'B\n' });
+    await h.call('vault_write', { path: 'a.md', content: 'see [[b]] here\n' });
+    await h.call('vault_write', { path: 'c.md', content: 'also [[b]]\n' });
+    const graph = h.runtime.graph;
+    const backlinks = graph.backlinks.bind(graph);
+    // A stale answer: a copy of a.md's link, not the object its current index entry holds.
+    graph.backlinks = (p: string) =>
+      backlinks(p).map((b) => (b.source === 'a.md' ? { ...b, link: { ...b.link } } : b));
+
+    const log = vi.fn();
+    const tc: ToolContext = { runtime: h.runtime, log, readOnly: false };
+    const first = await planMove(tc, 'b.md', 'notes/b2.md', [], undefined);
+    const plan = replanInLock(tc, first, []);
+    expect([...plan.rewritesBySource.keys()]).toEqual(['c.md']);
+    expect(plan.failed).toEqual([{ path: 'a.md', error: expect.stringContaining(CHANGED) }]);
+    expect(log).toHaveBeenCalledTimes(1);
+    const warned = String((log.mock.calls[0]?.[0] as Error | undefined)?.message);
+    expect(warned).toMatch(/^vault_move: 1 link/);
+    expect(warned).not.toContain('a.md');
+
+    const body = await move('b.md', 'notes/b2.md');
+    expect(body.failed).toEqual([{ path: 'a.md', error: expect.stringContaining(CHANGED) }]);
+    expect(body.linksUpdated).toEqual([{ path: 'c.md', count: 1 }]);
+    expect(await read('a.md')).toBe('see [[b]] here\n');
+  });
+
+  it('a folder move rewrites the notes inside it at their new paths', async () => {
+    await h.call('vault_write', {
+      path: 'folder/p.md',
+      content: 'see [[folder/q]] and [[folder/q#H|q]]\n',
+    });
+    await h.call('vault_write', { path: 'folder/q.md', content: '# H\n' });
+    await h.call('vault_write', {
+      path: 'r.md',
+      content: 'outside [[folder/p]] and [x](folder/q.md)\n',
+    });
+    const body = await move('folder', 'archive/f2');
+    expect(body.failed).toEqual([]);
+    expect(await read('archive/f2/p.md')).toBe('see [[archive/f2/q]] and [[archive/f2/q#H|q]]\n');
+    expect(await read('r.md')).toBe('outside [[archive/f2/p]] and [x](archive/f2/q.md)\n');
+  });
+
+  it('a note that starts linking to the moved note while the move waits is reported, not written', async () => {
+    await h.call('vault_write', { path: 'b.md', content: 'B\n' });
+    await h.call('vault_write', { path: 'a.md', content: 'see [[b]] here\n' });
+    await h.call('vault_write', { path: 'c.md', content: 'nothing yet\n' });
+    const planned = onMoveLock('b.md');
+    const writer = h.runtime.gate.withLock(['b.md'], async () => {
+      await planned;
+      await toolWrite('c.md', 'now [[b]] too\n');
+    });
+    const result = move('b.md', 'notes/b2.md');
+    await writer;
+    const body = await result;
+    expect(await read('c.md')).toBe('now [[b]] too\n');
+    expect(body.failed).toEqual([{ path: 'c.md', error: expect.stringContaining(CHANGED) }]);
+    expect(body.linksUpdated).toEqual([{ path: 'a.md', count: 1 }]);
+    expect(await read('a.md')).toBe('see [[b2]] here\n');
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Property: random notes, random edits at random points of the move, then the move. Every note
+// either has its links to the moved note rewritten and every other character unchanged, or is
+// byte-identical to what its edit left and is named in `failed`. Never anything else.
+
+function prng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+type Token = 'word' | 'other' | 'wiki' | 'heading' | 'alias' | 'embed' | 'md';
+const TOKENS: readonly Token[] = [
+  'word',
+  'word',
+  'other',
+  'wiki',
+  'heading',
+  'alias',
+  'embed',
+  'md',
+];
+const WORDS = ['alpha', 'beta words here', 'x', 'a longer stretch of plain text', '—', 'ü'];
+const TARGET_LINKS: ReadonlySet<Token> = new Set(['wiki', 'heading', 'alias', 'embed', 'md']);
+
+/** A note's text before the move, and what a correct rewrite of it reads after `t` → moved/t2. */
+function render(
+  tokens: Token[],
+  words: string[],
+  folder: string,
+): { before: string; after: string } {
+  const up = folder === '' ? '' : '../';
+  const forms: Record<Exclude<Token, 'word'>, [string, string]> = {
+    other: ['[[o1]]', '[[o1]]'],
+    wiki: ['[[t]]', '[[t2]]'],
+    heading: ['[[t#H]]', '[[t2#H]]'],
+    alias: ['[[t|tee]]', '[[t2|tee]]'],
+    embed: ['![[t]]', '![[t2]]'],
+    md: ['[see](t.md)', `[see](${up}moved/t2.md)`],
+  };
+  const parts = tokens.map((tok, i): [string, string] => {
+    if (tok !== 'word') return forms[tok];
+    const w = words[i] ?? '';
+    return [w, w];
+  });
+  return {
+    before: `${parts.map((p) => p[0]).join(' ')}\n`,
+    after: `${parts.map((p) => p[1]).join(' ')}\n`,
+  };
+}
+
+interface Doc {
+  path: string;
+  folder: string;
+  tokens: Token[];
+  words: string[];
+}
+
+function randomDoc(r: () => number, p: string, folder: string): Doc {
+  const n = 1 + Math.floor(r() * 8);
+  const pick = <T>(xs: readonly T[]): T => xs[Math.floor(r() * xs.length)] as T;
+  return {
+    path: p,
+    folder,
+    tokens: Array.from({ length: n }, () => pick(TOKENS)),
+    words: Array.from({ length: n }, () => pick(WORDS)),
+  };
+}
+
+const linksToTarget = (d: Doc) => d.tokens.some((t) => TARGET_LINKS.has(t));
+
+describe('vault_move under random edits (property)', () => {
+  for (const seed of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
+    it(`seed ${seed}`, async () => {
+      const r = prng(seed);
+      await h.call('vault_write', { path: 't.md', content: '# H\nbody\n' });
+      await h.call('vault_write', { path: 'o1.md', content: 'other\n' });
+      const docs: Doc[] = [];
+      for (let i = 0; i < 8; i += 1) {
+        const folder = r() < 0.4 ? 'sub' : '';
+        docs.push(randomDoc(r, `${folder === '' ? '' : `${folder}/`}s${i}.md`, folder));
+      }
+      for (const d of docs) {
+        await h.call('vault_write', {
+          path: d.path,
+          content: render(d.tokens, d.words, d.folder).before,
+        });
+      }
+
+      type When = 'before' | 'between' | 'after';
+      const edits = new Map<string, { doc: Doc; when: When; disk: boolean }>();
+      for (const d of docs) {
+        if (r() < 0.5) continue;
+        const when = (['before', 'between', 'after'] as const)[Math.floor(r() * 3)] as When;
+        const disk = r() < 0.3;
+        // A change the server cannot see in time to plan for (on disk only, or after the plan
+        // under the lock) is only made to a note that already links to t: a note that starts
+        // linking then is the same as one that links to a note that has just moved away.
+        if ((disk || when === 'after') && !linksToTarget(d)) continue;
+        edits.set(d.path, { doc: randomDoc(r, d.path, d.folder), when, disk });
+      }
+      const apply = async (when: When) => {
+        for (const [p, e] of edits) {
+          if (e.when !== when) continue;
+          const content = render(e.doc.tokens, e.doc.words, e.doc.folder).before;
+          if (e.disk) await fs.writeFile(path.join(h.root, p), content);
+          else await toolWrite(p, content);
+        }
+      };
+
+      await apply('before');
+      void onMoveLock('t.md', () => apply('between'));
+      afterAdapterMove(() => apply('after'));
+      const body = await move('t.md', 'moved/t2.md');
+
+      const failed = new Map(body.failed.map((f) => [f.path, f.error]));
+      for (const d of docs) {
+        const e = edits.get(d.path);
+        const now = e?.doc ?? d;
+        const { before, after } = render(now.tokens, now.words, now.folder);
+        const final = await fs.readFile(path.join(h.root, d.path), 'utf8');
+        const label = `seed ${seed} ${d.path} (${e ? `edited ${e.when}${e.disk ? ' on disk' : ''}` : 'not edited'})`;
+        if (failed.has(d.path)) {
+          expect(final, label).toBe(before);
+          expect(e, `${label}: an unedited note must not fail`).toBeDefined();
+          expect(failed.get(d.path), label).toContain(CHANGED);
+        } else {
+          expect(final, label).toBe(after);
+        }
+      }
+    });
+  }
+});

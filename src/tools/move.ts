@@ -13,41 +13,49 @@ export interface MovedPath {
   kind: 'note' | 'asset';
 }
 
-/** Everything vault_move derives from the pre-move index before taking any lock. */
+/** The rewrites planned for one source note, and the version of it they were computed from. */
+export interface SourceRewrites {
+  /** Hash of the index entry whose `links` the rewrites' offsets belong to: only text with this
+   *  hash is ever spliced, and the write carries it as `expectedHash`. A move keeps a file's
+   *  content, so this also names a source that moved with a folder, at its new path. */
+  hash: string;
+  rewrites: { link: LinkRef; newPath: string }[];
+}
+
+/** What vault_move derives from the index and the graph: before the lock, to choose the lock
+ *  set (`planMove`); under the lock, to apply (`replanInLock`). */
 export interface MovePlan {
   src: string;
   dst: string;
+  /** The `updateLinks` argument as given (the default depends on what `src` is). */
+  updateLinks: boolean | undefined;
   /** True when src is a single indexed note or asset (not a folder). */
   singleFile: boolean;
   moved: MovedPath[];
-  rewritesBySource: Map<string, { link: LinkRef; newPath: string }[]>;
+  rewritesBySource: Map<string, SourceRewrites>;
+  /** Sources known at plan time not to be rewritten (see `replanInLock`), already worded. */
+  failed: { path: string; error: string }[];
   canvasPaths: string[];
   lockPaths: string[];
   movedNewPathByOld: Map<string, string>;
   movedLower: Map<string, string>;
 }
 
-/**
- * Plans a move: which paths rename, which notes and canvases may need link rewrites, and the
- * full lock set. Pure derivation from the pre-move index/graph plus one `adapter.list` for
- * canvases — nothing here mutates the vault.
- */
-export async function planMove(
-  tc: ToolContext,
-  src: string,
-  dst: string,
-  under: { path: string; kind: 'note' | 'asset' }[],
-  updateLinks: boolean | undefined,
-): Promise<MovePlan> {
-  const { adapter, index, graph } = tc.runtime;
+type Under = { path: string; kind: 'note' | 'asset' }[];
+
+/** The `failed[]` text for a source whose links were left as they are. */
+export function changedWhileMoving(newPaths: Iterable<string>): string {
+  return (
+    `changed while the move ran; its links to ${[...new Set(newPaths)].join(', ')} were not ` +
+    'updated: re-read the note and fix them'
+  );
+}
+
+/** The paths this move renames, from the index as it is now. */
+function movedPaths(tc: ToolContext, src: string, dst: string, under: Under) {
+  const { index } = tc.runtime;
   const isNote = index.get(src) !== undefined;
   const isAsset = !isNote && index.assets().has(src);
-  const effectiveUpdateLinks = updateLinks ?? (isNote || isAsset || under.length > 0);
-
-  // The set of paths this move renames, computed from the pre-move index (a single note or
-  // asset, or every note/asset currently under a moved folder). Used to keep the index
-  // coherent regardless of updateLinks, and — when link rewriting is enabled — to resolve
-  // backlinks and build the canvas file-node mapping.
   const moved: MovedPath[] =
     isNote || isAsset
       ? [{ oldPath: src, newPath: dst, kind: isNote ? 'note' : 'asset' }]
@@ -56,24 +64,36 @@ export async function planMove(
           newPath: `${dst}/${entry.path.slice(src.length + 1)}`,
           kind: entry.kind,
         }));
+  return { isNote, isAsset, moved };
+}
 
-  // Every link in the vault resolving to a moved path, collected from the graph *before* the
-  // move (so this is O(backlinks), not O(vault)) — excludes same-file anchors (`[[#x]]`,
-  // target === ''), which never carry a path and so are never rewritten. A moved note that
-  // links to *another* moved note lands here too (source === one of `moved`'s old paths); it
-  // is written back at its own new path once applyLinkRewrites remaps it.
-  const rewritesBySource = new Map<string, { link: LinkRef; newPath: string }[]>();
+/**
+ * The first plan, made before the lock: it only chooses the lock set (the moved paths old and
+ * new, every note the graph says links to them, every canvas). What is applied is planned again
+ * under that lock by `replanInLock`. Nothing here mutates the vault.
+ */
+export async function planMove(
+  tc: ToolContext,
+  src: string,
+  dst: string,
+  under: Under,
+  updateLinks: boolean | undefined,
+): Promise<MovePlan> {
+  const { adapter, graph } = tc.runtime;
+  const { isNote, isAsset, moved } = movedPaths(tc, src, dst, under);
+  const effectiveUpdateLinks = updateLinks ?? (isNote || isAsset || under.length > 0);
+
+  // Every note linking to a moved path, from the graph (O(backlinks), not O(vault)). Same-file
+  // anchors (`[[#x]]`, target '') carry no path and are never rewritten.
+  const sources = new Set<string>();
   if (effectiveUpdateLinks) {
     // Link rewriting starts from a full rebuild, not from whatever the incremental updates
-    // accumulated: a stale backlink here would leave a link pointing at nothing (ADR 0010).
+    // accumulated (ADR 0010). Only this first plan pays it: the plan under the lock reads the
+    // graph as it stands, and checks every link it takes against the index (`replanInLock`).
     graph.refresh();
     for (const m of moved) {
-      for (const bl of graph.backlinks(m.oldPath)) {
-        if (bl.link.target === '') continue;
-        const list = rewritesBySource.get(bl.source) ?? [];
-        list.push({ link: bl.link, newPath: m.newPath });
-        rewritesBySource.set(bl.source, list);
-      }
+      for (const bl of graph.backlinks(m.oldPath))
+        if (bl.link.target !== '') sources.add(bl.source);
     }
   }
 
@@ -94,7 +114,7 @@ export async function planMove(
       dst,
       ...moved.map((m) => m.oldPath),
       ...moved.map((m) => m.newPath),
-      ...rewritesBySource.keys(),
+      ...sources,
       ...canvasPaths,
     ]),
   ];
@@ -102,12 +122,105 @@ export async function planMove(
   return {
     src,
     dst,
+    updateLinks,
     singleFile: isNote || isAsset,
     moved,
-    rewritesBySource,
+    rewritesBySource: new Map(),
+    failed: [],
     canvasPaths,
     lockPaths,
     movedNewPathByOld: new Map(moved.map((m) => [m.oldPath, m.newPath])),
+    movedLower: new Map(moved.map((m) => [m.oldPath.toLowerCase(), m.newPath])),
+  };
+}
+
+/**
+ * The plan that is applied, made under the lock `first.lockPaths` and in ONE synchronous step:
+ * no `await` between reading the graph's backlinks and recording the index entries they belong
+ * to, so nothing can change either in between. `under` is the folder's content read under the
+ * same lock (a folder that gained or lost a note since `first` moves what it holds now).
+ *
+ * A backlink is used only when its `LinkRef` is one of the very objects of its source's current
+ * index entry, and the source's part of the plan records that entry's hash: the offsets and the
+ * text they index are then known to belong together, and `applyLinkRewrites` splices only text
+ * with that hash. A source is not rewritten, and is reported in `failed` instead, when:
+ * - one of its backlinks is not in its current entry (the graph and the index disagree; one
+ *   warning for the whole move, a count and no path), or
+ * - the path it would be written at is not in the lock set (it started linking to a moved path
+ *   after the first plan, so nothing serializes this write against another).
+ */
+export function replanInLock(tc: ToolContext, first: MovePlan, under: Under): MovePlan {
+  const { index, graph } = tc.runtime;
+  const { src, dst, updateLinks } = first;
+  const { isNote, isAsset, moved } = movedPaths(tc, src, dst, under);
+  const effectiveUpdateLinks = updateLinks ?? (isNote || isAsset || under.length > 0);
+  const movedNewPathByOld = new Map(moved.map((m) => [m.oldPath, m.newPath]));
+  const locked = new Set(first.lockPaths);
+
+  const rewritesBySource = new Map<string, SourceRewrites>();
+  const refused = new Map<string, string[]>(); // source -> the new paths it links to
+  const refuse = (source: string, newPath: string) => {
+    const list = refused.get(source);
+    if (list) list.push(newPath);
+    else refused.set(source, [newPath]);
+  };
+  let staleLinks = 0;
+  if (effectiveUpdateLinks) {
+    const current = new Map<string, ReadonlySet<LinkRef> | null>();
+    for (const m of moved) {
+      for (const bl of graph.backlinks(m.oldPath)) {
+        if (bl.link.target === '') continue;
+        let links = current.get(bl.source);
+        if (links === undefined) {
+          const entry = index.get(bl.source);
+          links = entry ? new Set(entry.links) : null;
+          current.set(bl.source, links);
+          if (entry) rewritesBySource.set(bl.source, { hash: entry.hash, rewrites: [] });
+        }
+        if (links === null || !links.has(bl.link)) {
+          staleLinks += 1;
+          refuse(bl.source, m.newPath);
+          continue;
+        }
+        const actualPath = movedNewPathByOld.get(bl.source) ?? bl.source;
+        if (!locked.has(actualPath)) {
+          refuse(bl.source, m.newPath);
+          continue;
+        }
+        rewritesBySource.get(bl.source)?.rewrites.push({ link: bl.link, newPath: m.newPath });
+      }
+    }
+  }
+
+  const failed: { path: string; error: string }[] = [];
+  for (const [source, newPaths] of refused) {
+    const planned = rewritesBySource.get(source);
+    for (const r of planned?.rewrites ?? []) newPaths.push(r.newPath);
+    rewritesBySource.delete(source);
+    failed.push({
+      path: movedNewPathByOld.get(source) ?? source,
+      error: changedWhileMoving(newPaths),
+    });
+  }
+  for (const [source, planned] of rewritesBySource) {
+    if (planned.rewrites.length === 0) rewritesBySource.delete(source);
+  }
+  if (staleLinks > 0) {
+    tc.log(
+      new Error(
+        `vault_move: ${staleLinks} link(s) from the link graph were not in their note's current ` +
+          'index entry; those notes were reported in failed[], not rewritten',
+      ),
+    );
+  }
+
+  return {
+    ...first,
+    singleFile: isNote || isAsset,
+    moved,
+    rewritesBySource,
+    failed,
+    movedNewPathByOld,
     movedLower: new Map(moved.map((m) => [m.oldPath.toLowerCase(), m.newPath])),
   };
 }
@@ -128,14 +241,14 @@ export async function applyLinkRewrites(
   const { adapter, index, graph } = tc.runtime;
   const { rewritesBySource, canvasPaths, movedNewPathByOld, movedLower } = plan;
   const linksUpdated: { path: string; count: number }[] = [];
-  const failed: { path: string; error: string }[] = [];
+  const failed: { path: string; error: string }[] = [...plan.failed];
 
   if (rewritesBySource.size > 0) {
     // Is the moved note/asset's bare basename still the only one in the vault after the move?
     // (Reuses VaultGraph's own resolution rules instead of re-implementing them.) Computed once
     // per distinct new path before the loop: the loop's own writes never change which names exist.
     const basenameUnique = new Map<string, boolean>();
-    for (const rewrites of rewritesBySource.values()) {
+    for (const { rewrites } of rewritesBySource.values()) {
       for (const { newPath } of rewrites) {
         if (basenameUnique.has(newPath)) continue;
         const bare = isMarkdownPath(newPath) ? baseName(newPath.slice(0, -3)) : baseName(newPath);
@@ -143,12 +256,21 @@ export async function applyLinkRewrites(
       }
     }
 
-    for (const [source, rewrites] of rewritesBySource) {
+    for (const [source, { hash, rewrites }] of rewritesBySource) {
       // A moved note that itself links to another moved note is written at its *new* path — by
       // now it has already moved.
       const actualPath = movedNewPathByOld.get(source) ?? source;
       try {
-        const expectedSourceHash = index.get(actualPath)?.hash;
+        // The offsets belong to the text with `hash` (see replanInLock): anything else on disk
+        // now, whether a write the index has seen or one it has not, is left exactly as it is.
+        const note = await adapter.read(actualPath);
+        if (note.hash !== hash) {
+          failed.push({
+            path: actualPath,
+            error: changedWhileMoving(rewrites.map((r) => r.newPath)),
+          });
+          continue;
+        }
         const targetRewrites: TargetRewrite[] = rewrites.map(({ link, newPath }) => ({
           link,
           newTarget: newTargetText(link, newPath, {
@@ -156,12 +278,9 @@ export async function applyLinkRewrites(
             basenameUnique: basenameUnique.get(newPath) === true,
           }),
         }));
-        const note = await adapter.read(actualPath);
         const newContent = rewriteLinks(note.content, targetRewrites);
         if (newContent === note.content) continue;
-        const written = await adapter.write(actualPath, newContent, {
-          expectedHash: expectedSourceHash,
-        });
+        const written = await adapter.write(actualPath, newContent, { expectedHash: hash });
         index.applyNote(written);
         linksUpdated.push({ path: actualPath, count: targetRewrites.length });
       } catch (error) {

@@ -10,7 +10,7 @@ import { isMarkdownPath, normalizeVaultPath, parentDir } from '../storage/path-p
 import { fitWithinBudget, roomBeside } from '../vault/budget.ts';
 import { MOVE_OR_DELETE, READ_ONLY } from './annotations.ts';
 import { ExpectedHashArg } from './args.ts';
-import { applyLinkRewrites, planMove } from './move.ts';
+import { applyLinkRewrites, planMove, replanInLock } from './move.ts';
 import { locked, type ToolContext, touch } from './register.ts';
 import { GUIDE_POINTER, guarded, okJson } from './results.ts';
 
@@ -191,7 +191,8 @@ export function registerManageTools(server: McpServer, tc: ToolContext): void {
         'By default, wikilinks, markdown links and canvas file nodes elsewhere in the vault that point ' +
         'at the moved note(s) are rewritten to the new location (mirroring Obsidian); set ' +
         'updateLinks:false to restore the old behaviour of never rewriting them. Links whose target is ' +
-        'ambiguous are reported, never guessed, and left untouched. expectedHash is only honoured when ' +
+        'ambiguous are reported, never guessed, and left untouched; a note that changes while the move ' +
+        'runs is listed in failed, not rewritten. expectedHash is only honoured when ' +
         'moving a single file (not a folder).',
       inputSchema: z.strictObject({
         from: z.string(),
@@ -220,8 +221,11 @@ export function registerManageTools(server: McpServer, tc: ToolContext): void {
         const src = normalizeVaultPath(from);
         const dst = normalizeVaultPath(to);
         // entriesUnder: folder contents, tagged by kind — empty when src is a single file.
-        const plan = await planMove(tc, src, dst, entriesUnder(src), updateLinks);
-        return locked(tc, plan.lockPaths, async () => {
+        // The first plan only chooses the lock set; the plan that is applied is made again under
+        // the lock, synchronously, right before the rename (see replanInLock in move.ts).
+        const first = await planMove(tc, src, dst, entriesUnder(src), updateLinks);
+        return locked(tc, first.lockPaths, async () => {
+          const plan = replanInLock(tc, first, entriesUnder(src));
           await adapter.move(src, dst, { expectedHash });
 
           // Keep the index coherent for a single note/asset or a whole folder — unconditionally,
