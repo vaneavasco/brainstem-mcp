@@ -1426,8 +1426,18 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     await tick(f.watcher);
     expect(f.events).toEqual([{ type: 'update', path: 'bad/c.md' }]);
     expect(codes(f)).toEqual(['ENOSPC']);
-    // Its watch opens: what was recorded is dropped, and no tick looks at its files any more.
+    // Edited again, then its watch opens: the tick that opens it compares what was recorded
+    // first, then drops it, and no later tick looks at its files.
+    f.events.length = 0;
+    await write('bad/b.md', 'one, and longer still');
     failFor.length = 0;
+    await tick(f.watcher); // opens it
+    expect(f.opens.get('bad')).toBe(1);
+    expect(f.events).toEqual([{ type: 'update', path: 'bad/b.md' }]);
+    const files = (
+      f.watcher as unknown as { folders: Map<string, { files: Map<string, string> }> }
+    ).folders.get('bad')?.files;
+    expect([...(files?.values() ?? [])]).toEqual(['', '']);
     const badAbs = path.join(root, 'bad');
     let fileLstats = 0;
     const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
@@ -1436,21 +1446,15 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
       return real(p, ...rest);
     }) as never);
     try {
-      await tick(f.watcher); // opens it
       await tick(f.watcher); // finds it alive
     } finally {
       spy.mockRestore();
     }
-    expect(f.opens.get('bad')).toBe(1);
     expect(codes(f)).toEqual(['ENOSPC', WATCH_RESUMED_CODE]);
     expect(fileLstats).toBe(0);
-    const files = (
-      f.watcher as unknown as { folders: Map<string, { files: Map<string, string> }> }
-    ).folders.get('bad')?.files;
-    expect([...(files?.values() ?? [])]).toEqual(['', '']);
   });
 
-  it('a folder that lost its watch has its stamps recorded by the first tick, compared after it', async () => {
+  it('a folder that loses its watch records its stamps then: an edit before the next tick is reported', async () => {
     await write('keep/a.md', 'one');
     const failFor: string[] = [];
     const f = start({ retryMs: BY_HAND, settleTicks: 3 }, failFor);
@@ -1458,13 +1462,36 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     failFor.push('keep');
     f.handleErrors.get('keep')?.(Object.assign(new Error('watch broke'), { code: 'EBROKE' }));
     await f.watcher.whenIdle();
-    // The first tick cannot open it again: it records what it finds and reports nothing.
-    await tick(f.watcher);
-    expect(f.events).toEqual([]);
+    // Edited after the break, before any tick: the first tick, which cannot open the watch
+    // again, compares against what was recorded at the break.
     await write('keep/a.md', 'one, and longer');
     await tick(f.watcher);
     expect(f.events).toEqual([{ type: 'update', path: 'keep/a.md' }]);
+    await tick(f.watcher);
+    expect(f.events).toHaveLength(1);
     expect(codes(f)).toEqual(['EBROKE']);
+  });
+
+  it('an edit made while a watch was broken again in its episode is reported by the tick that reopens it', async () => {
+    await write('keep/a.md', 'one');
+    const failFor = ['keep'];
+    const f = start({ retryMs: BY_HAND, settleTicks: 10 }, failFor);
+    await f.watcher.ready;
+    failFor.length = 0;
+    await tick(f.watcher); // opens it
+    await tick(f.watcher); // finds it alive: the episode's resume is reported
+    expect(codes(f)).toEqual(['ENOSPC', WATCH_RESUMED_CODE]);
+    // It breaks again within the episode (silent), cannot be opened, and a note is edited.
+    f.handleErrors.get('keep')?.(Object.assign(new Error('watch broke'), { code: 'EBROKE' }));
+    await f.watcher.whenIdle();
+    failFor.push('keep');
+    await tick(f.watcher);
+    await write('keep/a.md', 'one, edited while unwatched');
+    failFor.length = 0;
+    // No second resume can come in this episode: only the stamps can tell.
+    await tick(f.watcher);
+    expect(f.events).toEqual([{ type: 'update', path: 'keep/a.md' }]);
+    expect(codes(f)).toEqual(['ENOSPC', WATCH_RESUMED_CODE]);
   });
 
   it('a folder whose watch broke gets a new watch from the retry timer', async () => {

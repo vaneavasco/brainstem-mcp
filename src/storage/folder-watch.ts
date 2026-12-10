@@ -34,6 +34,10 @@ export const WATCH_SETTLE_TICKS = 10;
  *  from a listing, so the caller should reconcile. */
 export const WATCH_RESUMED_CODE = 'WATCH_RESUMED';
 
+/** A known file's value in `Folder.files` while no stamp is kept for it (events mode, a folder
+ *  with a watch: its events say what changed). */
+const NO_STAMP = '';
+
 /** The part of fs.FSWatcher this module uses. */
 export interface DirWatchHandle {
   on(event: 'error', listener: (error: unknown) => void): unknown;
@@ -102,9 +106,13 @@ interface Folder {
    *  buys at most one, so a folder that can never be listed (a name the system cannot open
    *  again, a stale cached listing) costs nothing more. */
   listed: boolean;
-  /** Regular files by name; the value is the `size:mtimeMs` stamp in polling mode and, in events
-   *  mode, while the folder has no watch (`stamping`); otherwise '' (no stamp recorded). */
+  /** Regular files by name; the value is the file's stamp (`size:mtime`) when the folder is
+   *  stamped (`stamping`), else `NO_STAMP`. */
   files: Map<string, string>;
+  /** Events mode: `files` holds stamps recorded while the folder had no watch, not yet compared
+   *  since its watch opened again. The tick that reopens the watch compares them, then drops
+   *  them (`dropStamps`). */
+  stamped: boolean;
   subs: Set<string>;
   /** Which of this folder's failures have been reported: each is reported once, when it starts,
    *  not on every pass while it lasts. Dropping the folder drops them. */
@@ -185,9 +193,13 @@ type Confirmation = 'real' | 'handled' | 'unconfirmed';
  * |                           | kept with its watch, counts in `failed`, reported once        |
  * |                           | (`reported.listing`, cleared by a confirmed listing)          |
  * | not watchable, or its     | `failed`: still listed, counts in `failed`, and compared by   |
- * | watch broke               | stamps like a folder in polling mode (`stamping`: the first   |
- * |                           | tick records, later ones report `update`s; dropped once it is |
- * |                           | watched again). One episode per failure: reported once        |
+ * | watch broke               | stamps like a folder in polling mode (`stamping`: recorded at |
+ * |                           | its first listing, or when its watch breaks; every tick, the  |
+ * |                           | one that opens the watch again included, reports an `update`  |
+ * |                           | for a changed stamp; dropped once it is watched again). So an |
+ * |                           | edit is reported within one retry period, except one made in  |
+ * |                           | the instant between the watch's last event and its break.     |
+ * |                           | One episode per failure: reported once                        |
  * |                           | (`reported.watch`), its resume reported once (the first tick  |
  * |                           | that finds the watch opened again alive: `reported.resumed`); |
  * |                           | further breaks are silent until the watch has held for        |
@@ -629,6 +641,7 @@ export class FolderWatcher {
     folder.listed = true;
     if (folder.rel === '') this.rootLost = false; // polling: the pass found the root again
     if (!probes) return { listing, stamps: null };
+    if (this.pollMs === null) folder.stamped = true;
     const stamps = new Map<string, string | null>();
     for (const [name, probe] of probes) {
       if (probe.state === 'error') {
@@ -700,8 +713,6 @@ export class FolderWatcher {
       folder.handle = handle;
       folder.failed = false;
       folder.held = 0;
-      // Watched again: its events say what changes, and stamps would only go stale.
-      for (const name of folder.files.keys()) folder.files.set(name, '');
     } catch (error) {
       folder.failed = true;
       this.reportWatchFailure(folder, error);
@@ -723,6 +734,7 @@ export class FolderWatcher {
       held: 0,
       unconfirmed: false,
       listed: false,
+      stamped: false,
       files: new Map(),
       subs: new Set(),
       reported: { listing: false, pass: false, watch: false, resumed: false, entries: new Set() },
@@ -735,7 +747,7 @@ export class FolderWatcher {
     for (const [name, kind] of survey.listing) {
       const entryRel = childRel(rel, name);
       if (kind === 'file') {
-        const stamp = survey.stamps ? survey.stamps.get(name) : '';
+        const stamp = survey.stamps ? survey.stamps.get(name) : NO_STAMP;
         if (stamp === undefined || stamp === null) continue;
         folder.files.set(name, stamp);
         if (announce) this.emit('create', entryRel);
@@ -751,7 +763,23 @@ export class FolderWatcher {
    *  mode while it has no watch (`failed`), so that an edit, which a listing alone cannot show, is
    *  found by the retry tick and not only by the timed reconcile. */
   private stamping(folder: Folder): boolean {
-    return this.pollMs !== null || folder.failed;
+    return this.pollMs !== null || folder.failed || folder.stamped;
+  }
+
+  /** Records what `probes` (one `stampAll`, confirmed) found for the files `folder` knows. */
+  private recordStamps(folder: Folder, probes: Map<string, Probe>): void {
+    for (const [name, probe] of probes) {
+      if (probe.state === 'found' && probe.kind === 'file' && folder.files.has(name)) {
+        folder.files.set(name, probe.stamp);
+      }
+    }
+    folder.stamped = true;
+  }
+
+  /** Its watch is back: its events say what changes from now on, and stamps would go stale. */
+  private dropStamps(folder: Folder): void {
+    for (const name of folder.files.keys()) folder.files.set(name, NO_STAMP);
+    folder.stamped = false;
   }
 
   /** One `lstat` per listed file of a stamped folder (bounded concurrency); else null. */
@@ -850,13 +878,14 @@ export class FolderWatcher {
       if (!this.live(folder)) return;
       const rel = childRel(folder.rel, name);
       if (kind === 'file') {
-        const stamp = stamps ? stamps.get(name) : '';
+        const stamp = stamps ? stamps.get(name) : NO_STAMP;
         if (stamp === undefined || stamp === null) continue;
         const known = folder.files.get(name);
         if (known === undefined) {
           folder.files.set(name, stamp);
           this.emit('create', rel);
-        } else if (stamps && known !== '' ? known !== stamp : queued.has(name)) {
+        } else if (queued.has(name) || (stamps && known !== NO_STAMP && known !== stamp)) {
+          // An event named it, or its stamp moved.
           folder.files.set(name, stamp);
           this.emit('update', rel);
         } else if (known !== stamp) {
@@ -1011,9 +1040,15 @@ export class FolderWatcher {
     folder.held = 0;
     this.run(async () => {
       if (!this.live(folder)) return;
+      // Without a watch it is compared by stamps; they are taken now, so an edit from here on
+      // shows at the next tick (`failed` is set: `stampAll` stamps).
+      const known = new Map<string, Kind>([...folder.files.keys()].map((name) => [name, 'file']));
+      const probes = await this.stampAll(folder, known);
+      if (!this.live(folder)) return;
       const confirmation = await this.confirm(folder);
       // Gone, a link, a file, lost or replaced: dealt with there, nothing more to report.
       if (confirmation === 'handled') return;
+      if (confirmation === 'real' && probes) this.recordStamps(folder, probes);
       // Once per episode, not on every break; when the confirmation failed too, its own report
       // stands for this event.
       if (confirmation === 'unconfirmed') folder.reported.watch = true;
@@ -1048,7 +1083,9 @@ export class FolderWatcher {
    *   other folder that is `failed` or `unconfirmed` gets its identity and a watch if it has none
    *   (silently within an episode), and is listed and reconciled; one still without a watch is
    *   also compared by stamps (`stamping`: one `lstat` per file, what a polling pass costs), so
-   *   an edit in it is reported at the next tick.
+   *   an edit in it is reported at the next tick. A folder whose watch opens again in this tick
+   *   is still compared once, against what was recorded while it had none, and then its stamps
+   *   are dropped (`dropStamps`).
    * One `WATCH_RESUMED_CODE` error when at least one folder came back in this tick: the first
    * alive tick of an episode, a folder watched and confirmed again outside an episode, or the
    * lost root found again (with or without a watch: what changed while it was gone was missed
@@ -1104,6 +1141,8 @@ export class FolderWatcher {
         if (!confirmed || !this.live(folder)) continue;
         folder.reported.pass = false;
         const watched = folder.handle !== null && !folder.failed;
+        // Watched again: what was recorded has just been compared; from now on, events.
+        if (watched && folder.stamped) this.dropStamps(folder);
         if (wasLost && folder.rel === '') {
           resumed += 1; // the vault folder found again; within an episode this is its resume
           if (episode) folder.reported.resumed = true;
