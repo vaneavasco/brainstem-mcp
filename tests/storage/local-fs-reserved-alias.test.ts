@@ -3,7 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { LocalFSAdapter } from '../../src/storage/local-fs.ts';
+import { runTransaction } from '../../src/storage/transaction.ts';
 import { VaultError } from '../../src/storage/types.ts';
+import { WriteGate } from '../../src/storage/write-gate.ts';
 import { FrontmatterIndex } from '../../src/vault/frontmatter-index.ts';
 import { TEST_RIPGREP } from '../helpers/ripgrep.ts';
 
@@ -31,11 +33,16 @@ async function codeOrResolved(promise: Promise<unknown>): Promise<string> {
   return 'RESOLVED';
 }
 
-/** The 8.3 short name of `_brainstem` in `root`, found by identity; null when there is none. */
-async function findAlias(root: string): Promise<string | null> {
-  const real = await fs.stat(path.join(root, '_brainstem'), { bigint: true });
+/** The 8.3 short name of `dir` (default `_brainstem`) in `root`, found by identity among
+ *  `<prefix>~1` … `<prefix>~9`; null when there is none. */
+async function findAlias(
+  root: string,
+  dir = '_brainstem',
+  prefix = '_BRAIN',
+): Promise<string | null> {
+  const real = await fs.stat(path.join(root, dir), { bigint: true });
   for (let n = 1; n <= 9; n++) {
-    const candidate = `_BRAIN~${n}`;
+    const candidate = `${prefix}~${n}`;
     let st: BigIntStats;
     try {
       st = await fs.stat(path.join(root, candidate), { bigint: true });
@@ -47,6 +54,12 @@ async function findAlias(root: string): Promise<string | null> {
   }
   return null;
 }
+
+/** Both search engines the way local-fs-core.test.ts runs them: builtin always, ripgrep when found. */
+const ENGINES: { name: string; ripgrepPath: string | null }[] = [
+  { name: 'builtin', ripgrepPath: null },
+  ...(TEST_RIPGREP !== null ? [{ name: 'ripgrep', ripgrepPath: TEST_RIPGREP }] : []),
+];
 
 describe.skipIf(process.platform !== 'win32')(
   'the reserved folder typed by its Windows short name',
@@ -68,7 +81,14 @@ describe.skipIf(process.platform !== 'win32')(
     });
 
     function needAlias(ctx: { skip: (note?: string) => never }): string {
-      if (alias === null) ctx.skip('this volume keeps no 8.3 short names, so there is no alias');
+      if (alias === null) {
+        if (process.env.CI) {
+          throw new Error(
+            "the runner's temp volume keeps no 8.3 short names, so this block proves nothing there",
+          );
+        }
+        ctx.skip('this volume keeps no 8.3 short names, so there is no alias');
+      }
       return alias as string;
     }
 
@@ -112,14 +132,71 @@ describe.skipIf(process.platform !== 'win32')(
       const vault = await LocalFSAdapter.create(root, { ripgrepPath: TEST_RIPGREP });
       expect(await code(vault.search('needle', { pathPrefix: a }))).toBe('INVALID_PATH');
     });
+
+    it('move out of and into the short name is refused', async (ctx) => {
+      const a = needAlias(ctx);
+      const vault = await LocalFSAdapter.create(root, { ripgrepPath: null });
+      expect(await code(vault.move(`${a}/instructions.md`, 'notes/out.md'))).toBe('INVALID_PATH');
+      expect(await code(vault.move('notes/a.md', `${a}/moved.md`))).toBe('INVALID_PATH');
+      const names = (await fs.readdir(path.join(root, '_brainstem'))).sort();
+      expect(names).toEqual(['instructions.md']);
+      expect(await fs.readdir(path.join(root, 'notes'))).toEqual(['a.md']);
+    });
+
+    it('the delete call is refused for a file behind the short name', async (ctx) => {
+      const a = needAlias(ctx);
+      const vault = await LocalFSAdapter.create(root, { ripgrepPath: null });
+      expect(await code(vault.softDelete(`${a}/instructions.md`, true))).toBe('INVALID_PATH');
+      expect(await fs.readFile(path.join(root, '_brainstem', 'instructions.md'), 'utf8')).toBe(
+        RESERVED_TEXT,
+      );
+    });
+
+    for (const engine of ENGINES) {
+      it(`search with named paths (${engine.name}) drops the short name`, async (ctx) => {
+        const a = needAlias(ctx);
+        const vault = await LocalFSAdapter.create(root, { ripgrepPath: engine.ripgrepPath });
+        const found = await vault.search('needle', { paths: [`${a}/instructions.md`] });
+        expect(found.map((m) => m.path)).toEqual([]);
+      });
+    }
+
+    it('a transaction write through the short name is refused and plants nothing', async (ctx) => {
+      const a = needAlias(ctx);
+      const adapter = await LocalFSAdapter.create(root, { ripgrepPath: null });
+      const result = await runTransaction(
+        {
+          adapter,
+          gate: new WriteGate(),
+          vaultRoot: adapter.root,
+          stateDir: path.join(adapter.root, '_brainstem'),
+        },
+        [{ op: 'write', path: `${a}/planted.md`, content: 'x\n' }],
+        {},
+      );
+      expect(result.applied).toBe(false);
+      expect(result.results[0]?.error).toMatch(/^INVALID_PATH: /);
+      expect(await fs.readdir(path.join(root, '_brainstem'))).toEqual(['instructions.md']);
+    });
+
+    describe('the short name of a hidden folder', () => {
+      let hidden: string | null;
+      beforeEach(async () => {
+        await fs.mkdir(path.join(root, '.obsidian'));
+        await fs.writeFile(path.join(root, '.obsidian', 'app.json'), '{"needle":true}\n');
+        hidden = await findAlias(root, '.obsidian', 'OBSIDI');
+      });
+
+      it('read and list through it are refused', async (ctx) => {
+        // Windows may give a dot folder no short name; then this single case has nothing to test.
+        if (hidden === null) ctx.skip('no short name for the hidden folder on this volume');
+        const vault = await LocalFSAdapter.create(root, { ripgrepPath: null });
+        expect(await code(vault.read(`${hidden}/app.json`))).toBe('INVALID_PATH');
+        expect(await code(vault.list(hidden as string))).toBe('INVALID_PATH');
+      });
+    });
   },
 );
-
-/** Both search engines the way local-fs-core.test.ts runs them: builtin always, ripgrep when found. */
-const ENGINES: { name: string; ripgrepPath: string | null }[] = [
-  { name: 'builtin', ripgrepPath: null },
-  ...(TEST_RIPGREP !== null ? [{ name: 'ripgrep', ripgrepPath: TEST_RIPGREP }] : []),
-];
 
 async function sortedNames(dir: string): Promise<string[]> {
   return (await fs.readdir(dir)).sort();
@@ -506,6 +583,64 @@ describe.each(ENGINES)(
     it('without a fake, an ordinary folder is not mistaken for the reserved one', async () => {
       const vault = await LocalFSAdapter.create(root, { ripgrepPath: engine.ripgrepPath });
       expect((await vault.read('mirror/secret.md')).body).toContain('mirror needle');
+    });
+  },
+);
+
+describe.each(ENGINES)(
+  'link chains, dangling links and a link inside the trash ($name engine)',
+  (engine) => {
+    let root: string;
+    let vault: LocalFSAdapter;
+    const exists = (p: string) =>
+      fs.lstat(path.join(root, p)).then(
+        () => true,
+        () => false,
+      );
+
+    beforeEach(async () => {
+      root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-chain-')));
+      await fs.mkdir(path.join(root, '_brainstem'));
+      await fs.writeFile(path.join(root, '_brainstem', 'instructions.md'), RESERVED_TEXT);
+      vault = await LocalFSAdapter.create(root, { ripgrepPath: engine.ripgrepPath });
+      await vault.write('notes/a.md', 'ordinary needle\n');
+    });
+
+    afterEach(async () => {
+      await fs.rm(root, { recursive: true, force: true });
+    });
+
+    it('a chain of links that ends in the reserved folder is refused for read and write', async () => {
+      await fs.symlink(path.join(root, '_brainstem'), path.join(root, 'notes', 'c2'), 'junction');
+      await fs.symlink(path.join(root, 'notes', 'c2'), path.join(root, 'notes', 'c1'), 'junction');
+      const before = await sortedNames(path.join(root, '_brainstem'));
+      expect(await code(vault.read('notes/c1/instructions.md'))).toBe('INVALID_PATH');
+      expect(await code(vault.write('notes/c1/planted.md', 'x\n'))).toBe('INVALID_PATH');
+      expect(await sortedNames(path.join(root, '_brainstem'))).toEqual(before);
+    });
+
+    // A file link needs a privilege on Windows; the folder-link cases cover that platform.
+    it.skipIf(process.platform === 'win32')(
+      'a dangling file link into the reserved folder leaves it as it was',
+      async () => {
+        await fs.symlink(path.join('..', '_brainstem', 'new.md'), path.join(root, 'notes', 'd.md'));
+        const before = await sortedNames(path.join(root, '_brainstem'));
+        await codeOrResolved(vault.write('notes/d.md', 'x\n'));
+        expect(await sortedNames(path.join(root, '_brainstem'))).toEqual(before);
+      },
+    );
+
+    it('a link inside the trash that leads to the reserved folder refuses the delete', async () => {
+      await fs.mkdir(path.join(root, '.trash'));
+      await fs.symlink(
+        path.join(root, '_brainstem'),
+        path.join(root, '.trash', 'notes'),
+        'junction',
+      );
+      const before = await sortedNames(path.join(root, '_brainstem'));
+      expect(await code(vault.softDelete('notes/a.md', true))).toBe('INVALID_PATH');
+      expect(await exists('notes/a.md')).toBe(true);
+      expect(await sortedNames(path.join(root, '_brainstem'))).toEqual(before);
     });
   },
 );
