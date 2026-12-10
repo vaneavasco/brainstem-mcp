@@ -1,0 +1,115 @@
+import { type BigIntStats, promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { LocalFSAdapter } from '../../src/storage/local-fs.ts';
+import { VaultError } from '../../src/storage/types.ts';
+import { TEST_RIPGREP } from '../helpers/ripgrep.ts';
+
+const RESERVED_TEXT = 'reserved text needle\n';
+
+/** The VaultError code of a rejected promise; fails when the promise resolves. */
+async function code(promise: Promise<unknown>): Promise<string> {
+  try {
+    await promise;
+  } catch (e) {
+    if (e instanceof VaultError) return e.code;
+    throw e;
+  }
+  throw new Error('expected a VaultError');
+}
+
+/** Same as code(), but reports 'RESOLVED' instead of failing, so later checks still run. */
+async function codeOrResolved(promise: Promise<unknown>): Promise<string> {
+  try {
+    await promise;
+  } catch (e) {
+    if (e instanceof VaultError) return e.code;
+    throw e;
+  }
+  return 'RESOLVED';
+}
+
+/** The 8.3 short name of `_brainstem` in `root`, found by identity; null when there is none. */
+async function findAlias(root: string): Promise<string | null> {
+  const real = await fs.stat(path.join(root, '_brainstem'), { bigint: true });
+  for (let n = 1; n <= 9; n++) {
+    const candidate = `_BRAIN~${n}`;
+    let st: BigIntStats;
+    try {
+      st = await fs.stat(path.join(root, candidate), { bigint: true });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw e;
+    }
+    if (st.dev === real.dev && st.ino === real.ino) return candidate;
+  }
+  return null;
+}
+
+describe.skipIf(process.platform !== 'win32')(
+  'the reserved folder typed by its Windows short name',
+  () => {
+    let root: string;
+    let alias: string | null;
+
+    beforeEach(async () => {
+      root = await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-alias-'));
+      await fs.mkdir(path.join(root, '_brainstem'));
+      await fs.writeFile(path.join(root, '_brainstem', 'instructions.md'), RESERVED_TEXT);
+      await fs.mkdir(path.join(root, 'notes'));
+      await fs.writeFile(path.join(root, 'notes', 'a.md'), 'ordinary note\n');
+      alias = await findAlias(root);
+    });
+
+    afterEach(async () => {
+      await fs.rm(root, { recursive: true, force: true });
+    });
+
+    function needAlias(ctx: { skip: (note?: string) => never }): string {
+      if (alias === null) ctx.skip('this volume keeps no 8.3 short names, so there is no alias');
+      return alias as string;
+    }
+
+    it('sanity: the short name really opens the reserved folder', async (ctx) => {
+      const a = needAlias(ctx);
+      expect(await fs.readFile(path.join(root, a, 'instructions.md'), 'utf8')).toBe(RESERVED_TEXT);
+    });
+
+    it('read refuses the short name', async (ctx) => {
+      const a = needAlias(ctx);
+      const vault = await LocalFSAdapter.create(root, { ripgrepPath: null });
+      expect(await code(vault.read(`${a}/instructions.md`))).toBe('INVALID_PATH');
+    });
+
+    it('write refuses the short name and plants nothing', async (ctx) => {
+      const a = needAlias(ctx);
+      const vault = await LocalFSAdapter.create(root, { ripgrepPath: null });
+      const result = await codeOrResolved(vault.write(`${a}/planted.md`, 'planted\n'));
+      const planted = await fs.access(path.join(root, '_brainstem', 'planted.md')).then(
+        () => true,
+        () => false,
+      );
+      expect({ result, planted }).toEqual({ result: 'INVALID_PATH', planted: false });
+    });
+
+    it('list refuses the short name as the base folder', async (ctx) => {
+      const a = needAlias(ctx);
+      const vault = await LocalFSAdapter.create(root, { ripgrepPath: null });
+      expect(await code(vault.list(a))).toBe('INVALID_PATH');
+    });
+
+    it('search (builtin engine) refuses the short name as pathPrefix', async (ctx) => {
+      const a = needAlias(ctx);
+      const vault = await LocalFSAdapter.create(root, { ripgrepPath: null });
+      expect(await code(vault.search('needle', { pathPrefix: a }))).toBe('INVALID_PATH');
+    });
+
+    it('search (ripgrep) refuses the short name as pathPrefix', async (ctx) => {
+      if (TEST_RIPGREP === null) ctx.skip('no ripgrep available for this test');
+      const a = needAlias(ctx);
+      const vault = await LocalFSAdapter.create(root, { ripgrepPath: TEST_RIPGREP });
+      expect(await code(vault.search('needle', { pathPrefix: a }))).toBe('INVALID_PATH');
+    });
+  },
+);
