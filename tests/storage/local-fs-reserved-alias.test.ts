@@ -580,6 +580,20 @@ describe.each(ENGINES)(
       expect(await exists('mirror/new.md')).toBe(true);
     });
 
+    it('a disk that gives every folder the same number does not lock the vault', async () => {
+      const same = async (abs: string) => {
+        const st = await fs.stat(abs, { bigint: true });
+        return { dev: st.dev, ino: 7n };
+      };
+      const vault = await LocalFSAdapter.create(root, {
+        ripgrepPath: engine.ripgrepPath,
+        identityOf: same,
+      });
+      expect((await vault.read('mirror/secret.md')).body).toContain('mirror needle');
+      await vault.write('mirror/new.md', 'x\n');
+      expect(await exists('mirror/new.md')).toBe(true);
+    });
+
     it('without a fake, an ordinary folder is not mistaken for the reserved one', async () => {
       const vault = await LocalFSAdapter.create(root, { ripgrepPath: engine.ripgrepPath });
       expect((await vault.read('mirror/secret.md')).body).toContain('mirror needle');

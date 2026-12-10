@@ -476,16 +476,21 @@ export class LocalFSAdapter implements StorageAdapter {
   /** The reserved folder under a name no spelling rule can know (a Windows short name seen from
    *  a Linux process over that disk): the first folder of the real path is compared with
    *  `_brainstem` by device + file number. Either one without an identity means no refusal, and
+   *  so does a root that has the reserved folder's own identity (see below), and
    *  so does a file number of 0: some network and FUSE filesystems report 0 for everything, and
    *  comparing those would refuse every folder. */
   private async assertNotReservedByIdentity(resolved: string): Promise<void> {
     const first = this.rel(resolved).split('/')[0] ?? '';
     if (first === '') return;
-    const [candidate, reserved] = await Promise.all([
+    const [candidate, reserved, rootId] = await Promise.all([
       this.identityOf(path.join(this.root, first)),
       this.identityOf(path.join(this.root, RESERVED_DIR)),
+      this.identityOf(this.root),
     ]);
     if (!candidate || !reserved || candidate.ino === 0n || reserved.ino === 0n) return;
+    // The vault root and its reserved folder cannot be one folder: when the disk says so, it does
+    // not tell folders apart (one number for all), and comparing would refuse the whole vault.
+    if (rootId && rootId.dev === reserved.dev && rootId.ino === reserved.ino) return;
     if (candidate.dev === reserved.dev && candidate.ino === reserved.ino) {
       throw new VaultError('INVALID_PATH', 'Path leads to a location that is not accessible.');
     }
