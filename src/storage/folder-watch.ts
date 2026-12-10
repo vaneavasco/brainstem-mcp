@@ -114,16 +114,14 @@ interface Folder {
    *  them (`dropStamps`). */
   stamped: boolean;
   subs: Set<string>;
-  /** Which of this folder's failures have been reported: each is reported once, when it starts,
-   *  not on every pass while it lasts. Dropping the folder drops them. */
+  /** Which of this folder's other failures have been reported (a failed listing is `unconfirmed`
+   *  itself): each is reported once, when it starts, not on every pass while it lasts. Dropping
+   *  the folder drops them. */
   reported: Reported;
 }
 
 /** The failures of one folder that have been reported, by kind. */
 interface Reported {
-  /** Its listing, or the confirmation after it, failed (it is `unconfirmed`). Cleared by a
-   *  confirmed listing. */
-  listing: boolean;
   /** A polling pass or a retry tick threw while it brought this folder in line (an error of the
    *  reconcile, not of the disk). Cleared when one gets through. */
   pass: boolean;
@@ -191,7 +189,7 @@ type Confirmation = 'real' | 'handled' | 'unconfirmed';
  * |                           | retried at once                    | by its parent's listing    |
  * | unreadable, unconfirmable | `unconfirmed`: what was read is not used, what is known is    |
  * |                           | kept with its watch, counts in `failed`, reported once        |
- * |                           | (`reported.listing`, cleared by a confirmed listing)          |
+ * |                           | (when `unconfirmed` is set; a confirmed listing clears it)    |
  * | not watchable, or its     | `failed`: still listed, counts in `failed`, and compared by   |
  * | watch broke               | stamps like a folder in polling mode (`stamping`: recorded at |
  * |                           | its first listing, or when its watch breaks; every tick, the  |
@@ -360,10 +358,11 @@ export class FolderWatcher {
 
   // Each failure is reported when it starts, not on every pass while it lasts (`Reported`).
 
-  /** The listing of `folder`, or the confirmation after it, failed. */
+  /** The listing of `folder`, or the confirmation after it, failed: it is `unconfirmed` from
+   *  now until a listing of it is confirmed, and that is reported when it starts. */
   private reportListingFailure(folder: Folder, error: unknown): void {
-    if (folder.reported.listing) return;
-    folder.reported.listing = true;
+    if (folder.unconfirmed) return;
+    folder.unconfirmed = true;
     this.fail(error);
   }
 
@@ -457,7 +456,6 @@ export class FolderWatcher {
   /** What was read in `folder` is not used: it keeps its watch and what is known, counts in
    *  `failed`, the error is reported once, and the next listing of it tries again. */
   private markUnconfirmed(folder: Folder, error: unknown): void {
-    folder.unconfirmed = true;
     this.reportListingFailure(folder, error);
     this.armRetry();
   }
@@ -563,9 +561,9 @@ export class FolderWatcher {
    * - `'real'`: what was read may be used.
    * - `'handled'`: what was read is thrown away, and what was found is dealt with: gone, or a
    *   link or a file in its place (see `vanished`: a folder is dropped, with a `delete` for what
-   *   was known under it, watches closed, failure keys dropped; the root is lost); in events mode,
-   *   another folder than the one watched (`replaced`). Also when the folder is no longer tracked
-   *   at all.
+   *   was known under it, watches closed, its failure record gone with it; the root is lost); in
+   *   events mode, another folder than the one watched (`replaced`). Also when the folder is no
+   *   longer tracked at all.
    * - `'unconfirmed'`: the `lstat` failed with another error. What was read is thrown away and
    *   nothing is deleted; the folder keeps its watch and what was known (a new folder: nothing),
    *   counts in `failed`, the error is reported once, and the retry timer (polling: the next
@@ -578,9 +576,10 @@ export class FolderWatcher {
    * of a vault folder that is away for a moment and back before the next check: a root that comes
    * back between a folder's "gone" and the `lstat` of the root that follows it (that folder is then
    * dropped, and the listing of its parent queued right after adds it again; polling: the next
-   * pass); in polling mode, files `lstat`ed while the root is away and the root back before this
-   * confirmation (each such file gets a `delete`, and a `create` at the next pass); in events
-   * mode, the same for the names the all-known route of a flush `lstat`s.
+   * pass); for a stamped folder (polling mode, and in events mode a folder without a watch),
+   * files `lstat`ed while the root is away and the root back before this confirmation (each such
+   * file gets a `delete`, and a `create` at the next pass or retry tick, up to `retryMs` later);
+   * in events mode, the same for the names the all-known route of a flush `lstat`s.
    */
   private async confirm(folder: Folder): Promise<Confirmation> {
     let st: Stats | BigIntStats;
@@ -640,7 +639,6 @@ export class FolderWatcher {
     }
     const probes = await this.stampAll(folder, listing);
     if (!this.live(folder) || (await this.confirm(folder)) !== 'real') return null;
-    folder.reported.listing = false;
     folder.unconfirmed = false;
     folder.listed = true;
     if (folder.rel === '') this.rootLost = false; // polling: the pass found the root again
@@ -743,7 +741,7 @@ export class FolderWatcher {
       stamped: false,
       files: new Map(),
       subs: new Set(),
-      reported: { listing: false, pass: false, watch: false, resumed: false, entries: new Set() },
+      reported: { pass: false, watch: false, resumed: false, entries: new Set() },
     };
     this.folders.set(rel, folder);
     await this.watchFolder(folder);
