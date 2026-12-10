@@ -802,6 +802,65 @@ describe.skipIf(TEST_RIPGREP === null)('search: real ripgrep, hostile surroundin
   });
 });
 
+// A folder that cannot be read: POSIX only (Windows has no mode bits to take away) and not as
+// root (root reads anything). The mode is restored in `finally`.
+describe.skipIf(process.platform === 'win32' || process.getuid?.() === 0).each(regexBackends)(
+  'a folder that cannot be read ($name)',
+  ({ ripgrepPath }) => {
+    async function withLockedFolder(run: (v: LocalFSAdapter) => Promise<void>): Promise<void> {
+      await fs.mkdir(path.join(root, 'open'));
+      await fs.mkdir(path.join(root, 'locked'));
+      await fs.writeFile(path.join(root, 'open', 'a.md'), 'needle-open\n');
+      await fs.writeFile(path.join(root, 'locked', 'b.md'), 'needle-locked\n');
+      await fs.chmod(path.join(root, 'locked'), 0o000);
+      try {
+        await run(await LocalFSAdapter.create(root, { ripgrepPath }));
+      } finally {
+        await fs.chmod(path.join(root, 'locked'), 0o755);
+      }
+    }
+    async function failure(promise: Promise<unknown>): Promise<VaultError> {
+      const err = await promise.then(() => null).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(VaultError);
+      return err as VaultError;
+    }
+
+    it('is skipped by a search of the folder above it', async () => {
+      await withLockedFolder(async (v) => {
+        expect((await v.search('needle', {})).map((h) => h.path)).toEqual(['open/a.md']);
+      });
+    });
+
+    it('is skipped by a listing of the folder above it, and still appears as a folder', async () => {
+      await withLockedFolder(async (v) => {
+        const entries = await v.list('', { depth: Number.POSITIVE_INFINITY });
+        const paths = entries.map((e) => e.path);
+        expect(paths).toContain('open/a.md');
+        expect(paths).toContain('locked');
+        expect(paths).not.toContain('locked/b.md');
+      });
+    });
+
+    it('is one clear error when it is the folder searched', async () => {
+      await withLockedFolder(async (v) => {
+        const err = await failure(v.search('needle', { pathPrefix: 'locked' }));
+        expect(err.code).toBe('IO');
+        expect(err.message).toBe('Could not read folder locked.');
+        expect(err.message).not.toContain(root);
+      });
+    });
+
+    it('is one clear error when it is the folder listed', async () => {
+      await withLockedFolder(async (v) => {
+        const err = await failure(v.list('locked'));
+        expect(err.code).toBe('IO');
+        expect(err.message).toBe('Could not read folder locked.');
+        expect(err.message).not.toContain(root);
+      });
+    });
+  },
+);
+
 describe('search: regex — INVALID_INPUT when ripgrep is absent', () => {
   it('names the unsupported construct and says the reduced syntax is why', async () => {
     const builtinVault = await LocalFSAdapter.create(root, { ripgrepPath: null });

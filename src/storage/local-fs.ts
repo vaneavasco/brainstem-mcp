@@ -176,6 +176,13 @@ function isEnoent(error: unknown): boolean {
   );
 }
 
+/** A folder that exists but may not be read (permissions, a locked or offline placeholder). */
+function isUnreadableFolderError(error: unknown): boolean {
+  const code =
+    typeof error === 'object' && error !== null ? (error as { code?: string }).code : undefined;
+  return code === 'EACCES' || code === 'EPERM';
+}
+
 /** Windows can report any of these for a rename into (or over) a directory another process — the
  *  file watcher, most often — still holds a handle inside: none of them mean the rename is wrong,
  *  only that it needs a moment. Named platform-neutrally because nothing here is Windows-specific,
@@ -785,9 +792,15 @@ export class LocalFSAdapter implements StorageAdapter {
       try {
         dirents = await fs.readdir(this.abs(dir), { withFileTypes: true });
       } catch (error) {
-        if (!isEnoent(error)) throw error;
-        if (dir !== base) return;
-        throw new VaultError('NOT_FOUND', `${base || '/'} does not exist.`);
+        if (isEnoent(error)) {
+          if (dir !== base) return;
+          throw new VaultError('NOT_FOUND', `${base || '/'} does not exist.`);
+        }
+        // A folder below the one asked for that cannot be read contributes nothing (as ripgrep
+        // skips it); the folder asked for itself is one clear error. Never the raw Node error:
+        // it carries the vault's absolute location.
+        if (isUnreadableFolderError(error) && dir !== base) return;
+        throw new VaultError('IO', `Could not read folder ${dir || '/'}.`);
       }
       dirents.sort((a, b) => a.name.localeCompare(b.name, 'en'));
       for (const dirent of dirents) {
@@ -987,6 +1000,15 @@ export class LocalFSAdapter implements StorageAdapter {
     await this.assertNoCaseNearMiss(prefix, `${prefix || '/'} does not exist.`);
     if (!st.isDirectory())
       throw new VaultError('INVALID_INPUT', `${prefix} is a file, not a folder.`);
+
+    // One probe for both engines: a search root that cannot be opened is one clear error, not an
+    // empty result (ripgrep) or a raw Node error with the vault's location in it (builtin).
+    try {
+      await (await fs.opendir(prefixAbs)).close();
+    } catch (error) {
+      if (!isEnoent(error)) throw new VaultError('IO', `Could not read folder ${prefix || '/'}.`);
+      throw new VaultError('NOT_FOUND', `${prefix || '/'} does not exist.`);
+    }
 
     const matches = this.rg
       ? await this.searchRipgrep(query, prefix, limit, caseSensitive, regex, paths)
