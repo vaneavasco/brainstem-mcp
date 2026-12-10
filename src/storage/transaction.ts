@@ -419,6 +419,9 @@ export async function runTransaction(
     async function load(p: string): Promise<FileState> {
       const cached = states.get(p);
       if (cached) return cached;
+      // The adapter refuses a path that leads into the reserved or a hidden folder (INVALID_PATH);
+      // ask it first, before the raw stat below, and ignore the answer.
+      if (adapter.exists) await adapter.exists(p);
       let stat: Stats | null = null;
       try {
         stat = await fs.stat(absOf(vaultRoot, p));

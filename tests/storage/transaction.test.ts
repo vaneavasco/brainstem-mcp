@@ -72,6 +72,63 @@ afterEach(async () => {
   await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
 });
 
+describe('runTransaction through a link into the reserved folder', () => {
+  const sortedReserved = async () => (await fs.readdir(abs('_brainstem'))).sort();
+
+  beforeEach(async () => {
+    await seed('_brainstem/instructions.md', 'reserved text\n');
+    await seed('notes/a.md', 'ordinary\n');
+    await fs.symlink(abs('_brainstem'), abs('notes/alias'), 'junction');
+  });
+
+  it('refuses a write with INVALID_PATH before anything is journalled', async () => {
+    const before = await sortedReserved();
+    const result = await runTransaction(
+      deps,
+      [{ op: 'write', path: 'notes/alias/planted.md', content: 'x\n' }],
+      {},
+    );
+    expect(result.applied).toBe(false);
+    expect(result.results[0]?.error).toMatch(/^INVALID_PATH: /);
+    expect(await sortedReserved()).toEqual(before);
+    expect(await txDirs()).toEqual([]);
+  });
+
+  it('a dry run answers the same whether or not the name exists behind the link', async () => {
+    const run = async (name: string) => {
+      const r = await runTransaction(
+        deps,
+        [{ op: 'write', path: `notes/alias/${name}`, content: 'x\n' }],
+        { dryRun: true },
+      );
+      return JSON.stringify(r, (k, v) =>
+        k === 'id' ? undefined : typeof v === 'string' ? v.split(name).join('N') : v,
+      );
+    };
+    const present = await run('instructions.md');
+    expect(present).toContain('INVALID_PATH');
+    expect(await run('nothing-here.md')).toEqual(present);
+  });
+
+  it('applies nothing when the second of two ops leads through the link', async () => {
+    const before = await snapshot(['notes/a.md']);
+    const result = await runTransaction(
+      deps,
+      [
+        { op: 'write', path: 'notes/b.md', content: 'new\n' },
+        { op: 'write', path: 'notes/alias/planted.md', content: 'x\n' },
+      ],
+      {},
+    );
+    expect(result.applied).toBe(false);
+    expect(result.results[1]?.error).toMatch(/^INVALID_PATH: /);
+    expect(await fs.readdir(abs('notes'))).toEqual(expect.not.arrayContaining(['b.md']));
+    expect(await snapshot(['notes/a.md'])).toEqual(before);
+    expect(await txDirs()).toEqual([]);
+    expect(await sortedReserved()).not.toContain('planted.md');
+  });
+});
+
 describe('runTransaction pre-flight', () => {
   it('writes nothing and reports every op when one op fails pre-flight', async () => {
     await seed('a.md', '# A\n');

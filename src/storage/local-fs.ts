@@ -990,7 +990,26 @@ export class LocalFSAdapter implements StorageAdapter {
     // `_brainstem/state.json`, which is valid `.json`). So an explicit `paths` list is filtered
     // here, once, before either backend ever sees it — using exactly the predicate list()'s own
     // directory walk uses — rather than relying on ripgrep's globs or the extension check alone.
-    const paths = opts.paths?.filter((p) => !isPolicyForbidden(p));
+    // The spelling filter is not enough: a link inside the vault can lead into the reserved or a
+    // hidden folder, and ripgrep opens a file argument even when it is a link. So each remaining
+    // path is also checked for where it really leads; one the check refuses is dropped.
+    const spelled = opts.paths?.filter((p) => !isPolicyForbidden(p));
+    const paths =
+      spelled === undefined
+        ? undefined
+        : (
+            await Promise.all(
+              spelled.map(async (p) => {
+                try {
+                  await this.assertInsideRoot(this.abs(p));
+                  return p;
+                } catch (e) {
+                  if (e instanceof VaultError) return null;
+                  throw e;
+                }
+              }),
+            )
+          ).filter((p): p is string => p !== null);
     if (paths?.length === 0) return [];
 
     // The ceiling is MAX_SEARCH_SCAN, not MAX_SEARCH_RESULTS: the tool layer's public `limit`
@@ -1114,23 +1133,21 @@ export class LocalFSAdapter implements StorageAdapter {
       // extension includes above — otherwise an unanchored include like `*.md` would re-include
       // everything under an excluded directory that happens to have an allowed extension.
       // NOTE: these globs only take effect when ripgrep is walking `prefix` itself
-      // (paths === undefined) — ripgrep does NOT apply --glob filters to files named explicitly
-      // on the command line, so when `paths` is given, these three are a no-op for it. The real
-      // guarantee that no dot-path or `_brainstem` entry is ever searched via `paths` comes from
-      // the pre-filter in search() above (isPolicyForbidden), not from these globs.
-      // They're left in either way since they're harmless (and still needed for the
-      // paths === undefined, directory-walk case).
+      // (paths === undefined): ripgrep does NOT apply --glob filters to files named explicitly on
+      // the command line. When `paths` is given, nothing that is dot-hidden, reserved or leads
+      // there is searched because of the filter and the resolved-location check in search()
+      // above, not because of the globs below (the dot-file and dot-folder globs and the reserved
+      // `--iglob`); they stay for the directory-walk case.
       '--glob',
       '!.*',
       '--glob',
       '!**/.*/**',
       // A leading '/' anchors this glob to `cwd` (set below to the vault root) rather than to
       // wherever the server process happens to be running, and rather than matching the
-      // `_brainstem` basename at any depth — so a legitimate nested look-alike such as
+      // `_brainstem` basename at any depth, so a legitimate nested look-alike such as
       // `notes/_brainstem/x.md` is still searchable. `--iglob` (not `--glob`) so a folder named
-      // `_Brainstem` on a disk that folds letter case is excluded too; the glob folds ASCII only,
-      // so the result handler below also drops anything isPolicyForbidden (the backstop). (Only matters for the directory-walk case —
-      // see the NOTE above for the `paths` case.)
+      // `_Brainstem` on a disk that folds letter case is excluded too; the glob folds ASCII
+      // only, so the result handler below also drops anything isPolicyForbidden (the backstop).
       '--iglob',
       `!/${RESERVED_DIR}/**`,
       ...(regex ? ['-e', query] : []),

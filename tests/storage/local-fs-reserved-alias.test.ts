@@ -270,6 +270,40 @@ describe.each(ENGINES)('links into the reserved or a hidden folder ($name engine
     expect(await code(vault.read('notes/t.md'))).toBe('INVALID_PATH');
   });
 
+  describe('search with named paths', () => {
+    const found = async (paths: string[]) =>
+      (await vault.search('needle', { paths })).map((m) => m.path).sort();
+
+    it('drops a path that leads through a link into the reserved folder', async () => {
+      await fs.writeFile(path.join(root, '_brainstem', 'n.md'), 'reserved needle\n');
+      expect(await found(['notes/alias/n.md', 'notes/a.md'])).toEqual(['notes/a.md']);
+      expect(await found(['notes/cfg/app.json', 'notes/a.md'])).toEqual(['notes/a.md']);
+    });
+
+    // A file link needs a privilege on Windows; the folder-link cases cover that platform.
+    it.skipIf(process.platform === 'win32')('drops a link to a reserved file', async () => {
+      await fs.writeFile(path.join(root, '_brainstem', 'n.md'), 'reserved needle\n');
+      await fs.symlink(path.join(root, '_brainstem', 'n.md'), path.join(root, 'notes', 't.md'));
+      expect(await found(['notes/t.md', 'notes/a.md'])).toEqual(['notes/a.md']);
+    });
+
+    it('keeps a path through a link to an ordinary folder', async () => {
+      expect(await found(['notes/ok/b.md'])).toEqual(['notes/ok/b.md']);
+    });
+
+    it('with only refused entries finds nothing, not a whole-vault walk', async () => {
+      expect(await found(['notes/alias/instructions.md', 'notes/cfg/app.json'])).toEqual([]);
+    });
+  });
+
+  it('.trash as a link to a hidden folder refuses the delete and the note stays', async () => {
+    await link('.obsidian', '.trash');
+    const before = await sortedNames(path.join(root, '.obsidian'));
+    expect(await code(vault.softDelete('notes/a.md', true))).toBe('INVALID_PATH');
+    expect(await exists('notes/a.md')).toBe(true);
+    expect(await sortedNames(path.join(root, '.obsidian'))).toEqual(before);
+  });
+
   describe('what still works', () => {
     it('reads and writes through a link to an ordinary folder', async () => {
       expect((await vault.read('notes/ok/b.md')).body).toContain('plain needle');
@@ -302,5 +336,26 @@ describe.each(ENGINES)('links into the reserved or a hidden folder ($name engine
       const paths = (await vault.search('needle')).map((m) => m.path).sort();
       expect(paths).toEqual(['notes/a.md', 'plain/b.md']);
     });
+  });
+});
+
+describe('a vault inside folders that are themselves reserved or hidden names', () => {
+  let outer: string;
+
+  beforeEach(async () => {
+    outer = await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-parent-'));
+  });
+
+  afterEach(async () => {
+    await fs.rm(outer, { recursive: true, force: true });
+  });
+
+  it('reads and writes normally: the policy looks inside the vault, not at where it is', async () => {
+    const root = path.join(outer, '.hidden-parent', '_brainstem', 'vault');
+    await fs.mkdir(root, { recursive: true });
+    const vault = await LocalFSAdapter.create(root, { ripgrepPath: null });
+    await vault.write('notes/a.md', 'ordinary\n');
+    expect((await vault.read('notes/a.md')).body).toContain('ordinary');
+    expect((await vault.list('', { depth: 10 })).map((e) => e.path)).toContain('notes/a.md');
   });
 });
