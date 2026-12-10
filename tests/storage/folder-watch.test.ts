@@ -1653,6 +1653,73 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     expect(codes(f)).toEqual(['EBROKE', WATCH_RESUMED_CODE]);
   });
 
+  it('a first watch that breaks while its opening tick is still listing is not reported as back', async () => {
+    const f = start({ retryMs: BY_HAND, settleTicks: 3 });
+    await f.watcher.ready;
+    // N gets no watch and no episode: the lstat taken before its watch answers gone.
+    let gone = true;
+    const realLstat = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const lstatSpy = vi.spyOn(fs, 'lstat').mockImplementation(((p: string, ...rest: unknown[]) => {
+      const bigint = (rest[0] as { bigint?: boolean } | undefined)?.bigint === true;
+      if (gone && bigint && path.basename(String(p)) === 'N') {
+        gone = false;
+        return Promise.reject(Object.assign(new Error('gone for a moment'), { code: 'ENOENT' }));
+      }
+      return realLstat(p, ...rest);
+    }) as never);
+    try {
+      await write('N/x.md');
+      f.fire('', 'N');
+      await f.watcher.whenIdle();
+    } finally {
+      lstatSpy.mockRestore();
+    }
+    expect(gone).toBe(false);
+    expect(f.opens.get('N')).toBeUndefined();
+    expect(f.watcher.stats().failed).toBe(1);
+    expect(codes(f)).toEqual([]);
+    // The tick that opens its watch lists it, and the new watch breaks during that listing.
+    let pending = true;
+    const realReaddir = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const readdirSpy = vi.spyOn(fs, 'readdir').mockImplementation(((
+      p: string,
+      ...rest: unknown[]
+    ) => {
+      if (pending && path.basename(String(p)) === 'N') {
+        pending = false;
+        f.handleErrors.get('N')?.(Object.assign(new Error('watch broke'), { code: 'EBROKE' }));
+      }
+      return realReaddir(p, ...rest);
+    }) as never);
+    try {
+      await tick(f.watcher);
+    } finally {
+      readdirSpy.mockRestore();
+    }
+    expect(pending).toBe(false);
+    expect(f.opens.get('N')).toBe(1);
+    expect(codes(f)).toEqual(['EBROKE']);
+    expect(f.watcher.stats().failed).toBe(1);
+    expect(retryTimerOf(f.watcher)).not.toBeNull();
+    // The next tick opens it again, silently; the first tick that finds it alive reports it back.
+    await tick(f.watcher);
+    expect(f.opens.get('N')).toBe(2);
+    expect(f.watcher.stats().failed).toBe(0);
+    expect(codes(f)).toEqual(['EBROKE']);
+    await tick(f.watcher);
+    expect(heldOf(f.watcher, 'N')).toBe(1);
+    expect(codes(f)).toEqual(['EBROKE', WATCH_RESUMED_CODE]);
+    await tick(f.watcher);
+    expect(heldOf(f.watcher, 'N')).toBe(2);
+    expect(retryTimerOf(f.watcher)).not.toBeNull();
+    await tick(f.watcher);
+    expect(heldOf(f.watcher, 'N')).toBe(0);
+    expect(retryTimerOf(f.watcher)).toBeNull();
+    expect(f.opens.get('N')).toBe(2);
+    expect(codes(f)).toEqual(['EBROKE', WATCH_RESUMED_CODE]);
+    expect(f.events).toEqual([{ type: 'create', path: 'N/x.md' }]);
+  });
+
   it('a listing that fails inside an open episode gets its own recovery report', async () => {
     await write('K/a.md');
     const f = start({ retryMs: BY_HAND, settleTicks: 3 });
