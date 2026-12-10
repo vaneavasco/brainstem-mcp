@@ -52,12 +52,7 @@ interface Fake {
   fire: (folder: string, name: string | null) => void;
 }
 
-/** `breakOnOpen`: folders whose watch raises `error` that many ms after it is opened, every time. */
-function start(
-  extra: Partial<FolderWatcherOptions> = {},
-  failFor: string[] = [],
-  breakOnOpen: Map<string, number> = new Map(),
-): Fake {
+function start(extra: Partial<FolderWatcherOptions> = {}, failFor: string[] = []): Fake {
   const events: ChangeEvent[] = [];
   const errors: unknown[] = [];
   const listeners = new Map<string, (type: string, name: string | null) => void>();
@@ -77,10 +72,6 @@ function start(
     const handle: DirWatchHandle = {
       on: (_event, l) => {
         handleErrors.set(rel, l);
-        const delay = breakOnOpen.get(rel);
-        if (delay !== undefined) {
-          setTimeout(() => l(Object.assign(new Error('watch broke'), { code: 'EBROKE' })), delay);
-        }
       },
       close: () => {
         closed.add(rel);
@@ -1080,6 +1071,27 @@ describe('FolderWatcher (events, fake watches)', () => {
 describe('FolderWatcher (lost root, retries, replaced folders)', () => {
   const retryTimerOf = (w: FolderWatcher) => (w as unknown as { retryTimer: unknown }).retryTimer;
   const sum = (m: Map<string, number>) => [...m.values()].reduce((a, b) => a + b, 0);
+  /** `retryMs` for a test that fires every retry tick itself (`tick`): longer than any test runs,
+   *  so the timer never fires on its own and no poll has to catch a state between two ticks. */
+  const BY_HAND = 3_600_000;
+  /** Fires the armed retry timer now, as if its delay had passed (what its callback runs, not a
+   *  tick of the test's own), and waits until that tick has finished. */
+  const tick = async (w: FolderWatcher): Promise<void> => {
+    const internals = w as unknown as {
+      retryTimer: NodeJS.Timeout | null;
+      onRetryTimer: () => void;
+    };
+    const timer = internals.retryTimer;
+    // No timer armed: the watcher has no tick due, and the test must not invent one.
+    expect(timer).not.toBeNull();
+    clearTimeout(timer as NodeJS.Timeout);
+    internals.onRetryTimer();
+    await w.whenIdle();
+  };
+  /** A folder's count of ticks that found its reopened watch alive (`held`). */
+  const heldOf = (w: FolderWatcher, rel: string) =>
+    (w as unknown as { folders: Map<string, { held: number }> }).folders.get(rel)?.held;
+  const codes = (f: Fake) => f.errors.map((e) => (e as NodeJS.ErrnoException).code);
 
   it('a vault folder that goes away is kept, reported once, and picked up again when back', async () => {
     await write('a.md');
@@ -1268,25 +1280,33 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     await write('ok/a.md');
     await write('bad/b.md');
     const failFor = ['bad'];
-    const f = start({ retryMs: 10 }, failFor);
+    const f = start({ retryMs: BY_HAND, settleTicks: 3 }, failFor);
     await f.watcher.ready;
-    expect(f.errors).toHaveLength(1);
-    expect((f.errors[0] as NodeJS.ErrnoException).code).toBe('ENOSPC');
+    expect(codes(f)).toEqual(['ENOSPC']);
     await write('bad/d.md');
     await write('bad/new/c.md');
     const before = f.attempts.get('bad') ?? 0;
-    await waitFor(() => (f.attempts.get('bad') ?? 0) >= before + 3);
-    await f.watcher.whenIdle();
-    expect(f.errors).toHaveLength(1);
-    failFor.length = 0;
-    // The watch opened again counts as resumed one tick later, when it is still alive.
-    await waitFor(() => f.errors.some(isResumed));
-    await f.watcher.whenIdle();
+    for (let i = 1; i <= 3; i++) {
+      await tick(f.watcher);
+      expect(f.attempts.get('bad')).toBe(before + i);
+    }
+    // The ticks listed it all along: what is in it is known before its watch opens.
     expect(sorted(f.events)).toEqual(['create bad/d.md', 'create bad/new/c.md']);
-    expect(f.errors).toHaveLength(2);
-    expect(isResumed(f.errors[1])).toBe(true);
+    expect(codes(f)).toEqual(['ENOSPC']);
+    failFor.length = 0;
+    await tick(f.watcher);
+    expect(f.opens.get('bad')).toBe(1);
+    // The watch opened again counts as resumed one tick later, when it is still alive.
+    expect(codes(f)).toEqual(['ENOSPC']);
+    await tick(f.watcher);
+    expect(codes(f)).toEqual(['ENOSPC', WATCH_RESUMED_CODE]);
+    expect(heldOf(f.watcher, 'bad')).toBe(1);
     // The episode ends after the watch has held for `settleTicks` ticks: the timer stops.
-    await waitFor(() => retryTimerOf(f.watcher) === null);
+    await tick(f.watcher);
+    expect(retryTimerOf(f.watcher)).not.toBeNull();
+    await tick(f.watcher);
+    expect(retryTimerOf(f.watcher)).toBeNull();
+    expect(codes(f)).toEqual(['ENOSPC', WATCH_RESUMED_CODE]);
     expect(f.listeners.has('bad')).toBe(true);
     expect(f.listeners.has('bad/new')).toBe(true);
     expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 4, failed: 0 });
@@ -1299,18 +1319,23 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
 
   it('a folder whose watch broke gets a new watch from the retry timer', async () => {
     await write('keep/a.md');
-    const f = start({ retryMs: 10 });
+    const f = start({ retryMs: BY_HAND, settleTicks: 3 });
     await f.watcher.ready;
     f.handleErrors.get('keep')?.(new Error('watch broke'));
     await f.watcher.whenIdle();
     expect(f.watcher.stats().failed).toBe(1);
-    await waitFor(() => f.watcher.stats().failed === 0);
-    // The watch opened again counts as resumed one tick later, when it is still alive.
-    await waitFor(() => f.errors.some(isResumed));
-    await f.watcher.whenIdle();
+    await tick(f.watcher);
+    expect(f.watcher.stats().failed).toBe(0);
     expect(f.opens.get('keep')).toBe(2);
+    // The watch opened again counts as resumed one tick later, when it is still alive.
+    expect(f.errors).toHaveLength(1);
+    await tick(f.watcher);
+    expect(f.errors).toHaveLength(2);
     // The episode ends after the watch has held for `settleTicks` ticks: the timer stops.
-    await waitFor(() => retryTimerOf(f.watcher) === null);
+    await tick(f.watcher);
+    expect(retryTimerOf(f.watcher)).not.toBeNull();
+    await tick(f.watcher);
+    expect(retryTimerOf(f.watcher)).toBeNull();
     expect(f.errors).toHaveLength(2);
     expect((f.errors[0] as Error).message).toBe('watch broke');
     expect(isResumed(f.errors[1])).toBe(true);
@@ -1504,68 +1529,91 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
 
   it('a watch that breaks right after it opens is reported once, and resumed once it holds', async () => {
     await write('share/a.md');
-    const breaking = new Map([['share', 1]]);
-    const f = start({ retryMs: 10 }, [], breaking);
+    const f = start({ retryMs: BY_HAND, settleTicks: 3 });
     await f.watcher.ready;
-    await waitFor(() => (f.opens.get('share') ?? 0) >= 11); // ten ticks opened it again
-    await f.watcher.whenIdle();
-    const code = (e: unknown) => (e as NodeJS.ErrnoException).code;
-    expect(f.errors.filter((e) => code(e) === 'EBROKE')).toHaveLength(1);
-    expect(f.errors.filter(isResumed)).toHaveLength(0);
-    breaking.clear();
-    await waitFor(() => f.errors.some(isResumed));
-    await f.watcher.whenIdle();
-    expect(f.errors.filter(isResumed)).toHaveLength(1);
-    expect(f.errors.filter((e) => code(e) === 'EBROKE')).toHaveLength(1);
+    const breakIt = async () => {
+      f.handleErrors.get('share')?.(Object.assign(new Error('watch broke'), { code: 'EBROKE' }));
+      await f.watcher.whenIdle();
+    };
+    await breakIt();
+    // Ten ticks open it again, and each opening breaks before any tick has seen it alive.
+    for (let opening = 2; opening <= 11; opening++) {
+      await tick(f.watcher);
+      expect(f.opens.get('share')).toBe(opening);
+      expect(heldOf(f.watcher, 'share')).toBe(0);
+      await breakIt();
+      expect(codes(f)).toEqual(['EBROKE']);
+    }
+    // It stops breaking: the tick that opens it reports nothing, the next one finds it alive.
+    await tick(f.watcher);
+    expect(f.opens.get('share')).toBe(12);
+    expect(codes(f)).toEqual(['EBROKE']);
+    await tick(f.watcher);
+    expect(codes(f)).toEqual(['EBROKE', WATCH_RESUMED_CODE]);
     expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 0 });
     // The episode ends after the watch has held for `settleTicks` ticks: the timer stops.
-    await waitFor(() => retryTimerOf(f.watcher) === null);
+    await tick(f.watcher);
+    await tick(f.watcher);
+    expect(retryTimerOf(f.watcher)).toBeNull();
+    expect(codes(f)).toEqual(['EBROKE', WATCH_RESUMED_CODE]);
   });
 
   it('a watch that breaks after each tick that saw it alive is one episode: one report each way', async () => {
     await write('share/a.md');
-    const f = start({ retryMs: 10, settleTicks: 3 });
+    const f = start({ retryMs: BY_HAND, settleTicks: 3 });
     await f.watcher.ready;
-    const code = (e: unknown) => (e as NodeJS.ErrnoException).code;
-    const count = (c: string) => f.errors.filter((e) => code(e) === c).length;
-    // What the watcher did decides when it breaks, not the clock: each opening is broken once a
-    // tick has found it alive (the counter the episode keeps).
-    const heldOf = () =>
-      (f.watcher as unknown as { folders: Map<string, { held: number }> }).folders.get('share')
-        ?.held ?? 0;
-    const breakIt = () =>
+    expect(retryTimerOf(f.watcher)).toBeNull();
+    const breakIt = async () => {
       f.handleErrors.get('share')?.(Object.assign(new Error('watch broke'), { code: 'EBROKE' }));
-    breakIt();
+      await f.watcher.whenIdle();
+    };
+    await breakIt();
+    expect(codes(f)).toEqual(['EBROKE']);
+    // Twenty openings, each broken right after a tick found it alive.
     for (let opening = 2; opening <= 21; opening++) {
-      await waitFor(() => f.opens.get('share') === opening && heldOf() >= 1);
-      breakIt();
+      await tick(f.watcher);
+      expect(f.opens.get('share')).toBe(opening);
+      expect(heldOf(f.watcher, 'share')).toBe(0);
+      // A reopening within the episode is silent; only the first alive tick reports the resume.
+      expect(codes(f)).toEqual(opening === 2 ? ['EBROKE'] : ['EBROKE', WATCH_RESUMED_CODE]);
+      await tick(f.watcher);
+      expect(heldOf(f.watcher, 'share')).toBe(1);
+      expect(codes(f)).toEqual(['EBROKE', WATCH_RESUMED_CODE]);
+      expect(retryTimerOf(f.watcher)).not.toBeNull();
+      await breakIt();
+      expect(f.watcher.stats().failed).toBe(1);
+      expect(codes(f)).toEqual(['EBROKE', WATCH_RESUMED_CODE]);
     }
-    await f.watcher.whenIdle();
-    expect(count('EBROKE')).toBe(1);
-    expect(f.errors.filter(isResumed)).toHaveLength(1);
-    expect(f.errors).toHaveLength(2);
     // It stops breaking: after `settleTicks` ticks alive the episode ends and the timer stops.
-    await waitFor(() => retryTimerOf(f.watcher) === null && f.watcher.stats().failed === 0);
-    await f.watcher.whenIdle();
-    expect(f.errors).toHaveLength(2);
+    await tick(f.watcher);
+    expect(f.opens.get('share')).toBe(22);
+    for (const held of [1, 2]) {
+      await tick(f.watcher);
+      expect(heldOf(f.watcher, 'share')).toBe(held);
+      expect(retryTimerOf(f.watcher)).not.toBeNull();
+    }
+    await tick(f.watcher);
+    expect(heldOf(f.watcher, 'share')).toBe(0);
+    expect(retryTimerOf(f.watcher)).toBeNull();
+    expect(f.watcher.stats().failed).toBe(0);
+    expect(codes(f)).toEqual(['EBROKE', WATCH_RESUMED_CODE]);
     // A break after the episode ended is a new episode, reported again.
-    breakIt();
-    await f.watcher.whenIdle();
-    expect(count('EBROKE')).toBe(2);
-  }, 20_000);
+    await breakIt();
+    expect(codes(f)).toEqual(['EBROKE', WATCH_RESUMED_CODE, 'EBROKE']);
+    expect(retryTimerOf(f.watcher)).not.toBeNull();
+  });
 
   it('a listing that fails inside an open episode gets its own recovery report', async () => {
     await write('K/a.md');
-    const f = start({ retryMs: 10 });
+    const f = start({ retryMs: BY_HAND, settleTicks: 3 });
     await f.watcher.ready;
-    const heldOf = () =>
-      (f.watcher as unknown as { folders: Map<string, { held: number }> }).folders.get('K')?.held ??
-      0;
     // An episode whose resume has been reported, with the watch alive.
     f.handleErrors.get('K')?.(Object.assign(new Error('watch broke'), { code: 'EBROKE' }));
-    await waitFor(() => f.errors.some(isResumed) && heldOf() >= 1);
     await f.watcher.whenIdle();
-    expect(f.errors).toHaveLength(2);
+    await tick(f.watcher); // opens it again
+    await tick(f.watcher); // finds it alive
+    expect(heldOf(f.watcher, 'K')).toBe(1);
+    expect(codes(f)).toEqual(['EBROKE', WATCH_RESUMED_CODE]);
     let failures = 1;
     const real = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
     const spy = vi.spyOn(fs, 'readdir').mockImplementation(((p: string, ...rest: unknown[]) => {
@@ -1578,20 +1626,24 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     try {
       await write('K/new.md');
       f.fire('K', 'new.md');
-      // The failed listing is reported; the tick that lists K again reports its recovery.
-      await waitFor(() => f.errors.filter(isResumed).length === 2);
       await f.watcher.whenIdle();
-      expect(f.errors.map((e) => (e as NodeJS.ErrnoException).code)).toEqual([
-        'EBROKE',
-        WATCH_RESUMED_CODE,
-        'EIO',
-        WATCH_RESUMED_CODE,
-      ]);
+      // The failed listing is reported.
+      expect(codes(f)).toEqual(['EBROKE', WATCH_RESUMED_CODE, 'EIO']);
+      expect(f.events).toEqual([]);
+      expect(f.watcher.stats().failed).toBe(1);
+      // The tick that lists K again reports its recovery; that tick neither counts nor resets.
+      await tick(f.watcher);
+      expect(codes(f)).toEqual(['EBROKE', WATCH_RESUMED_CODE, 'EIO', WATCH_RESUMED_CODE]);
       expect(f.events).toEqual([{ type: 'create', path: 'K/new.md' }]);
+      expect(f.watcher.stats().failed).toBe(0);
+      expect(heldOf(f.watcher, 'K')).toBe(1);
       // Later alive ticks add nothing, and the episode ends.
-      await waitFor(() => retryTimerOf(f.watcher) === null);
-      await f.watcher.whenIdle();
-      expect(f.errors).toHaveLength(4);
+      await tick(f.watcher);
+      expect(heldOf(f.watcher, 'K')).toBe(2);
+      expect(retryTimerOf(f.watcher)).not.toBeNull();
+      await tick(f.watcher);
+      expect(retryTimerOf(f.watcher)).toBeNull();
+      expect(codes(f)).toHaveLength(4);
     } finally {
       spy.mockRestore();
     }

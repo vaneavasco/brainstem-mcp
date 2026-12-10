@@ -965,11 +965,14 @@ export class FolderWatcher {
    *  anything is left to retry. */
   private armRetry(): void {
     if (this.pollMs !== null || this.closed || this.retryTimer) return;
-    this.retryTimer = setTimeout(() => {
-      this.retryTimer = null;
-      this.run(() => this.retryTick());
-    }, this.retryMs);
+    this.retryTimer = setTimeout(() => this.onRetryTimer(), this.retryMs);
     this.retryTimer.unref();
+  }
+
+  /** What the retry timer runs when it fires: one `retryTick` on the job chain. */
+  private onRetryTimer(): void {
+    this.retryTimer = null;
+    this.run(() => this.retryTick());
   }
 
   /**
