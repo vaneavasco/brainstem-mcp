@@ -441,7 +441,7 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
   }).catch((error: unknown) => {
     const code = (error as { code?: unknown } | null)?.code;
     logger.warn(
-      { code: typeof code === 'string' ? code : 'unknown' },
+      { errorCode: typeof code === 'string' ? code : 'unknown' }, // not `code`: redacted
       "could not write this server's instance file; other local servers on this vault will not see this one",
     );
     return null;
@@ -540,7 +540,7 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
   // this process: stdin closing, and stdout failing. `shutdown` is idempotent.
   onTransportError = (error) => {
     const code = (error as NodeJS.ErrnoException).code;
-    logger.warn({ code, message: error.message }, 'stdio transport error');
+    logger.warn({ errorCode: code, message: error.message }, 'stdio transport error');
     // a broken pipe is the client going away; anything else is reported and survived
     if (code === 'EPIPE' || code === 'ERR_STREAM_DESTROYED' || code === 'ECONNRESET') {
       shutdown('transport-error');
@@ -556,7 +556,7 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
   // uncaught EPIPE (exit code 1, nothing closed): the log line is lost, the stop goes on.
   process.stderr.on('error', () => shutdown('stderr-error'));
   process.stdout.on('error', (error: NodeJS.ErrnoException) => {
-    logger.warn({ code: error.code }, 'stdout failed: the client is gone');
+    logger.warn({ errorCode: error.code }, 'stdout failed: the client is gone');
     shutdown('stdout-error');
   });
 

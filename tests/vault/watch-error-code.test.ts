@@ -1,4 +1,6 @@
+import { Writable } from 'node:stream';
 import { describe, expect, it } from 'vitest';
+import { createLogger } from '../../src/logger.ts';
 import { WATCH_RESUMED_CODE } from '../../src/storage/folder-watch.ts';
 import { watchErrorCode, watchReportOf } from '../../src/vault/runtime.ts';
 
@@ -27,7 +29,7 @@ describe('watchReportOf (the log line for a watcher report)', () => {
     const resumed = Object.assign(new Error('x'), { code: WATCH_RESUMED_CODE });
     expect(watchReportOf(resumed)).toEqual({
       level: 'info',
-      fields: { code: 'WATCH_RESUMED' },
+      fields: { errorCode: 'WATCH_RESUMED' },
       message: 'vault watcher is watching again; the index reconciles to catch up',
     });
   });
@@ -37,9 +39,44 @@ describe('watchReportOf (the log line for a watcher report)', () => {
     const report = watchReportOf(err);
     expect(report).toEqual({
       level: 'warn',
-      fields: { code: 'ENOSPC' },
+      fields: { errorCode: 'ENOSPC' },
       message: 'vault watcher error; the index reconciles instead',
     });
     expect(JSON.stringify(report)).not.toContain('/secret');
+  });
+});
+
+describe('the watcher report through the real logger', () => {
+  function printed(error: unknown): string {
+    let out = '';
+    const sink = new Writable({
+      write(chunk, _enc, done) {
+        out += chunk.toString();
+        done();
+      },
+    });
+    const logger = createLogger('info', sink);
+    const report = watchReportOf(error);
+    logger[report.level](report.fields, report.message);
+    return out;
+  }
+
+  it('prints the code of a failure at warn, not [REDACTED]', () => {
+    const line = printed(
+      Object.assign(new Error("ENOSPC: watch '/secret/place'"), { code: 'ENOSPC' }),
+    );
+    expect(line).toContain('"errorCode":"ENOSPC"');
+    expect(line).toContain('"level":40');
+    expect(line).toContain('vault watcher error; the index reconciles instead');
+    expect(line).not.toContain('[REDACTED]');
+    expect(line).not.toContain('/secret');
+  });
+
+  it('prints WATCH_RESUMED at info', () => {
+    const line = printed(Object.assign(new Error('x'), { code: WATCH_RESUMED_CODE }));
+    expect(line).toContain('"errorCode":"WATCH_RESUMED"');
+    expect(line).toContain('"level":30');
+    expect(line).toContain('vault watcher is watching again');
+    expect(line).not.toContain('[REDACTED]');
   });
 });

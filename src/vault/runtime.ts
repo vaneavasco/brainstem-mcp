@@ -224,23 +224,24 @@ export function watchErrorCode(error: unknown): string {
   return typeof code === 'string' ? code : 'unknown';
 }
 
-/** What to log for a watcher report: code only (the rest of a file-system error carries an
- *  absolute path). WATCH_RESUMED is good news, so it is an info line, not a warning. */
+/** What to log for a watcher report: the error's code only (the rest of a file-system error
+ *  carries an absolute path), under `errorCode`: the logger redacts any field named `code`,
+ *  which is the OAuth authorization code. WATCH_RESUMED is good news, so it is an info line, not a warning. */
 export function watchReportOf(error: unknown): {
   level: 'info' | 'warn';
-  fields: { code: string };
+  fields: { errorCode: string };
   message: string;
 } {
   const code = watchErrorCode(error);
   return code === WATCH_RESUMED_CODE
     ? {
         level: 'info',
-        fields: { code },
+        fields: { errorCode: code },
         message: 'vault watcher is watching again; the index reconciles to catch up',
       }
     : {
         level: 'warn',
-        fields: { code },
+        fields: { errorCode: code },
         message: 'vault watcher error; the index reconciles instead',
       };
 }
