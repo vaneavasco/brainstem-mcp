@@ -858,6 +858,26 @@ describe.skipIf(process.platform === 'win32' || process.getuid?.() === 0).each(r
         expect(err.message).not.toContain(root);
       });
     });
+
+    it('is one clear error when it is the vault root, without the root path in it', async () => {
+      await fs.writeFile(path.join(root, 'a.md'), 'needle\n');
+      const v = await LocalFSAdapter.create(root, { ripgrepPath });
+      await fs.chmod(root, 0o000);
+      try {
+        for (const run of [
+          () => v.search('needle'),
+          () => v.search('needle', {}),
+          () => v.list(''),
+        ]) {
+          const err = await failure(run());
+          expect(err.code).toBe('IO');
+          expect(err.message).toBe('Could not read folder /.');
+          expect(err.message).not.toContain(root);
+        }
+      } finally {
+        await fs.chmod(root, 0o755);
+      }
+    });
   },
 );
 

@@ -176,6 +176,12 @@ function isEnoent(error: unknown): boolean {
   );
 }
 
+function isEnotdir(error: unknown): boolean {
+  return (
+    typeof error === 'object' && error !== null && (error as { code?: string }).code === 'ENOTDIR'
+  );
+}
+
 /** A folder that exists but may not be read (permissions, a locked or offline placeholder). */
 function isUnreadableFolderError(error: unknown): boolean {
   const code =
@@ -796,6 +802,9 @@ export class LocalFSAdapter implements StorageAdapter {
           if (dir !== base) return;
           throw new VaultError('NOT_FOUND', `${base || '/'} does not exist.`);
         }
+        // A folder replaced by a file between being listed and being read answers ENOTDIR: gone,
+        // like ENOENT, when it is below the base (on the base itself it stays an error below).
+        if (isEnotdir(error) && dir !== base) return;
         // A folder below the one asked for that cannot be read contributes nothing (as ripgrep
         // skips it); the folder asked for itself is one clear error. Never the raw Node error:
         // it carries the vault's absolute location.
