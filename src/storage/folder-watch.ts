@@ -323,8 +323,9 @@ export class FolderWatcher {
     for (const resolve of this.idleWaiters.splice(0)) resolve();
   }
 
-  /** Runs `job` after every earlier job; a failing job goes to onError and never breaks the chain. */
-  private run(job: () => Promise<void>): void {
+  /** Runs `job` after every earlier job; a failing job goes to onError and never breaks the chain.
+   *  `settled` runs once the job's turn is over, whether it ran, threw or was skipped. */
+  private run(job: () => Promise<void>, settled?: () => void): void {
     this.active += 1;
     this.tail = this.tail
       .then(async () => {
@@ -333,6 +334,7 @@ export class FolderWatcher {
       })
       .catch((error) => this.fail(error))
       .finally(() => {
+        settled?.();
         this.active -= 1;
         if (this.pollMs === null && this.queue.size > 0) this.armFlush();
         this.settle();
@@ -952,13 +954,12 @@ export class FolderWatcher {
       const batch = [...this.queue].sort(([a], [b]) => (a < b ? -1 : 1));
       this.queue.clear();
       this.flushing = true;
-      this.run(async () => {
-        try {
-          await this.flush(batch);
-        } finally {
+      this.run(
+        () => this.flush(batch),
+        () => {
           this.flushing = false;
-        }
-      });
+        },
+      );
     }, this.coalesceMs);
     this.flushTimer.unref();
   }
