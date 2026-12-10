@@ -21,7 +21,7 @@ src/stdio-main.ts     local (stdio) entrypoint: loadVaultConfig → deferred-ind
                       the same createVaultServer factory main.ts uses; no auth, no HTTP, no tunnel
 src/auth/as/          authorization server: metadata, cimd (+net SSRF guard), authorize/consent, token
 src/auth/rs/          resource server: bearer token verifier
-src/auth/store/       FileTokenStore (JSON, atomic writes, mtime reload)
+src/auth/store/       FileTokenStore (JSON; one queue for reads and writes, atomic writes, reload when the file's inode, mtime or size changed)
 src/auth/mount.ts     rate limiters, bearer gate, router mounting
 src/mcp/factory.ts    McpServer per request; instructions; brainstem_ping, brainstem_guide
 src/tools/            the 30 vault_* tools (read/write/search/manage/daily/canvas/analytics/graph/query/tx/template)
