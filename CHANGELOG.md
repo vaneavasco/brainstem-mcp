@@ -6,7 +6,7 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 
 ## [Unreleased]
 
-## [0.9.0] — 2026-12-09
+## [0.9.0] — 2026-12-10
 
 ### Security
 
