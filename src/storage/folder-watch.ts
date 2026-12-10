@@ -14,6 +14,10 @@ export const POLL_STAT_CONCURRENCY = 32;
 /** Events mode: how long the watcher waits before it tries again a folder that has no OS watch or
  *  whose last listing was not used, or a vault folder that is gone. */
 export const WATCH_RETRY_MS = 30_000;
+/** Events mode: a watch that failed (could not be opened, or broke) has to be found alive on this
+ *  many consecutive retry ticks after it was opened again before its failure is over; until then
+ *  every further break and reopen of it is silent. */
+export const WATCH_SETTLE_TICKS = 10;
 /** The `code` of the error the watcher reports when a retry brought folders back: changes made
  *  while they were not watched may have been missed, and events mode cannot tell a changed file
  *  from a listing, so the caller should reconcile. */
@@ -46,6 +50,8 @@ export interface FolderWatcherOptions {
   coalesceMs?: number;
   /** Events mode: delay of the retry timer. Default WATCH_RETRY_MS; a test seam. */
   retryMs?: number;
+  /** Events mode: default WATCH_SETTLE_TICKS; a test seam. */
+  settleTicks?: number;
 }
 
 /** True for a vault-relative path (forward slashes) the watcher never reports or enters. */
@@ -77,11 +83,11 @@ interface Folder {
    *  folder that is not there as a directory when its watch is due sets it. The retry timer
    *  opens a watch for it. Always false in polling mode. */
   failed: boolean;
-  /** Events mode: the retry timer opened this folder's watch again after the watch itself had
-   *  failed (it could not be opened, or it broke). It counts as resumed, and its failure is
-   *  forgotten, only when a later tick finds that watch still alive; a watch that breaks again
-   *  meanwhile is retried silently. */
-  probation: boolean;
+  /** Events mode, during a watch-failure episode (`watchKey` is in `failing`): on how many
+   *  consecutive retry ticks the watch opened again has been found alive. The first such tick
+   *  reports the resume (once per episode: `resumedKey`); `settleTicks` of them end the episode.
+   *  A break sets it back to 0. */
+  held: number;
   /** True while this folder's last listing failed or could not be confirmed: what is recorded
    *  for it may be out of date (for a new folder: nothing is recorded yet). Both modes. */
   unconfirmed: boolean;
@@ -135,6 +141,12 @@ function watchKey(rel: string): string {
   return `${rel}//watch`;
 }
 
+/** The `failing` key that says the current watch-failure episode of a folder has reported its
+ *  resume. Same shape as `watchKey`. */
+function resumedKey(rel: string): string {
+  return `${rel}//resumed`;
+}
+
 /** [parent's rel, own name] of a non-root folder. */
 function splitRel(rel: string): [string, string] {
   const slash = rel.lastIndexOf('/');
@@ -154,28 +166,28 @@ const byRel = (a: Folder, b: Folder): number => (a.rel < b.rel ? -1 : a.rel > b.
  *
  * | a folder is ...           | the vault root                     | any other folder           |
  * |---------------------------|------------------------------------|----------------------------|
- * | gone (ENOENT, ENOTDIR)    | lost: nothing emitted or forgotten,| dropped (`delete` for what |
- * |                           | every watch closed, every folder   | was known, watches closed),|
- * |                           | counts in `failed`; reported once  | but only while the root is |
- * |                           |                                    | there (else: root lost)    |
+ * | gone (ENOENT, ENOTDIR),   | lost: nothing emitted or forgotten,| dropped (`delete` for what |
+ * | or a file or a link in    | every watch closed, every folder   | was known, watches closed),|
+ * | its place                 | counts in `failed`; reported once; | but only while the root is |
+ * |                           | only a real directory at the path  | there as a real directory  |
+ * |                           | ends it                            | (else: root lost)          |
  * | replaced (other dev:ino)  | every watch closed, the whole tree | dropped, then added again  |
  * |                           | retried at once                    | by its parent's listing    |
- * | a file or a link          | a file, or a link that leads       | dropped; a watch is never  |
- * |                           | nowhere: lost (its listing fails); | opened on it               |
- * |                           | a link to a folder: not checked;   |                            |
- * |                           | no watch opened on either          |                            |
  * | unreadable, unconfirmable | unconfirmed: what was read is not used, what is known is kept |
  * |                           | with its watch, counts in `failed`, reported once             |
- * | not watchable, or its     | failed: still listed, counts in `failed`, reported once; a    |
- * | watch broke               | watch opened again is on probation until the next tick        |
+ * | not watchable, or its     | failed: still listed, counts in `failed`. One episode per     |
+ * | watch broke               | failure: reported once, its resume reported once (the first   |
+ * |                           | tick that finds the watch opened again alive); further breaks |
+ * |                           | are silent until the watch has held for `settleTicks` ticks   |
  * | retried by                | the retry timer (`retryMs`) and its own next event; polling:  |
  * |                           | the next pass (a pass stops at a lost root)                   |
  *
- * A retry tick that brings any folder back (a watch opened again that held for one tick, a
- * listing confirmed again, a lost root found again) reports one `WATCH_RESUMED_CODE` error
- * (events mode: it cannot see changed files from a listing; the caller's reconcile does).
- * Polling compares stamps and reports what changed itself. Replacement (identity) is not checked
- * in polling mode, nor on a disk whose folder identity is not stable (`identityOff`).
+ * No watch is opened on a path whose `lstat` does not show a real directory. A retry tick that
+ * brings any folder back (a watch that held, a listing confirmed again, a lost root found again)
+ * reports one `WATCH_RESUMED_CODE` error (events mode: it cannot see changed files from a
+ * listing; the caller's reconcile does). Polling compares stamps and reports what changed itself.
+ * Replacement (identity) is not checked in polling mode, nor on a disk whose folder identity is
+ * not stable (`identityOff`).
  */
 export class FolderWatcher {
   readonly ready: Promise<void>;
@@ -187,6 +199,7 @@ export class FolderWatcher {
   private readonly watchDir: WatchDir;
   private readonly coalesceMs: number;
   private readonly retryMs: number;
+  private readonly settleTicks: number;
   private readonly folders = new Map<string, Folder>();
   private readonly queue = new Map<string, Set<string | null>>();
   private readonly idleWaiters: (() => void)[] = [];
@@ -201,9 +214,10 @@ export class FolderWatcher {
    *  counts in `failed`, flushes are skipped; the retry timer (polling: the next pass) looks for
    *  it again. Reported once per loss. */
   private rootLost = false;
-  /** Events mode: set when two `lstat`s of one folder in a row gave two different identities: the
-   *  disk has no stable `dev:ino`, so identities are no longer recorded or compared (nothing is
-   *  reported; replacement is then noticed only as a listing that differs). */
+  /** Events mode: set when three `lstat`s of one folder in a row gave three different identities:
+   *  the disk has no stable `dev:ino`, so identities are no longer recorded or compared, and
+   *  nothing is reported. A replaced folder is then not noticed by the watcher at all (its events
+   *  go to the old watch); the caller's timed reconcile repairs the index. */
   private identityOff = false;
   private closed = false;
   /** Paths (folders and files) whose last listing or lstat failed with a real error. */
@@ -217,6 +231,7 @@ export class FolderWatcher {
     this.watchDir = options.watchDir ?? defaultWatchDir;
     this.coalesceMs = options.coalesceMs ?? WATCH_COALESCE_MS;
     this.retryMs = options.retryMs ?? WATCH_RETRY_MS;
+    this.settleTicks = options.settleTicks ?? WATCH_SETTLE_TICKS;
     this.active += 1;
     this.ready = this.initialScan().finally(() => {
       this.active -= 1;
@@ -351,23 +366,33 @@ export class FolderWatcher {
 
   /**
    * Events mode: does `fresh`, an identity just read at `folder.abs`, show that the folder there
-   * is not the one recorded? A different identity is read once more before anyone acts on it: two
-   * fresh readings that differ from each other mean the disk gives no stable identity, and
-   * identities are switched off for this watcher (`identityOff`), with nothing reported.
+   * is not the one recorded? A different identity is read twice more before anyone acts on it.
+   * The two re-reads agree: that is the folder there now (`replaced` if it is not the recorded
+   * one; it may have been replaced twice). All three differ: the disk gives no stable identity,
+   * and identities are switched off for this watcher (`identityOff`), with nothing reported.
+   * Otherwise nothing is decided now (`same`). A re-read that fails says the folder is gone.
    */
-  private async replacedBy(folder: Folder, fresh: string | null): Promise<boolean> {
-    if (this.identityOff || folder.identity === null || fresh === null) return false;
-    if (fresh === folder.identity) return false;
-    let again: string | null;
-    try {
-      again = identityOf(await fs.lstat(folder.abs, { bigint: true }));
-    } catch {
-      return false; // gone now: the next listing of it or of its parent decides
+  private async compareIdentity(
+    folder: Folder,
+    fresh: string | null,
+  ): Promise<'same' | 'replaced' | { gone: unknown }> {
+    if (this.identityOff || folder.identity === null || fresh === null) return 'same';
+    if (fresh === folder.identity) return 'same';
+    const reread: (string | null)[] = [];
+    for (let i = 0; i < 2; i++) {
+      try {
+        reread.push(identityOf(await fs.lstat(folder.abs, { bigint: true })));
+      } catch (error) {
+        return isGone(error) ? { gone: error } : 'same';
+      }
     }
-    if (again === fresh) return true;
-    this.identityOff = true;
-    for (const f of this.folders.values()) f.identity = null;
-    return false;
+    const [second, third] = reread;
+    if (second === third) return second === folder.identity ? 'same' : 'replaced';
+    if (fresh !== second && fresh !== third) {
+      this.identityOff = true;
+      for (const f of this.folders.values()) f.identity = null;
+    }
+    return 'same';
   }
 
   // ---- failure states --------------------------------------------------------
@@ -389,39 +414,41 @@ export class FolderWatcher {
   }
 
   /**
-   * `folder` answered gone. The root is never dropped: it is lost. Any other folder is dropped
-   * only while the root is there, since every folder below a vault folder that went away answers
-   * gone too: one extra `lstat`, on a rare path. A root that cannot be examined (another error)
-   * leaves the folder as it is, unconfirmed.
+   * `folder` is gone, or is no longer a real directory (a file or a link in its place). The root
+   * is never dropped: it is lost. Any other folder is dropped only while the root is there as a
+   * real directory, and the same one, since every folder below a vault folder that went away
+   * answers gone too: one extra `lstat`, on a rare path. A root that cannot be examined (another
+   * error) leaves the folder as it is, unconfirmed.
    */
   private async vanished(folder: Folder, error: unknown): Promise<void> {
     if (folder.rel === '') {
       this.loseRoot(error);
       return;
     }
-    let rootIdentity: string | null;
+    let st: Stats | BigIntStats;
     try {
-      const st = await this.lstatFolder(this.root);
-      if (this.closed) return;
-      // Something other than a folder at the vault path (a file, a link): the vault is not there.
-      if (!st.isDirectory()) {
-        this.loseRoot(error);
-        return;
-      }
-      rootIdentity = identityOf(st);
+      st = await this.lstatFolder(this.root);
     } catch (rootError) {
       if (this.closed) return;
       if (isGone(rootError)) this.loseRoot(rootError);
       else if (this.live(folder)) this.markUnconfirmed(folder, rootError);
       return;
     }
-    // A vault folder replaced by another one: the whole tree is looked at again, this one included.
-    const root = this.folders.get('');
-    if (root && (await this.replacedBy(root, rootIdentity))) {
-      if (this.live(root)) this.replaced(root);
+    if (this.closed) return;
+    if (!st.isDirectory()) {
+      this.loseRoot(error);
       return;
     }
-    if (this.live(folder)) this.removeSubtree(folder.rel);
+    const root = this.folders.get('');
+    const sameness = root ? await this.compareIdentity(root, identityOf(st)) : 'same';
+    if (sameness === 'replaced') {
+      // Another vault folder: the whole tree is looked at again, this one included.
+      if (root && this.live(root)) this.replaced(root);
+    } else if (sameness !== 'same') {
+      this.loseRoot(sameness.gone);
+    } else if (this.live(folder)) {
+      this.removeSubtree(folder.rel);
+    }
   }
 
   /** The vault folder is gone: keep everything known, close every watch, report it once. */
@@ -469,17 +496,17 @@ export class FolderWatcher {
    * `lstat(folder/name)` go through the folder if it was swapped for a link; an `lstat` of the
    * folder itself does not.
    * - `'real'`: what was read may be used.
-   * - `'handled'`: what was read is thrown away, and what was found is dealt with: gone (see
-   *   `vanished`: a folder is dropped, the root is lost); a link or a file (dropped like a vanished
-   *   folder: `delete` for what was known under it, watches closed, failure keys dropped); in
-   *   events mode, another folder than the one watched (`replaced`). Also when the folder is no
-   *   longer tracked at all.
+   * - `'handled'`: what was read is thrown away, and what was found is dealt with: gone, or a
+   *   link or a file in its place (see `vanished`: a folder is dropped, with a `delete` for what
+   *   was known under it, watches closed, failure keys dropped; the root is lost); in events mode,
+   *   another folder than the one watched (`replaced`). Also when the folder is no longer tracked
+   *   at all.
    * - `'unconfirmed'`: the `lstat` failed with another error. What was read is thrown away and
    *   nothing is deleted; the folder keeps its watch and what was known (a new folder: nothing),
    *   counts in `failed`, the error is reported once, and the retry timer (polling: the next
    *   pass) or its own next event tries again.
-   * The vault root is checked for being there (and, in events mode, for being the same folder),
-   * not for its kind: it is the real path the caller gave, not a name taken from a listing.
+   * The vault root is confirmed the same way: a link or a file at the vault path means the vault
+   * is not there (it is lost, kept and retried, never followed).
    * Not covered: a swap after this check, and a swap of an ANCESTOR (`lstat` follows links in the
    * middle of a path). Until that ancestor is next listed, and then dropped, what is read below it
    * is used, so paths below it can be reported. And three narrow windows of the same kind, all
@@ -489,8 +516,6 @@ export class FolderWatcher {
    * while the root is away and the root back before this confirmation (each such file gets a
    * `delete`, and a `create` at the next pass); in events mode, the same for the names the
    * all-known route of a flush `lstat`s.
-   * When a folder answers gone, the root counts as there only if `lstat` shows a directory at the
-   * vault path (`vanished`).
    */
   private async confirm(folder: Folder): Promise<Confirmation> {
     let st: Stats | BigIntStats;
@@ -503,14 +528,25 @@ export class FolderWatcher {
       return isGone(error) ? 'handled' : 'unconfirmed';
     }
     if (!this.live(folder)) return 'handled';
-    if (folder.rel !== '' && !st.isDirectory()) {
-      this.removeSubtree(folder.rel);
+    if (!st.isDirectory()) {
+      await this.vanished(
+        folder,
+        Object.assign(new Error('A link or a file is where a folder was.'), { code: 'ENOTDIR' }),
+      );
       return 'handled';
     }
     const identity = this.identityOff ? null : identityOf(st);
-    if (folder.identity === null) folder.identity = identity;
-    else if (await this.replacedBy(folder, identity)) {
+    if (folder.identity === null) {
+      folder.identity = identity;
+      return 'real';
+    }
+    const sameness = await this.compareIdentity(folder, identity);
+    if (sameness === 'replaced') {
       if (this.live(folder)) this.replaced(folder);
+      return 'handled';
+    }
+    if (sameness !== 'same') {
+      if (this.live(folder)) await this.vanished(folder, sameness.gone);
       return 'handled';
     }
     return this.live(folder) ? 'real' : 'handled';
@@ -587,8 +623,8 @@ export class FolderWatcher {
    * opened on a path whose `lstat` does not show a directory (gone, a file, a link: a retry never
    * opens one through a link); the folder then stays `failed` and the timer is armed, and the
    * listing that follows decides what it is. An `lstat` that fails with another error leaves the
-   * identity unknown and opens the watch. A watch that cannot be opened is reported once
-   * (`watchKey`), not on every retry.
+   * identity unknown and opens the watch. A watch that cannot be opened is reported once per
+   * episode (`watchKey`), not on every retry.
    */
   private async watchFolder(folder: Folder): Promise<void> {
     if (this.pollMs !== null || this.closed || folder.handle) return;
@@ -614,6 +650,7 @@ export class FolderWatcher {
       handle.on('error', (error) => this.onHandleError(folder, handle, error));
       folder.handle = handle;
       folder.failed = false;
+      folder.held = 0;
     } catch (error) {
       folder.failed = true;
       this.failOnce(watchKey(folder.rel), error);
@@ -632,7 +669,7 @@ export class FolderWatcher {
       handle: null,
       identity: null,
       failed: this.pollMs === null, // no watch yet
-      probation: false,
+      held: 0,
       unconfirmed: false,
       files: new Map(),
       subs: new Set(),
@@ -713,7 +750,8 @@ export class FolderWatcher {
     identity: string | null,
   ): Promise<boolean> {
     const child = this.folders.get(childRel(folder.rel, name));
-    if (!child || !(await this.replacedBy(child, identity))) return false;
+    // Gone on the re-read: the caller's listing decides.
+    if (!child || (await this.compareIdentity(child, identity)) !== 'replaced') return false;
     if (!this.live(child)) return false;
     this.removeSubtree(child.rel);
     return true;
@@ -905,12 +943,13 @@ export class FolderWatcher {
     if (this.closed || folder.handle !== handle) return;
     this.closeHandle(folder);
     folder.failed = true;
+    folder.held = 0;
     this.run(async () => {
       if (!this.live(folder)) return;
       const confirmation = await this.confirm(folder);
       // Gone, a link, a file, lost or replaced: dealt with there, nothing more to report.
       if (confirmation === 'handled') return;
-      // Once per folder, not on every break; when the confirmation failed too, its own report
+      // Once per episode, not on every break; when the confirmation failed too, its own report
       // stands for this event.
       if (confirmation === 'unconfirmed') this.failing.add(watchKey(folder.rel));
       else this.failOnce(watchKey(folder.rel), error);
@@ -936,13 +975,14 @@ export class FolderWatcher {
    * - A lost root: nothing is opened or listed unless `lstat` shows a directory at the vault path.
    *   Only a confirmed listing of the root finds it again; if its listing or confirmation fails,
    *   what this tick opened is closed again and nothing more is reported.
-   * - A folder on `probation` whose watch is still alive is resumed. Any other folder that is
-   *   `failed` or `unconfirmed` gets its identity and a watch if it has none (a watch that had
-   *   failed by itself goes on probation; one that still cannot be opened is not reported again),
-   *   and is listed and reconciled.
-   * One `WATCH_RESUMED_CODE` error when at least one folder came back in this tick: a watch that
-   * held, a folder watched and confirmed again, or the lost root found again (with or without a
-   * watch: what changed while it was gone was missed either way). Nothing when none did.
+   * - A folder in a watch-failure episode whose watch is alive only counts (`held`): the first
+   *   such tick of the episode reports its resume, `settleTicks` of them in a row end it. Any
+   *   other folder that is `failed` or `unconfirmed` gets its identity and a watch if it has none
+   *   (silently within an episode), and is listed and reconciled.
+   * One `WATCH_RESUMED_CODE` error when at least one folder came back in this tick: the first
+   * alive tick of an episode, a folder watched and confirmed again outside an episode, or the
+   * lost root found again (with or without a watch: what changed while it was gone was missed
+   * either way). Nothing when none did.
    */
   private async retryTick(): Promise<void> {
     const wasLost = this.rootLost;
@@ -956,21 +996,27 @@ export class FolderWatcher {
         if (this.closed) return;
       }
       let resumed = 0;
-      const pending = [...this.folders.values()]
-        .filter((f) => f.failed || f.unconfirmed || f.probation)
-        .sort(byRel);
+      const pending = [...this.folders.values()].filter((f) => this.due(f)).sort(byRel);
       for (const folder of pending) {
         // The root comes first; while it is lost no other folder is looked at.
         if (this.closed || (this.rootLost && folder.rel !== '')) return;
         if (!this.live(folder)) continue;
-        if (folder.probation && !folder.failed && !folder.unconfirmed) {
-          // The watch an earlier tick opened again held for a whole retry period.
-          folder.probation = false;
-          this.failing.delete(watchKey(folder.rel));
-          resumed += 1;
+        const episode = this.failing.has(watchKey(folder.rel));
+        if (episode && !folder.failed && !folder.unconfirmed) {
+          // The watch opened again in this episode is alive: this tick only counts.
+          folder.held += 1;
+          if (!this.failing.has(resumedKey(folder.rel))) {
+            this.failing.add(resumedKey(folder.rel));
+            resumed += 1;
+          }
+          if (folder.held >= this.settleTicks) {
+            // Over: a later failure of this watch is a new episode, reported again.
+            this.failing.delete(watchKey(folder.rel));
+            this.failing.delete(resumedKey(folder.rel));
+            folder.held = 0;
+          }
           continue;
         }
-        const watchHadFailed = this.failing.has(watchKey(folder.rel));
         await this.watchFolder(folder);
         if (!this.live(folder)) continue;
         let confirmed: boolean;
@@ -987,8 +1033,12 @@ export class FolderWatcher {
         if (!confirmed || !this.live(folder)) continue;
         this.failing.delete(`${folder.rel}/`);
         const watched = folder.handle !== null && !folder.failed;
-        if (watched && watchHadFailed) folder.probation = true;
-        if ((wasLost && folder.rel === '') || (watched && !watchHadFailed)) resumed += 1;
+        if (wasLost && folder.rel === '') {
+          resumed += 1; // the vault folder found again; within an episode this is its resume
+          if (episode) this.failing.add(resumedKey(''));
+        } else if (watched && !episode) {
+          resumed += 1; // within an episode a watch opened again counts from the next tick on
+        }
       }
       if (resumed > 0 && !this.rootLost) {
         this.fail(
@@ -1001,11 +1051,14 @@ export class FolderWatcher {
         );
       }
     } finally {
-      const pending = [...this.folders.values()].some(
-        (f) => f.failed || f.unconfirmed || f.probation,
-      );
-      if (this.rootLost || pending) this.armRetry();
+      if (this.rootLost || [...this.folders.values()].some((f) => this.due(f))) this.armRetry();
     }
+  }
+
+  /** Events mode: what a retry tick has to look at: no watch, an unused listing, or an open
+   *  watch-failure episode. */
+  private due(folder: Folder): boolean {
+    return folder.failed || folder.unconfirmed || this.failing.has(watchKey(folder.rel));
   }
 
   // ---- polling mode --------------------------------------------------------

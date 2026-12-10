@@ -366,10 +366,10 @@ describe('background reconcile', () => {
     await fs.writeFile(path.join(root, 'n.md'), '---\nv: 1\n---\n');
     const away = `${root}-away`;
     let reconcileErrors = 0;
-    // Polling on Windows, which refuses to rename a folder that is being watched, and on macOS,
-    // whose native watcher follows the folder to where it was moved: a change made while it is
-    // elsewhere is not reported, and only the timed reconcile (off here) would pick it up. Linux
-    // keeps the native route: its watch says the folder went away.
+    // Polling on Windows, which refuses to rename a folder that is being watched, and on macOS:
+    // in two CI runs there, a note changed while the vault folder was at another path was not
+    // reported after the folder came back, so only the timed reconcile (off here) would pick it
+    // up. Linux keeps the native route: its watch says the folder went away.
     const polling = process.platform === 'win32' || process.platform === 'darwin';
     const runtime = await createLocalRuntime({
       vaultPath: root,

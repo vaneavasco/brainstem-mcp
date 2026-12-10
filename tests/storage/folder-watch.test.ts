@@ -52,11 +52,11 @@ interface Fake {
   fire: (folder: string, name: string | null) => void;
 }
 
-/** `breakOnOpen`: folders whose watch raises `error` 1 ms after it is opened, every time. */
+/** `breakOnOpen`: folders whose watch raises `error` that many ms after it is opened, every time. */
 function start(
   extra: Partial<FolderWatcherOptions> = {},
   failFor: string[] = [],
-  breakOnOpen: Set<string> = new Set(),
+  breakOnOpen: Map<string, number> = new Map(),
 ): Fake {
   const events: ChangeEvent[] = [];
   const errors: unknown[] = [];
@@ -77,8 +77,9 @@ function start(
     const handle: DirWatchHandle = {
       on: (_event, l) => {
         handleErrors.set(rel, l);
-        if (breakOnOpen.has(rel)) {
-          setTimeout(() => l(Object.assign(new Error('watch broke'), { code: 'EBROKE' })), 1);
+        const delay = breakOnOpen.get(rel);
+        if (delay !== undefined) {
+          setTimeout(() => l(Object.assign(new Error('watch broke'), { code: 'EBROKE' })), delay);
         }
       },
       close: () => {
@@ -1284,7 +1285,8 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     expect(sorted(f.events)).toEqual(['create bad/d.md', 'create bad/new/c.md']);
     expect(f.errors).toHaveLength(2);
     expect(isResumed(f.errors[1])).toBe(true);
-    expect(retryTimerOf(f.watcher)).toBeNull();
+    // The episode ends after the watch has held for `settleTicks` ticks: the timer stops.
+    await waitFor(() => retryTimerOf(f.watcher) === null);
     expect(f.listeners.has('bad')).toBe(true);
     expect(f.listeners.has('bad/new')).toBe(true);
     expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 4, failed: 0 });
@@ -1307,7 +1309,8 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     await waitFor(() => f.errors.some(isResumed));
     await f.watcher.whenIdle();
     expect(f.opens.get('keep')).toBe(2);
-    expect(retryTimerOf(f.watcher)).toBeNull();
+    // The episode ends after the watch has held for `settleTicks` ticks: the timer stops.
+    await waitFor(() => retryTimerOf(f.watcher) === null);
     expect(f.errors).toHaveLength(2);
     expect((f.errors[0] as Error).message).toBe('watch broke');
     expect(isResumed(f.errors[1])).toBe(true);
@@ -1501,7 +1504,7 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
 
   it('a watch that breaks right after it opens is reported once, and resumed once it holds', async () => {
     await write('share/a.md');
-    const breaking = new Set(['share']);
+    const breaking = new Map([['share', 1]]);
     const f = start({ retryMs: 10 }, [], breaking);
     await f.watcher.ready;
     await waitFor(() => (f.opens.get('share') ?? 0) >= 11); // ten ticks opened it again
@@ -1515,7 +1518,155 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     expect(f.errors.filter(isResumed)).toHaveLength(1);
     expect(f.errors.filter((e) => code(e) === 'EBROKE')).toHaveLength(1);
     expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 0 });
+    // The episode ends after the watch has held for `settleTicks` ticks: the timer stops.
+    await waitFor(() => retryTimerOf(f.watcher) === null);
+  });
+
+  it('a watch that breaks a little after each retry period is one episode: one report each way', async () => {
+    await write('share/a.md');
+    // Breaks 1.6 retry periods after every opening: it is found alive once, then breaks.
+    const breaking = new Map([['share', 32]]);
+    const f = start({ retryMs: 20, settleTicks: 3 }, [], breaking);
+    await f.watcher.ready;
+    const code = (e: unknown) => (e as NodeJS.ErrnoException).code;
+    const count = (c: string) => f.errors.filter((e) => code(e) === c).length;
+    await waitFor(() => (f.opens.get('share') ?? 0) >= 12, 10_000); // over 20 periods
+    await f.watcher.whenIdle();
+    expect(count('EBROKE')).toBe(1);
+    expect(f.errors.filter(isResumed)).toHaveLength(1);
+    expect(f.errors).toHaveLength(2);
+    // The watch stops breaking: after `settleTicks` ticks alive the episode ends.
+    breaking.clear();
+    await waitFor(() => retryTimerOf(f.watcher) === null && f.watcher.stats().failed === 0);
+    await f.watcher.whenIdle();
     expect(retryTimerOf(f.watcher)).toBeNull();
+    expect(f.errors).toHaveLength(2);
+    // A break after the episode ended is a new episode, reported again.
+    f.handleErrors.get('share')?.(Object.assign(new Error('watch broke'), { code: 'EBROKE' }));
+    await f.watcher.whenIdle();
+    expect(count('EBROKE')).toBe(2);
+  }, 20_000);
+
+  it('a subfolder replaced twice during the identity check is handled as replaced', async () => {
+    await write('sub/old.md');
+    const stage = `${root}-stage`;
+    await fs.mkdir(stage, { recursive: true });
+    const f = start({ retryMs: 60_000 });
+    await f.watcher.ready;
+    await fs.rename(path.join(root, 'sub'), path.join(stage, 'sub1'));
+    await write('sub/second.md');
+    const sub = path.join(root, 'sub');
+    let reads = 0;
+    const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    // The second replacement lands right before the re-read of the identity.
+    const spy = vi.spyOn(fs, 'lstat').mockImplementation((async (p: string, ...rest: unknown[]) => {
+      const bigint = (rest[0] as { bigint?: boolean } | undefined)?.bigint === true;
+      if (bigint && path.resolve(String(p)) === sub) {
+        reads += 1;
+        if (reads === 2) {
+          await fs.rename(sub, path.join(stage, 'sub2'));
+          await write('sub/third.md');
+        }
+      }
+      return real(p, ...rest);
+    }) as never);
+    try {
+      f.fire('', 'sub');
+      await f.watcher.whenIdle();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(sorted(f.events)).toEqual(['create sub/third.md', 'delete sub/old.md']);
+    expect(f.opens.get('sub')).toBe(2);
+    expect((f.watcher as unknown as { identityOff: boolean }).identityOff).toBe(false);
+    expect(f.errors).toEqual([]);
+  });
+
+  it('a vault folder that goes away between the two identity reads is lost, nothing dropped', async () => {
+    await write('a.md');
+    await write('sub/b.md');
+    const f = start({ retryMs: 60_000 });
+    await f.watcher.ready;
+    await fs.rm(path.join(root, 'sub'), { recursive: true });
+    let rootReads = 0;
+    const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    // The root's first identity read looks like another folder; the re-read finds it gone.
+    const spy = vi.spyOn(fs, 'lstat').mockImplementation((async (p: string, ...rest: unknown[]) => {
+      const bigint = (rest[0] as { bigint?: boolean } | undefined)?.bigint === true;
+      if (bigint && path.resolve(String(p)) === root) {
+        rootReads += 1;
+        if (rootReads >= 2) throw Object.assign(new Error('gone'), { code: 'ENOENT' });
+        const st = (await real(p, ...rest)) as { ino: bigint };
+        st.ino += 1_000_000n;
+        return st;
+      }
+      return real(p, ...rest);
+    }) as never);
+    try {
+      f.fire('sub', 'b.md');
+      await f.watcher.whenIdle();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(f.events).toEqual([]);
+    expect(f.errors).toHaveLength(1);
+    expect((f.errors[0] as NodeJS.ErrnoException).code).toBe('ENOENT');
+    expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 2 });
+  });
+
+  it('a vault folder moved away with a link left at its path is lost, not followed', async (ctx) => {
+    if (!(await canLink())) ctx.skip();
+    await write('top.md');
+    await write('sub/b.md');
+    const f = start({ retryMs: 10 });
+    await f.watcher.ready;
+    const away = `${root}-away`;
+    await fs.rename(root, away);
+    await fs.symlink(away, root, 'junction');
+    let rootListings = 0;
+    let rootLstats = 0;
+    const realReaddir = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const realLstat = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(fs, 'readdir').mockImplementation(((p: string, ...rest: unknown[]) => {
+      if (path.resolve(String(p)) === root) rootListings += 1;
+      return realReaddir(p, ...rest);
+    }) as never);
+    const lstatSpy = vi.spyOn(fs, 'lstat').mockImplementation(((p: string, ...rest: unknown[]) => {
+      if (path.resolve(String(p)) === root) rootLstats += 1;
+      return realLstat(p, ...rest);
+    }) as never);
+    try {
+      await fs.writeFile(path.join(away, 'later.md'), 'x');
+      f.fire('', 'later.md');
+      await f.watcher.whenIdle();
+      expect(f.events).toEqual([]);
+      expect(f.errors).toHaveLength(1);
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 2 });
+      // Five ticks look at the path and list nothing through the link.
+      const listings = rootListings;
+      const attempts = sum(f.attempts);
+      const seen = rootLstats;
+      await waitFor(() => rootLstats >= seen + 5);
+      await f.watcher.whenIdle();
+      expect(rootListings).toBe(listings);
+      expect(sum(f.attempts)).toBe(attempts);
+      expect(f.events).toEqual([]);
+      expect(f.errors).toHaveLength(1);
+      // A real folder back at the path: the watcher recovers.
+      await fs.rm(root, { force: true });
+      await fs.rename(away, root);
+      await waitFor(() => f.errors.some(isResumed));
+      await f.watcher.whenIdle();
+      expect(f.events).toEqual([{ type: 'create', path: 'later.md' }]);
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 0 });
+    } finally {
+      spy.mockRestore();
+      lstatSpy.mockRestore();
+      if (await fs.lstat(away).catch(() => null)) {
+        await fs.rm(root, { recursive: true, force: true });
+        await fs.rename(away, root);
+      }
+    }
   });
 
   it('a retry never opens a watch on a folder that became a link', async (ctx) => {
