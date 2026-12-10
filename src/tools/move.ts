@@ -92,12 +92,16 @@ export async function planMove(
   // anchors (`[[#x]]`, target '') carry no path and are never rewritten.
   const sources = new Set<string>();
   if (effectiveUpdateLinks) {
-    // The graph as it stands, with no full rebuild first (ADR 0010, decision 7): the oracle
-    // tests hold the incremental graph equal to a rebuild, the planner's own included
-    // (tests/vault/graph-incremental.test.ts), and what a wrong answer could still do is bounded
-    // by `replanInLock` and `applyLinkRewrites`: a link the graph misses stays as it is, one that
-    // is not in its note's current entry is reported, and only text with the planned hash is
-    // ever spliced.
+    // The graph as it stands, with no full rebuild first (ADR 0010, decision 7). What guards
+    // what, from the graph's side:
+    // - a backlink that is not one of its note's current `LinkRef`s, or that the name tables do
+    //   not resolve to the moved path (the backlink tables and the name tables disagree), is
+    //   refused and reported (`replanInLock`);
+    // - an error in the name tables themselves is guarded only by the oracle tests
+    //   (tests/vault/graph-incremental.test.ts, the planner's own included);
+    // - a backlink the graph misses is a link left unrewritten, and it is NOT reported.
+    // Whatever the graph says, only text with the planned hash is spliced, never at overlapping
+    // spans (`applyLinkRewrites`, `rewriteLinks`).
     for (const m of moved) {
       for (const bl of graph.backlinks(m.oldPath))
         if (bl.link.target !== '') sources.add(bl.source);
@@ -151,8 +155,10 @@ export async function planMove(
  * index entry, and the source's part of the plan records that entry's hash: the offsets and the
  * text they index are then known to belong together, and `applyLinkRewrites` splices only text
  * with that hash. A source is not rewritten, and is reported in `failed` instead, when:
- * - one of its backlinks is not in its current entry (the graph and the index disagree; one
- *   warning for the whole move, a count and no path), or
+ * - one of its backlinks is not in its current entry (the graph and the index disagree), or
+ *   does not resolve through the name tables to the moved path it was listed under (the
+ *   backlink tables and the name tables disagree): one warning for the whole move, a count and
+ *   no path; or
  * - the path it would be written at is not in the lock set (it started linking to a moved path
  *   after the first plan, so nothing serializes this write against another).
  */
@@ -184,7 +190,18 @@ export function replanInLock(tc: ToolContext, first: MovePlan, under: Under): Mo
           current.set(bl.source, links);
           if (entry) rewritesBySource.set(bl.source, { hash: entry.hash, rewrites: [] });
         }
-        if (links === null || !links.has(bl.link)) {
+        // The link must be one of the very objects of the source's current entry (so its offsets
+        // index the text with the recorded hash), and resolving it again through the name tables
+        // must give the moved path (so the backlink tables and the name tables agree on where it
+        // points). Either failing means the graph's answer is wrong: the note is refused.
+        const resolved =
+          links === null || !links.has(bl.link)
+            ? undefined
+            : graph.resolve(bl.link.target, bl.source, {
+                heading: bl.link.heading,
+                block: bl.link.block,
+              });
+        if (resolved?.status !== 'resolved' || resolved.path !== m.oldPath) {
           staleLinks += 1;
           refuse(bl.source, m.newPath);
           continue;

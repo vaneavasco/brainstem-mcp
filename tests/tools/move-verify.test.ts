@@ -180,6 +180,30 @@ describe('vault_move rewrites only the text its link offsets came from', () => {
   });
 });
 
+describe('vault_move cross-checks each backlink against the name tables', () => {
+  it('a current link the graph attributes to the wrong note is refused, not rewritten', async () => {
+    await h.call('vault_write', { path: 'x.md', content: 'X\n' });
+    await h.call('vault_write', { path: 'sub/x.md', content: 'another x\n' });
+    const before = 'see [[x]] here\n';
+    await h.call('vault_write', { path: 'a.md', content: before });
+    await h.call('vault_write', { path: 'c.md', content: 'by path [[./x]]\n' });
+    // [[x]] is ambiguous (x.md and sub/x.md). A wrong graph hands a.md's current link to the
+    // move of x.md anyway, as one whose dependency tracking missed sub/x.md's arrival would.
+    const graph = h.runtime.graph;
+    const backlinks = graph.backlinks.bind(graph);
+    graph.backlinks = (p: string) => {
+      const real = backlinks(p);
+      const a = h.runtime.index.get('a.md');
+      if (p !== 'x.md' || !a?.links[0]) return real;
+      return [...real, { source: 'a.md', link: a.links[0] }];
+    };
+    const body = await move('x.md', 'y.md');
+    expect(await read('a.md')).toBe(before);
+    expect(body.failed).toEqual([{ path: 'a.md', error: expect.stringContaining(CHANGED) }]);
+    expect(body.linksUpdated).toEqual([{ path: 'c.md', count: 1 }]);
+  });
+});
+
 describe('vault_move never splices one note at overlapping or repeated spans', () => {
   it('a Markdown link inside a wikilink alias, both to the moved note: refused whole', async () => {
     await h.call('vault_write', { path: 't.md', content: '# H\n' });
