@@ -901,6 +901,36 @@ describe.skipIf(TEST_RIPGREP === null)('search: ripgrep on a note with CRLF line
     const hits = await (await crlfVault()).search('the end', {});
     expect(hits.map((h) => [h.line, h.text])).toEqual([[2, 'the end']]);
   });
+
+  it('still searches a pattern that names \\r itself, as before the --crlf change', async () => {
+    const vault = await crlfVault();
+    for (const pattern of ['end\\r?$', '[\\r]', 'end$']) {
+      const hits = await vault.search(pattern, { regex: true });
+      expect(
+        hits.map((h) => h.line),
+        pattern,
+      ).toContain(2);
+    }
+  });
+
+  it('matches end\\r?$ on an LF note too', async () => {
+    await fs.writeFile(path.join(root, 'lf.md'), 'the end\n');
+    const vault = await LocalFSAdapter.create(root, { ripgrepPath: TEST_RIPGREP });
+    const hits = await vault.search('end\\r?$', { regex: true });
+    expect(hits.map((h) => [h.path, h.text])).toEqual([['lf.md', 'the end']]);
+  });
+
+  it('reports a pattern that names \\n as INVALID_INPUT', async () => {
+    const err = await (await crlfVault())
+      .search('start\\nthe', { regex: true })
+      .then(() => null)
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(VaultError);
+    expect((err as VaultError).code).toBe('INVALID_INPUT');
+    expect((err as VaultError).message).toBe(
+      'Invalid regular expression: the literal "\\n" is not allowed in a regex.',
+    );
+  });
 });
 
 describe('search: regex — INVALID_INPUT when ripgrep is absent', () => {

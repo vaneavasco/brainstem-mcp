@@ -1079,6 +1079,8 @@ export class LocalFSAdapter implements StorageAdapter {
     caseSensitive: boolean,
     regex: boolean,
     paths?: string[],
+    // Only the one retry below turns this off: ripgrep refuses a pattern that names `\r` under it.
+    crlf = regex,
   ): Promise<Match[]> {
     if (!this.rg) return [];
     const args = [
@@ -1097,7 +1099,7 @@ export class LocalFSAdapter implements StorageAdapter {
       ...(regex ? [] : ['--fixed-strings']),
       // Regex mode only: treat \r\n as the line end, so `$` (and `^`) work on a note with Windows
       // line ends instead of silently never matching. Not for a literal search: nothing to anchor.
-      ...(regex ? ['--crlf'] : []),
+      ...(crlf ? ['--crlf'] : []),
       // Per-extension include globs only make sense while ripgrep is walking a directory itself.
       // An explicit `paths` list is already the exact candidate set (drawn from the index), so
       // the includes are dropped for it.
@@ -1199,6 +1201,15 @@ export class LocalFSAdapter implements StorageAdapter {
             (exitCode === 2 && sawSummary)
           ) {
             resolve(out);
+          } else if (
+            exitCode === 2 &&
+            crlf &&
+            stderrText.includes('the literal "\\r" is not allowed in a regex')
+          ) {
+            // `--crlf` made ripgrep refuse a pattern that names a carriage return (`end\r?$`,
+            // `[\r]`). Searched once more without it, such a pattern behaves as it did before
+            // `--crlf` was added; same arguments otherwise, so the same limit and exclusions.
+            resolve(this.searchRipgrep(query, prefix, limit, caseSensitive, regex, paths, false));
           } else if (exitCode === 2 && regex && /^rg: regex parse error:/m.test(stderrText)) {
             // Same class of error the builtin engine raises, so a caller can correct the pattern.
             const reason = /^error: (.+)$/m.exec(stderrText)?.[1]?.trim();
@@ -1206,6 +1217,20 @@ export class LocalFSAdapter implements StorageAdapter {
               new VaultError(
                 'INVALID_INPUT',
                 `Invalid regular expression${reason ? `: ${reason}` : ''}.`,
+              ),
+            );
+          } else if (
+            exitCode === 2 &&
+            regex &&
+            /^rg: the literal "[^"\n]+" is not allowed in a regex$/m.test(stderrText)
+          ) {
+            const literal = /^rg: the literal "([^"\n]+)" is not allowed in a regex$/m.exec(
+              stderrText,
+            )?.[1];
+            reject(
+              new VaultError(
+                'INVALID_INPUT',
+                `Invalid regular expression: the literal "${literal}" is not allowed in a regex.`,
               ),
             );
           } else {
