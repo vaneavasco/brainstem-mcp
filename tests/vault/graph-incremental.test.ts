@@ -464,3 +464,49 @@ describe('a changed note marks the tag tables stale when its tags differ', () =>
     expect(inc.stats()).toEqual({ rebuilds: 1, updates: 2 });
   });
 });
+
+describe('memory held between two queries', () => {
+  type Held = {
+    incremental: {
+      seen: Map<string, IndexEntry>;
+      outgoingByPath: Map<string, unknown>;
+      backlinksBySource: Map<string, unknown>;
+      deps: Map<string, unknown>;
+    };
+  };
+
+  it('an overflow releases every replaced entry before the next query', () => {
+    const n = MAX_INCREMENTAL_CHANGES + 10;
+    for (let i = 0; i < n; i += 1) index.upsert(entry(`n/${i}.md`, `v0 [[n/${(i + 1) % n}]] #t`));
+    const inc = new VaultGraph(index);
+    compare(inc, 'built');
+    const held = (inc as unknown as Held).incremental;
+    expect(held.seen.size).toBe(n);
+    const old = new Set(index.all());
+
+    // Every note replaced, no query in between: more paths than the cap.
+    for (let i = 0; i < n; i += 1) index.upsert(entry(`n/${i}.md`, `v1 [[n/${i}]] #u`));
+    for (const e of held.seen.values()) expect(old.has(e)).toBe(false);
+    expect(held.seen.size).toBe(0);
+    expect(held.outgoingByPath.size).toBe(0);
+    expect(held.backlinksBySource.size).toBe(0);
+    expect(held.deps.size).toBe(0);
+
+    compare(inc, 'after the overflow');
+    expect(inc.stats()).toEqual({ rebuilds: 2, updates: 0 });
+  });
+
+  it('below the cap, one replaced entry per pending path is held, and the update releases it', () => {
+    for (let i = 0; i < 50; i += 1) index.upsert(entry(`n/${i}.md`, `v0 [[n/${(i + 1) % 50}]]`));
+    const inc = new VaultGraph(index);
+    compare(inc, 'built');
+    const held = (inc as unknown as Held).incremental;
+    const old = new Set(index.all());
+    for (let i = 0; i < 20; i += 1) index.upsert(entry(`n/${i}.md`, `v1 [[n/${i}]]`));
+    const stale = [...held.seen.values()].filter((e) => old.has(e) && index.get(e.path) !== e);
+    expect(stale).toHaveLength(20);
+    compare(inc, 'after the update');
+    expect([...held.seen.values()].filter((e) => index.get(e.path) !== e)).toHaveLength(0);
+    expect(inc.stats()).toEqual({ rebuilds: 1, updates: 1 });
+  });
+});

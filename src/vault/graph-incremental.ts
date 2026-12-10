@@ -41,7 +41,17 @@ export class IncrementalLinks implements LinkTables {
   private notifications = 0;
   private overflow = false;
   /** The entry the graph last processed per note: entries are immutable, so this is also what
-   *  the headings, block ids and tags were when the graph last looked. */
+   *  the headings, block ids and tags were when the graph last looked.
+   *
+   *  Memory: a note replaced in the index since the last update keeps its old entry reachable
+   *  here until the next query applies the change. That is at most one old entry per pending
+   *  path, and the pending paths are capped at `MAX_INCREMENTAL_CHANGES` (2,000): one more and
+   *  `onChange` sets `overflow` and calls `release()`, which drops this map with every other
+   *  table. Nothing reads them between the overflow and the rebuild that follows it:
+   *  `onChange` returns at `overflow` before touching any table; every `VaultGraph` query and
+   *  `refresh()` passes `ensureFresh`/`fullRebuild` first, and with `overflow` set that is a full
+   *  `rebuild()`, which replaces every table; `overflowed` and `notificationCount` read only
+   *  the two counters. */
   private seen = new Map<string, IndexEntry>();
   private knownAssets = new Set<string>();
   /** Per source note, the distinct (interned) lookup tokens its links depend on. */
@@ -95,7 +105,29 @@ export class IncrementalLinks implements LinkTables {
       this.overflow = true;
       this.pendingNotes.clear();
       this.pendingAssets.clear();
+      this.release();
     }
+  }
+
+  /**
+   * Drops every table the next full rebuild recomputes, so replaced entries (through `seen`) and
+   * their links (through the link tables) are not held while no query comes. Only after an
+   * overflow: see `seen` for why nothing reads them before that rebuild.
+   */
+  private release(): void {
+    this.seen = new Map();
+    this.knownAssets = new Set();
+    this.deps = new Map();
+    this.interned = new Map();
+    this.internBaseline = 0;
+    this.noteKeyMembers = new Map();
+    this.assetKeyMembers = new Map();
+    this.outgoingByPath = new Map();
+    this.backlinksBySource = new Map();
+    this.orderedBacklinks = new Map();
+    this.paths = [];
+    this.pathsStale = false;
+    this.names.reset();
   }
 
   rebuild(entries: readonly IndexEntry[]): void {

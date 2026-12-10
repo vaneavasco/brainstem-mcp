@@ -166,8 +166,14 @@ runtime.graph.refresh();
 runtime.graph.backlinks('hub.md');
 const fullRebuildMs = performance.now() - t3;
 const graphStats = runtime.graph.stats();
+// Every entry replaced (an external tool or a sync client rewriting the vault) with no graph
+// query in between: what the graph keeps of the replaced entries until its next query.
+const beforeChurn = heap();
+for (const e of runtime.index.all()) runtime.index.upsert({ ...structuredClone(e), hash: 'churn' });
+const churnGrowth = heap() - beforeChurn;
 Object.assign(out, {
   resolveAfterWriteMs, backlinksAfterAddMs, fullRebuildMs, graphStats, passDuringWatch,
+  churnGrowth,
 });
 await runtime.close();
 console.log(JSON.stringify(out));
@@ -273,6 +279,7 @@ describe(`a vault of ${NOTES} notes`, () => {
       resolveAfterWriteMs: number;
       backlinksAfterAddMs: number;
       fullRebuildMs: number;
+      churnGrowth: number;
       graphStats: { rebuilds: number; updates: number };
       passDuringWatch: boolean;
       pass: { refreshed: number; removed: number; added: number; durationMs: number };
@@ -285,7 +292,8 @@ describe(`a vault of ${NOTES} notes`, () => {
         `watcher ready in ${Math.round(m.watch.readyMs)} ms over ${m.watch.folders} folders · ` +
         `graph: resolve after a write ${Math.round(m.resolveAfterWriteMs)} ms, ` +
         `backlinks after an added note ${Math.round(m.backlinksAfterAddMs)} ms, ` +
-        `full rebuild ${Math.round(m.fullRebuildMs)} ms · ` +
+        `full rebuild ${Math.round(m.fullRebuildMs)} ms, ` +
+        `${perNote(m.churnGrowth)} B/note more after every entry was replaced unqueried · ` +
         `reconcile pass during the watcher start: ${m.passDuringWatch}`,
     );
     // After the first build a write is an update, never a rebuild; the second rebuild is the
@@ -299,6 +307,13 @@ describe(`a vault of ${NOTES} notes`, () => {
     // here, build 32.7 s against 20.4 s), so about 2.4 s is expected there. The bound is meant
     // to catch a rebuild that stopped being linear, not noise.
     expect(m.fullRebuildMs).toBeLessThan(6_000);
+    // Every entry replaced with no query in between: more paths than MAX_INCREMENTAL_CHANGES,
+    // so the graph releases its tables (and the old entries they held) until its next query.
+    // Measured here: -2,937 B/note in each of three runs (the clones replacing the entries cost
+    // a little more than the index's own compact entries; the released tables much less).
+    // Without the release the same run measured +3,620 B/note (one old entry kept per note),
+    // so the bound is "no growth".
+    expect(perNote(m.churnGrowth)).toBeLessThan(0);
     // the generator's folders plus the vault root
     expect(m.watch.folders).toBe(FOLDERS + 1);
     expect(m.watch.readyMs).toBeLessThan(10_000);
