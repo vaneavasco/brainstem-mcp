@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sha256hex } from '../../src/auth/hash.ts';
 import {
   createIndexCacheHandle,
@@ -337,12 +337,48 @@ describe('save + load round trip, against the real filesystem', () => {
       serverVersion: '1.0.0',
     });
     const [ra, rb] = await Promise.all([a, b]);
-    expect(ra.ok && rb.ok).toBe(true);
+    // A rename over a target that another rename is replacing at that moment can fail on Windows
+    // (EPERM/EACCES/EBUSY). The losing save then reports it and removes its tmp file, and the
+    // winner's file stands: so what holds there is "at least one ok, a failure says why". On
+    // POSIX both renames succeed.
+    if (process.platform !== 'win32') {
+      expect(ra.ok && rb.ok).toBe(true);
+    } else {
+      const failedReasons = [ra, rb].filter((r) => !r.ok).map((r) => r.reason ?? '');
+      expect(ra.ok || rb.ok, `both saves failed: ${JSON.stringify(failedReasons)}`).toBe(true);
+      // A failed save names its cause; an empty reason would show up here as ''.
+      expect(failedReasons.filter((reason) => reason === '')).toEqual([]);
+    }
     const files = await fs.readdir(dir);
     expect(files).toEqual([`index-v${INDEX_CACHE_SCHEMA}.ndjson`]);
     const loaded = await loadIndexCache(dir, vaultKeyValue);
     expect(loaded.rejected).toBeUndefined();
     expect(loaded.entries?.size).toBe(1); // whichever renamed last — but exactly one, and it's valid
+  });
+
+  it('a save whose rename fails reports why, leaves no tmp file and the old cache intact', async () => {
+    // The losing side of two simultaneous saves on Windows, made deterministic on every system.
+    const initial = [sampleEntry({ path: 'a.md' })];
+    await saveIndexCache(dir, initial, 1, vaultKeyValue, { serverVersion: '1.0.0' });
+
+    const spy = vi
+      .spyOn(fs, 'rename')
+      .mockRejectedValueOnce(new Error("EPERM: operation not permitted, rename 'x' -> 'y'"));
+    try {
+      const failed = await saveIndexCache(dir, [sampleEntry({ path: 'b.md' })], 1, vaultKeyValue, {
+        serverVersion: '1.0.0',
+      });
+      expect(failed.ok).toBe(false);
+      expect(failed.reason).toBe("EPERM: operation not permitted, rename 'x' -> 'y'");
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(await fs.readdir(dir)).toEqual([`index-v${INDEX_CACHE_SCHEMA}.ndjson`]);
+    const loaded = await loadIndexCache(dir, vaultKeyValue);
+    expect(loaded.entries?.size).toBe(1);
+    expect(loaded.entries?.has('a.md')).toBe(true);
   });
 
   it('a save abandoned on its time budget leaves no tmp file and the old cache intact', async () => {

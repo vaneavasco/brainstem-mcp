@@ -511,6 +511,9 @@ function hasUnsafeNumber(value: unknown): boolean {
  * Two processes saving for the same vault at once are safe: each writes its own tmp name, and
  * whichever renames last wins (the loser's tmp file is gone, having been renamed away, or is
  * simply not the one that ends up at the final name).
+ * On Windows a rename over a file that another save is replacing at that moment can fail; that
+ * save then returns `ok: false` with the error's message as `reason` and removes its tmp file,
+ * and the other save's file stands.
  *
  * Three kinds of entry are silently left OUT of what's written — none of this is an error, all
  * three just mean "read from disk again at the next boot", exactly like a path the cache never
