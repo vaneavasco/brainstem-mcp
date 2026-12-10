@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LocalFSAdapter } from '../../src/storage/local-fs.ts';
 import {
   classifyJournal,
+  describeError,
   runTransaction,
   scanLeftoverJournals,
   type TxDeps,
@@ -362,7 +363,9 @@ describe('runTransaction apply', () => {
     expect(result.rolledBack).toBe(true);
     expect(result.journal).toBeUndefined();
     expect(result.results.map((r) => r.ok)).toEqual([true, true, true, true, false]);
-    expect(result.results[4]?.error).toMatch(/disk on fire/);
+    // An unexpected (non-VaultError) failure is described generically: its message may name paths.
+    expect(result.results[4]?.error).toMatch(/^INTERNAL: /);
+    expect(result.results[4]?.error).not.toMatch(/disk on fire/);
 
     expect(await snapshot(paths)).toEqual(before);
     expect(await exists('archive/moved.md')).toBe(false);
@@ -726,4 +729,35 @@ describe('runTransaction with the journal on a different filesystem than the vau
       }
     },
   );
+});
+
+describe('a folder that cannot be created', () => {
+  it('is reported without the vault location or the raw system message', async () => {
+    await seed('notes/a.md', 'ordinary\n');
+    // A dangling link: mkdir of the link's own path fails, naming the absolute path.
+    await fs.symlink(abs('_brainstem/newdir'), abs('notes/dangdir'), 'junction');
+    const result = await runTransaction(
+      deps,
+      [{ op: 'write', path: 'notes/dangdir/t.md', content: 'x\n' }],
+      {},
+    );
+    expect(result.applied).toBe(false);
+    const text = JSON.stringify(result);
+    expect(text).not.toContain(root);
+    expect(text).not.toContain(path.basename(root));
+    expect(text).not.toContain('mkdir');
+    expect(await exists('_brainstem/newdir')).toBe(false);
+  });
+});
+
+describe('describeError', () => {
+  it('names a VaultError by its code and message', () => {
+    expect(describeError(new VaultError('CONFLICT', 'changed'))).toBe('CONFLICT: changed');
+  });
+
+  it('does not pass a plain error message through', () => {
+    const text = describeError(new Error(`ENOENT: no such file, mkdir '${root}'`));
+    expect(text).not.toContain(root);
+    expect(text).toMatch(/^INTERNAL: /);
+  });
 });

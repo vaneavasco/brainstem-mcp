@@ -340,9 +340,11 @@ function splitLenient(
   }
 }
 
-function describeError(error: unknown): string {
+export function describeError(error: unknown): string {
   if (error instanceof VaultError) return `${error.code}: ${error.message}`;
-  return error instanceof Error ? error.message : String(error);
+  // Anything else is an unexpected failure whose message may carry the vault's location on disk;
+  // it is reported the way the plain tools report it (see `src/tools/results.ts`).
+  return 'INTERNAL: unexpected error; try again or report it.';
 }
 
 /** `<ISO compact>-<6 hex>`, e.g. `20260830T121314123Z-9f2ab1`. */

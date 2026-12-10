@@ -452,6 +452,16 @@ export class LocalFSAdapter implements StorageAdapter {
     }
   }
 
+  /** `mkdir -p`, with a failure reported by the vault-relative path only: the system's own
+   *  message names the vault's location on disk. */
+  private async mkdirOrIO(dirAbs: string): Promise<void> {
+    try {
+      await fs.mkdir(dirAbs, { recursive: true });
+    } catch {
+      throw new VaultError('IO', `Could not create folder ${this.rel(dirAbs)}.`);
+    }
+  }
+
   protected async statOrNull(absPath: string): Promise<Stats | null> {
     try {
       return await fs.stat(absPath);
@@ -669,7 +679,7 @@ export class LocalFSAdapter implements StorageAdapter {
     const abs = this.abs(p);
     await this.assertInsideRoot(abs);
     const dir = path.dirname(abs);
-    await fs.mkdir(dir, { recursive: true });
+    await this.mkdirOrIO(dir);
     const tmp = path.join(dir, `.${path.basename(abs)}.${randomBytes(6).toString('hex')}.tmp`);
     try {
       await fs.writeFile(tmp, bytes, { flag: 'wx' });
@@ -909,7 +919,7 @@ export class LocalFSAdapter implements StorageAdapter {
       }
       assertExpectedHash(from, await this.hashOf(from), opts.expectedHash);
     }
-    await fs.mkdir(path.dirname(toAbs), { recursive: true });
+    await this.mkdirOrIO(path.dirname(toAbs));
     try {
       await renameWithRetry(fromAbs, toAbs);
     } catch {
@@ -954,7 +964,7 @@ export class LocalFSAdapter implements StorageAdapter {
     }
     const toAbs = this.abs(target);
     await this.assertInsideRoot(toAbs, { allowTrash: true });
-    await fs.mkdir(path.dirname(toAbs), { recursive: true });
+    await this.mkdirOrIO(path.dirname(toAbs));
     try {
       await renameWithRetry(fromAbs, toAbs);
     } catch (error) {
