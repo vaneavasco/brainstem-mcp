@@ -26,6 +26,7 @@ import { runVaultSet, runVaultShow } from './commands/vault.ts';
 import { createComposeRunner } from './docker.ts';
 import { parseEnv } from './env-file.ts';
 import { resolveImageTag } from './image-tag.ts';
+import { localBaseUrlOf } from './local-address.ts';
 import { stdioEnv } from './stdio-env.ts';
 import { createSystemProbe } from './system.ts';
 import { tunnelUrlReader } from './tunnel-url.ts';
@@ -143,11 +144,6 @@ async function loadEnvMap(repoDir: string): Promise<Map<string, string>> {
     throw new Error('.env not found — run `./brainstem setup` first');
   }
   return env;
-}
-
-function localPortOf(env: Map<string, string>): number {
-  const port = Number(env.get('PORT'));
-  return Number.isInteger(port) && port > 0 ? port : 3000;
 }
 
 function stateFileOf(env: Map<string, string>): string {
@@ -275,7 +271,7 @@ export function buildProgram(
                   print,
                   fetchImpl: globalThis.fetch,
                   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-                  localPort: localPortOf(env),
+                  localBaseUrl: localBaseUrlOf(env),
                   imageTag: () => resolveImageTag(createSystemProbe().exec, repoDir),
                   tunnelUrl: tunnelUrlReader(env),
                 },
@@ -354,7 +350,7 @@ export function buildProgram(
             print: (line) => console.log(line),
             fetchImpl: globalThis.fetch,
             sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-            localPort: localPortOf(env),
+            localBaseUrl: localBaseUrlOf(env),
             imageTag: () => resolveImageTag(createSystemProbe().exec, repoDir),
             tunnelUrl: tunnelUrlReader(env),
           },
@@ -371,7 +367,7 @@ export function buildProgram(
         return runUrl({
           fetchImpl: globalThis.fetch,
           print: (line) => console.log(line),
-          localPort: localPortOf(env),
+          localBaseUrl: localBaseUrlOf(env),
         });
       });
     });
@@ -388,7 +384,7 @@ export function buildProgram(
           compose: createComposeRunner(repoDir),
           fetchImpl: globalThis.fetch,
           print: (line) => console.log(line),
-          localPort: localPortOf(env),
+          localBaseUrl: localBaseUrlOf(env),
         });
       });
     });
@@ -542,7 +538,7 @@ export function buildProgram(
                   print,
                   fetchImpl: globalThis.fetch,
                   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-                  localPort: localPortOf(env),
+                  localBaseUrl: localBaseUrlOf(env),
                   imageTag: () => resolveImageTag(createSystemProbe().exec, repoDir),
                   tunnelUrl: tunnelUrlReader(env),
                 },

@@ -14,8 +14,8 @@ export interface SystemProbe {
     args: string[],
     opts?: { cwd?: string },
   ): Promise<{ code: number; stdout: string; stderr: string }>;
-  /** Probes whether `port` can be bound on `127.0.0.1`. */
-  portFree(port: number): Promise<boolean>;
+  /** Probes whether `port` can be bound on `host`. */
+  portFree(port: number, host: string): Promise<boolean>;
   platform: NodeJS.Platform;
 }
 
@@ -48,13 +48,13 @@ export function createSystemProbe(): SystemProbe {
         child.on('close', (code) => done({ code: code ?? 1, stdout, stderr }));
       });
     },
-    portFree(port) {
+    portFree(port, host) {
       return new Promise((resolve) => {
         const server = net.createServer();
         server.once('error', (err: NodeJS.ErrnoException) => {
           resolve(err.code !== 'EADDRINUSE');
         });
-        server.listen(port, '127.0.0.1', () => {
+        server.listen(port, host, () => {
           server.close(() => resolve(true));
         });
       });

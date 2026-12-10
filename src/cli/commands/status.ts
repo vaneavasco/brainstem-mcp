@@ -8,7 +8,8 @@ export interface StatusDeps {
   compose: ComposeRunner;
   fetchImpl: typeof fetch;
   print(l: string): void;
-  localPort: number;
+  /** `http://<host>:<port>` of the published app; see `src/cli/local-address.ts`. */
+  localBaseUrl: string;
 }
 
 interface ComposePsRow {
@@ -60,7 +61,7 @@ export async function runStatus(deps: StatusDeps): Promise<number> {
     );
   }
 
-  const health = await fetchHealth(`http://127.0.0.1:${deps.localPort}/health`, deps.fetchImpl);
+  const health = await fetchHealth(`${deps.localBaseUrl}/health`, deps.fetchImpl);
   deps.print(
     health
       ? `Health: ok (publicUrl=${health.publicUrl}, notes=${health.notes}, index checked=${health.reconciledAt ?? 'not yet'})`

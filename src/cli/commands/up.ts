@@ -7,7 +7,8 @@ export interface UpDeps {
   print(l: string): void;
   fetchImpl: typeof fetch;
   sleep(ms: number): Promise<void>;
-  localPort: number;
+  /** `http://<host>:<port>` of the published app; see `src/cli/local-address.ts`. */
+  localBaseUrl: string;
   /**
    * The registry tag matching the checked-out commit (`sha-<7>`), or `null`
    * when no prebuilt image can match what is on disk — see
@@ -116,7 +117,7 @@ export async function runUp(args: UpArgs, deps: UpDeps): Promise<number> {
   });
 
   let health = await waitForHealth(
-    `http://127.0.0.1:${deps.localPort}/health`,
+    `${deps.localBaseUrl}/health`,
     HEALTH_TIMEOUT_MS,
     deps.fetchImpl,
     deps.sleep,
@@ -140,7 +141,7 @@ export async function runUp(args: UpArgs, deps: UpDeps): Promise<number> {
     for (let i = 0; i < URL_SETTLE_ATTEMPTS; i++) {
       await deps.sleep(URL_SETTLE_DELAY_MS);
       const again = await waitForHealth(
-        `http://127.0.0.1:${deps.localPort}/health`,
+        `${deps.localBaseUrl}/health`,
         HEALTH_TIMEOUT_MS,
         deps.fetchImpl,
         deps.sleep,

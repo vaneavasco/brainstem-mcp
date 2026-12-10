@@ -11,6 +11,7 @@ import { parseComposePs, runStatus } from '../../src/cli/commands/status.ts';
 import { LOCAL_IMAGE_TAG, runUp, type UpDeps, upSummary } from '../../src/cli/commands/up.ts';
 import { runUrl } from '../../src/cli/commands/url.ts';
 import type { ComposeRunner } from '../../src/cli/docker.ts';
+import { localBaseUrlOf } from '../../src/cli/local-address.ts';
 import type { VaultPathContext } from '../../src/cli/vault-path.ts';
 
 class FakeCompose implements ComposeRunner {
@@ -40,7 +41,7 @@ const upDeps = (compose: ComposeRunner, over: Partial<UpDeps> = {}): UpDeps => (
   print() {},
   fetchImpl: healthOk('https://x.trycloudflare.com'),
   sleep: async () => {},
-  localPort: 3000,
+  localBaseUrl: 'http://127.0.0.1:3000',
   imageTag: async () => 'sha-abc1234',
   ...over,
 });
@@ -343,7 +344,11 @@ describe('runUrl', () => {
       );
     }) as typeof fetch;
     const lines: string[] = [];
-    const code = await runUrl({ fetchImpl, print: (l) => lines.push(l), localPort: 3000 });
+    const code = await runUrl({
+      fetchImpl,
+      print: (l) => lines.push(l),
+      localBaseUrl: 'http://127.0.0.1:3000',
+    });
     expect(code).toBe(0);
     expect(calls).toBe(1); // only the local /health call — no remote probe
     expect(lines.join('\n')).toContain('http://localhost:3000');
@@ -354,7 +359,11 @@ describe('runUrl', () => {
       throw new Error('ECONNREFUSED');
     };
     const lines: string[] = [];
-    const code = await runUrl({ fetchImpl: failing, print: (l) => lines.push(l), localPort: 3000 });
+    const code = await runUrl({
+      fetchImpl: failing,
+      print: (l) => lines.push(l),
+      localBaseUrl: 'http://127.0.0.1:3000',
+    });
     expect(code).toBe(1);
     expect(lines.join('\n')).toMatch(/not running/);
   });
@@ -377,7 +386,11 @@ describe('runUrl', () => {
       throw new Error('timeout');
     }) as typeof fetch;
     const lines: string[] = [];
-    const code = await runUrl({ fetchImpl, print: (l) => lines.push(l), localPort: 3000 });
+    const code = await runUrl({
+      fetchImpl,
+      print: (l) => lines.push(l),
+      localBaseUrl: 'http://127.0.0.1:3000',
+    });
     expect(code).toBe(1);
     expect(lines.join('\n')).toMatch(/Remote check: failed/);
   });
@@ -408,7 +421,7 @@ describe('runStatus', () => {
       compose,
       fetchImpl: healthOk('http://localhost:3000'),
       print: (l) => lines.push(l),
-      localPort: 3000,
+      localBaseUrl: 'http://127.0.0.1:3000',
     });
     expect(code).toBe(0);
     const output = lines.join('\n');
@@ -440,7 +453,7 @@ describe('runStatus', () => {
         compose: new FakeCompose(''),
         fetchImpl,
         print: (l) => lines.push(l),
-        localPort: 3000,
+        localBaseUrl: 'http://127.0.0.1:3000',
       });
       return lines.join('\n');
     };
@@ -655,7 +668,11 @@ describe('local health probes', () => {
 
   it('runUrl probes http://127.0.0.1:<port>/health', async () => {
     const urls: string[] = [];
-    await runUrl({ fetchImpl: recording(urls), print: () => {}, localPort: 3456 });
+    await runUrl({
+      fetchImpl: recording(urls),
+      print: () => {},
+      localBaseUrl: 'http://127.0.0.1:3456',
+    });
     expect(urls).toEqual(['http://127.0.0.1:3456/health']);
   });
 
@@ -667,7 +684,7 @@ describe('local health probes', () => {
       compose: new FakeCompose(''),
       fetchImpl: recording(urls),
       print: () => {},
-      localPort: 3456,
+      localBaseUrl: 'http://127.0.0.1:3456',
     });
     expect(urls).toEqual(['http://127.0.0.1:3456/health']);
   });
@@ -680,10 +697,55 @@ describe('local health probes', () => {
         env: new Map([['TUNNEL_MODE', 'none']]),
         print: () => {},
         fetchImpl: recording(urls),
-        localPort: 3456,
+        localBaseUrl: 'http://127.0.0.1:3456',
       }),
     );
     expect(urls.length).toBeGreaterThan(0);
     expect(new Set(urls)).toEqual(new Set(['http://127.0.0.1:3456/health']));
+  });
+
+  describe.each([
+    ['[::1]', 'http://[::1]:3456/health'],
+    ['192.168.1.20', 'http://192.168.1.20:3456/health'],
+  ])('BIND_ADDRESS=%s', (bind, expected) => {
+    const baseUrl = localBaseUrlOf(
+      new Map([
+        ['BIND_ADDRESS', bind],
+        ['PORT', '3456'],
+      ]),
+    );
+
+    it('runUrl', async () => {
+      const urls: string[] = [];
+      await runUrl({ fetchImpl: recording(urls), print: () => {}, localBaseUrl: baseUrl });
+      expect(urls).toEqual([expected]);
+    });
+
+    it('runStatus', async () => {
+      const urls: string[] = [];
+      await runStatus({
+        env: new Map([['TUNNEL_MODE', 'none']]),
+        vaultCtx: vaultCtx(),
+        compose: new FakeCompose(''),
+        fetchImpl: recording(urls),
+        print: () => {},
+        localBaseUrl: baseUrl,
+      });
+      expect(urls).toEqual([expected]);
+    });
+
+    it('runUp', async () => {
+      const urls: string[] = [];
+      await runUp(
+        {},
+        upDeps(new FakeCompose(), {
+          env: new Map([['TUNNEL_MODE', 'none']]),
+          print: () => {},
+          fetchImpl: recording(urls),
+          localBaseUrl: baseUrl,
+        }),
+      );
+      expect(new Set(urls)).toEqual(new Set([expected]));
+    });
   });
 });
