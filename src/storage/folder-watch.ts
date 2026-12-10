@@ -171,7 +171,9 @@ const byRel = (a: Folder, b: Folder): number => (a.rel < b.rel ? -1 : a.rel > b.
  * | or a file or a link in    | every watch closed, every folder   | was known, watches closed),|
  * | its place                 | counts in `failed`; reported once; | but only while the root is |
  * |                           | only a real directory at the path  | there as a real directory  |
- * |                           | ends it                            | (else: root lost)          |
+ * |                           | ends it                            | (else: root lost); events  |
+ * |                           |                                    | mode then lists its parent |
+ * |                           |                                    | again (it may be back)     |
  * | replaced (other dev:ino)  | every watch closed, the whole tree | dropped, then added again  |
  * |                           | retried at once                    | by its parent's listing    |
  * | unreadable, unconfirmable | unconfirmed: what was read is not used, what is known is kept |
@@ -450,6 +452,9 @@ export class FolderWatcher {
       this.loseRoot(sameness.gone);
     } else if (this.live(folder)) {
       this.removeSubtree(folder.rel);
+      // It may be back already (a vault folder away for a moment): events mode has no pass that
+      // would list its parent again, so the parent is queued, as for a replaced folder.
+      if (this.pollMs === null) this.relistParent(folder.rel);
     }
   }
 
@@ -480,9 +485,14 @@ export class FolderWatcher {
       this.run(() => this.retryTick());
       return;
     }
-    const [parentRel, name] = splitRel(folder.rel);
     this.removeSubtree(folder.rel);
-    // The parent's listing adds the new folder, with its own watch and `create`s.
+    this.relistParent(folder.rel);
+  }
+
+  /** Queues a listing of the parent of `rel`, a folder just dropped: if a folder is there now,
+   *  that listing adds it, with its own watch and `create`s. */
+  private relistParent(rel: string): void {
+    const [parentRel, name] = splitRel(rel);
     const parent = this.folders.get(parentRel);
     if (parent) this.onWatchEvent(parent, name);
   }
@@ -514,10 +524,10 @@ export class FolderWatcher {
    * is used, so paths below it can be reported. And three narrow windows of the same kind, all
    * of a vault folder that is away for a moment and back before the next check: a root that comes
    * back between a folder's "gone" and the `lstat` of the root that follows it (that folder is then
-   * dropped, and the next listing of its parent adds it again); in polling mode, files `lstat`ed
-   * while the root is away and the root back before this confirmation (each such file gets a
-   * `delete`, and a `create` at the next pass); in events mode, the same for the names the
-   * all-known route of a flush `lstat`s.
+   * dropped, and the listing of its parent queued right after adds it again; polling: the next
+   * pass); in polling mode, files `lstat`ed while the root is away and the root back before this
+   * confirmation (each such file gets a `delete`, and a `create` at the next pass); in events
+   * mode, the same for the names the all-known route of a flush `lstat`s.
    */
   private async confirm(folder: Folder): Promise<Confirmation> {
     let st: Stats | BigIntStats;

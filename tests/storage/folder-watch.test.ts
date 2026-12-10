@@ -1907,6 +1907,53 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     expect(f.events).toEqual([{ type: 'delete', path: 'bad/b.md' }]);
   });
 
+  it('a sub-folder dropped as gone while it is still there is listed again from its parent', async () => {
+    await write('top.md');
+    await write('sub/b.md');
+    await write('sub/deep/c.md');
+    // No retry tick and no reconcile can bring it back here: only the watcher's own listing.
+    const f = start({ retryMs: BY_HAND });
+    await f.watcher.ready;
+    const before = f.watcher.stats();
+    expect(before).toEqual({ mode: 'events', folders: 3, failed: 0 });
+    // Its listing answers gone once (the vault folder away for a moment and back before the
+    // `lstat` of the vault folder that follows), although it never left the disk.
+    let once = true;
+    const real = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(fs, 'readdir').mockImplementation(((p: string, ...rest: unknown[]) => {
+      if (once && path.basename(String(p)) === 'sub') {
+        once = false;
+        return Promise.reject(Object.assign(new Error('gone for a moment'), { code: 'ENOENT' }));
+      }
+      return real(p, ...rest);
+    }) as never);
+    try {
+      await write('sub/x.md');
+      f.fire('sub', 'x.md');
+      await f.watcher.whenIdle();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(once).toBe(false);
+    // Dropped first, then its parent's listing finds it and adds it again with new watches.
+    expect(sorted(f.events.slice(0, 2))).toEqual(['delete sub/b.md', 'delete sub/deep/c.md']);
+    expect(sorted(f.events.slice(2))).toEqual([
+      'create sub/b.md',
+      'create sub/deep/c.md',
+      'create sub/x.md',
+    ]);
+    expect(f.watcher.stats()).toEqual(before);
+    expect(f.opens.get('sub')).toBe(2);
+    expect(f.opens.get('sub/deep')).toBe(2);
+    expect(f.errors).toEqual([]);
+    expect(retryTimerOf(f.watcher)).toBeNull();
+    f.events.length = 0;
+    await write('sub/later.md');
+    f.fire('sub', 'later.md');
+    await f.watcher.whenIdle();
+    expect(f.events).toEqual([{ type: 'create', path: 'sub/later.md' }]);
+  });
+
   it('a vault folder replaced while a subfolder answers gone is handled as a replaced root', async () => {
     await write('a.md');
     await write('sub/b.md');
