@@ -1,8 +1,11 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { planMove, replanInLock } from '../../src/tools/move.ts';
+import { applyLinkRewrites, planMove, replanInLock } from '../../src/tools/move.ts';
 import type { ToolContext } from '../../src/tools/register.ts';
+import { FrontmatterIndex, type IndexEntry } from '../../src/vault/frontmatter-index.ts';
+import { VaultGraph } from '../../src/vault/graph.ts';
+import type { VaultRuntime } from '../../src/vault/runtime.ts';
 import { type Harness, startHarness, text } from './harness.ts';
 
 /**
@@ -180,6 +183,58 @@ describe('vault_move rewrites only the text its link offsets came from', () => {
   });
 });
 
+describe('vault_move: what the index held when the move planned', () => {
+  it('a moved note that left the index between the two plans is moved and reported', async () => {
+    await h.call('vault_write', { path: 'b.md', content: 'B\n' });
+    await h.call('vault_write', { path: 'a.md', content: 'see [[b]] here\n' });
+    // Between the plans the index drops b.md, as a watcher event during another program's
+    // save can do for a moment.
+    void onMoveLock('b.md', async () => {
+      h.runtime.index.remove('b.md');
+    });
+    const mv = await h.call('vault_move', { from: 'b.md', to: 'notes/b2.md' });
+    expect(mv.isError, text(mv)).toBeFalsy();
+    const body = mv.structuredContent as MoveResult;
+    expect(await fs.readFile(path.join(h.root, 'notes/b2.md'), 'utf8')).toBe('B\n');
+    expect(await read('a.md')).toBe('see [[b]] here\n');
+    expect(body.linksUpdated).toEqual([]);
+    expect(body.failed).toEqual([
+      { path: 'notes/b2.md', error: expect.stringContaining('links to it were not updated') },
+    ]);
+    expect(text(mv)).toContain('1 note(s) NOT updated: notes/b2.md');
+  });
+
+  it('a move rewrites links when the index was filled from the machine-local cache', async () => {
+    await fs.writeFile(path.join(h.root, 't.md'), '# H\n');
+    await fs.writeFile(path.join(h.root, 'a.md'), 'x [[t#H|h]] and [m](t.md)\n');
+    const built = await FrontmatterIndex.build(h.runtime.adapter);
+    // What the cache file gives back: every entry through JSON, so no object is shared.
+    const cached = new Map<string, IndexEntry>(
+      built.all().map((e) => [e.path, JSON.parse(JSON.stringify(e)) as IndexEntry]),
+    );
+    const index = FrontmatterIndex.empty();
+    const fill = await index.fill(h.runtime.adapter, undefined, undefined, cached);
+    expect(fill.fromCache).toBe(2);
+    const graph = new VaultGraph(index);
+    const logged: unknown[] = [];
+    const tc: ToolContext = {
+      runtime: { ...h.runtime, index, graph } as VaultRuntime,
+      log: (e) => logged.push(e),
+      readOnly: false,
+    };
+    const first = await planMove(tc, 't.md', 'm/t2.md', [], undefined);
+    const plan = replanInLock(tc, first, []);
+    await h.runtime.adapter.move('t.md', 'm/t2.md');
+    index.rename('t.md', 'm/t2.md');
+    const out = await applyLinkRewrites(tc, plan);
+    expect(out).toEqual({ linksUpdated: [{ path: 'a.md', count: 2 }], failed: [] });
+    expect(logged).toEqual([]);
+    expect(await fs.readFile(path.join(h.root, 'a.md'), 'utf8')).toBe(
+      'x [[t2#H|h]] and [m](m/t2.md)\n',
+    );
+  });
+});
+
 describe('vault_move cross-checks each backlink against the name tables', () => {
   it('a current link the graph attributes to the wrong note is refused, not rewritten', async () => {
     await h.call('vault_write', { path: 'x.md', content: 'X\n' });
@@ -322,35 +377,66 @@ const TOKENS: readonly Token[] = [
 const WORDS = ['alpha', 'beta words here', 'x', 'a longer stretch of plain text', '—', 'ü'];
 const TARGET_LINKS: ReadonlySet<Token> = new Set(['wiki', 'heading', 'alias', 'embed', 'md']);
 
-/** A note's text before the move, and what a correct rewrite of it reads after `t` → moved/t2. */
+/**
+ * The move a seed makes. `single`: t.md → moved/t2.md (a new base name). `folder`: tf/ → mf/,
+ * which carries tf/t.md to mf/t.md (the base name stays, so bare wikilinks stay as they are and
+ * only Markdown links, which carry a path, change).
+ */
+interface Move {
+  from: string;
+  to: string;
+  target: string;
+  movedTarget: string;
+  bareAfter: string;
+  mdAfter: string;
+}
+const SINGLE: Move = {
+  from: 't.md',
+  to: 'moved/t2.md',
+  target: 't.md',
+  movedTarget: 'moved/t2.md',
+  bareAfter: 't2',
+  mdAfter: 'moved/t2.md',
+};
+const FOLDER: Move = {
+  from: 'tf',
+  to: 'mf',
+  target: 'tf/t.md',
+  movedTarget: 'mf/t.md',
+  bareAfter: 't',
+  mdAfter: 'mf/t.md',
+};
+
+/** A note's text before the move, and what a correct rewrite of it reads after `mv`. */
 function render(
-  tokens: Token[],
-  words: string[],
-  folder: string,
+  doc: Pick<Doc, 'tokens' | 'words' | 'folder' | 'eol'>,
+  mv: Move,
 ): { before: string; after: string } {
-  const up = folder === '' ? '' : '../';
+  const up = doc.folder === '' ? '' : '../';
+  const b = mv.bareAfter;
   const forms: Record<Exclude<Token, 'word'>, [string, string]> = {
     other: ['[[o1]]', '[[o1]]'],
-    wiki: ['[[t]]', '[[t2]]'],
-    heading: ['[[t#H]]', '[[t2#H]]'],
-    alias: ['[[t|tee]]', '[[t2|tee]]'],
-    embed: ['![[t]]', '![[t2]]'],
-    md: ['[see](t.md)', `[see](${up}moved/t2.md)`],
+    wiki: ['[[t]]', `[[${b}]]`],
+    heading: ['[[t#H]]', `[[${b}#H]]`],
+    alias: ['[[t|tee]]', `[[${b}|tee]]`],
+    embed: ['![[t]]', `![[${b}]]`],
+    md: ['[see](t.md)', `[see](${up}${mv.mdAfter})`],
   };
-  const parts = tokens.map((tok, i): [string, string] => {
+  const parts = doc.tokens.map((tok, i): [string, string] => {
     if (tok !== 'word') return forms[tok];
-    const w = words[i] ?? '';
+    const w = doc.words[i] ?? '';
     return [w, w];
   });
-  return {
-    before: `${parts.map((p) => p[0]).join(' ')}\n`,
-    after: `${parts.map((p) => p[1]).join(' ')}\n`,
-  };
+  // Every third token starts a new line, with the note's own line ends.
+  const join = (k: 0 | 1) =>
+    parts.map((p, i) => (i === 0 ? '' : i % 3 === 0 ? doc.eol : ' ') + p[k]).join('') + doc.eol;
+  return { before: join(0), after: join(1) };
 }
 
 interface Doc {
   path: string;
   folder: string;
+  eol: '\n' | '\r\n';
   tokens: Token[];
   words: string[];
 }
@@ -361,6 +447,7 @@ function randomDoc(r: () => number, p: string, folder: string): Doc {
   return {
     path: p,
     folder,
+    eol: r() < 0.3 ? '\r\n' : '\n',
     tokens: Array.from({ length: n }, () => pick(TOKENS)),
     words: Array.from({ length: n }, () => pick(WORDS)),
   };
@@ -368,11 +455,17 @@ function randomDoc(r: () => number, p: string, folder: string): Doc {
 
 const linksToTarget = (d: Doc) => d.tokens.some((t) => TARGET_LINKS.has(t));
 
+/** The moved note links to itself: by name, by heading, and an anchor-only link (never moved). */
+const SELF = { before: '# H\n[[t]] and [[#H]] and [[t#H|self]]\n' };
+const selfAfter = (mv: Move) =>
+  `# H\n[[${mv.bareAfter}]] and [[#H]] and [[${mv.bareAfter}#H|self]]\n`;
+
 describe('vault_move under random edits (property)', () => {
-  for (const seed of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
+  for (let seed = 1; seed <= 16; seed += 1) {
     it(`seed ${seed}`, async () => {
       const r = prng(seed);
-      await h.call('vault_write', { path: 't.md', content: '# H\nbody\n' });
+      const mv = r() < 0.5 ? SINGLE : FOLDER;
+      await h.call('vault_write', { path: mv.target, content: SELF.before });
       await h.call('vault_write', { path: 'o1.md', content: 'other\n' });
       const docs: Doc[] = [];
       for (let i = 0; i < 8; i += 1) {
@@ -380,10 +473,7 @@ describe('vault_move under random edits (property)', () => {
         docs.push(randomDoc(r, `${folder === '' ? '' : `${folder}/`}s${i}.md`, folder));
       }
       for (const d of docs) {
-        await h.call('vault_write', {
-          path: d.path,
-          content: render(d.tokens, d.words, d.folder).before,
-        });
+        await h.call('vault_write', { path: d.path, content: render(d, mv).before });
       }
 
       type When = 'before' | 'between' | 'after';
@@ -401,32 +491,41 @@ describe('vault_move under random edits (property)', () => {
       const apply = async (when: When) => {
         for (const [p, e] of edits) {
           if (e.when !== when) continue;
-          const content = render(e.doc.tokens, e.doc.words, e.doc.folder).before;
+          const content = render(e.doc, mv).before;
           if (e.disk) await fs.writeFile(path.join(h.root, p), content);
           else await toolWrite(p, content);
         }
       };
 
       await apply('before');
-      void onMoveLock('t.md', () => apply('between'));
+      void onMoveLock(mv.from, () => apply('between'));
       afterAdapterMove(() => apply('after'));
-      const body = await move('t.md', 'moved/t2.md');
+      const body = await move(mv.from, mv.to);
 
       const failed = new Map(body.failed.map((f) => [f.path, f.error]));
-      for (const d of docs) {
-        const e = edits.get(d.path);
-        const now = e?.doc ?? d;
-        const { before, after } = render(now.tokens, now.words, now.folder);
-        const final = await fs.readFile(path.join(h.root, d.path), 'utf8');
-        const label = `seed ${seed} ${d.path} (${e ? `edited ${e.when}${e.disk ? ' on disk' : ''}` : 'not edited'})`;
-        if (failed.has(d.path)) {
+      const updated = new Set(body.linksUpdated.map((u) => u.path));
+      for (const p of updated) expect(failed.has(p), `${p} is in both lists`).toBe(false);
+      const check = (p: string, before: string, after: string, label: string, final: string) => {
+        if (failed.has(p)) {
           expect(final, label).toBe(before);
-          expect(e, `${label}: an unedited note must not fail`).toBeDefined();
-          expect(failed.get(d.path), label).toContain(CHANGED);
+          expect(failed.get(p), label).toContain(CHANGED);
         } else {
           expect(final, label).toBe(after);
         }
+        if (updated.has(p)) expect(final, `${label}: listed as updated`).not.toBe(before);
+        else if (!failed.has(p)) expect(final, `${label}: not listed`).toBe(before);
+      };
+      for (const d of docs) {
+        const e = edits.get(d.path);
+        const { before, after } = render(e?.doc ?? d, mv);
+        const final = await fs.readFile(path.join(h.root, d.path), 'utf8');
+        const label = `seed ${seed} ${d.path} (${e ? `edited ${e.when}${e.disk ? ' on disk' : ''}` : 'not edited'})`;
+        check(d.path, before, after, label, final);
+        if (!e) expect(failed.has(d.path), `${label}: an unedited note must not fail`).toBe(false);
       }
+      const moved = await fs.readFile(path.join(h.root, mv.movedTarget), 'utf8');
+      check(mv.movedTarget, SELF.before, selfAfter(mv), `seed ${seed} the moved note`, moved);
+      expect(failed.has(mv.movedTarget)).toBe(false);
     });
   }
 });

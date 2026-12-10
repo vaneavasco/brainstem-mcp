@@ -333,10 +333,10 @@ describe(`a vault of ${NOTES} notes`, () => {
     expect(m.planAfterWriteMs).toBeLessThan(600);
     // Every entry replaced with no query in between: more paths than MAX_INCREMENTAL_CHANGES,
     // so the graph releases its tables (and the old entries they held) until its next query.
-    // Measured here: -3,239 B/note in each of three runs (the clones replacing the entries cost
-    // a little more than the index's own compact entries; the released tables much less).
-    // Without the release (and before the base-name lists were sized to fit) the same run
-    // measured +3,620 B/note, one old entry kept per note; so the bound is "no growth".
+    // Measured here, B/note, three runs each: -2,937 with the release alone; -2,809 once the
+    // base-name lists were sized to fit; -3,239 once the move-plan timing above ran before it.
+    // Without the release (and before the lists were sized) one run measured +3,620. So the
+    // bound is "no growth".
     expect(perNote(m.churnGrowth)).toBeLessThan(0);
     // the generator's folders plus the vault root
     expect(m.watch.folders).toBe(FOLDERS + 1);

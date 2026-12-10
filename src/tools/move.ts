@@ -217,6 +217,21 @@ export function replanInLock(tc: ToolContext, first: MovePlan, under: Under): Mo
   }
 
   const failed: { path: string; error: string }[] = [];
+  // A path the first plan moved that the index no longer holds (a watcher event during another
+  // program's save can drop it for a moment): the rename still carries it, but nothing here
+  // knows what links to it.
+  if (first.updateLinks ?? first.moved.length > 0) {
+    const stillMoved = new Set(moved.map((m) => m.oldPath));
+    for (const m of first.moved) {
+      if (stillMoved.has(m.oldPath)) continue;
+      failed.push({
+        path: m.newPath,
+        error:
+          'left the index while the move ran (another program was changing it); it was moved, ' +
+          'but links to it were not updated: find and fix them by hand',
+      });
+    }
+  }
   for (const [source, newPaths] of refused) {
     const planned = rewritesBySource.get(source);
     for (const r of planned?.rewrites ?? []) newPaths.push(r.newPath);
