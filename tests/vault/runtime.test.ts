@@ -358,13 +358,17 @@ describe('background reconcile', () => {
     await fs.writeFile(path.join(root, 'n.md'), '---\nv: 1\n---\n');
     const away = `${root}-away`;
     let reconcileErrors = 0;
-    // Windows refuses to rename a folder that is being watched: polling there.
+    // Polling on Windows, which refuses to rename a folder that is being watched, and on macOS,
+    // whose native watcher follows the folder to where it was moved: a change made while it is
+    // elsewhere is not reported, and only the timed reconcile (off here) would pick it up. Linux
+    // keeps the native route: its watch says the folder went away.
+    const polling = process.platform === 'win32' || process.platform === 'darwin';
     const runtime = await createLocalRuntime({
       vaultPath: root,
       ripgrepPath: null,
       reconcileMs: 0,
       reconcileMinGapMs: 0,
-      watchPollMs: process.platform === 'win32' ? 50 : null,
+      watchPollMs: polling ? 50 : null,
       createAdapter: (p, o) => LocalFSAdapter.create(p, { ...o, watchRetryMs: 50 }),
       onReconcileError: () => {
         reconcileErrors += 1;
@@ -383,12 +387,10 @@ describe('background reconcile', () => {
       moved = true;
       // Something changes in the folder while it is away.
       await fs.writeFile(path.join(away, 'n.md'), '---\nv: 2\n---\nchanged while away\n');
-      // Where the system reports it (Linux, and polling), the watcher loses the root and asks
-      // for a reconcile, which fails without touching the index.
-      if (process.platform !== 'darwin') {
-        await waitFor(() => reconcileErrors >= 1, 10_000);
-        expect(reconcileErrors).toBeGreaterThanOrEqual(1);
-      }
+      // The watcher loses the root and asks for a reconcile, which fails without touching the
+      // index.
+      await waitFor(() => reconcileErrors >= 1, 10_000);
+      expect(reconcileErrors).toBeGreaterThanOrEqual(1);
       expect(runtime.index.size()).toBe(before);
       await fs.rename(away, root);
       moved = false;

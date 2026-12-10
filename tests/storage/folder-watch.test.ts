@@ -47,10 +47,17 @@ interface Fake {
   opens: Map<string, number>;
   /** Attempts to open a watch, per folder, failed ones included. */
   attempts: Map<string, number>;
+  /** Watches closed, per folder. */
+  closes: Map<string, number>;
   fire: (folder: string, name: string | null) => void;
 }
 
-function start(extra: Partial<FolderWatcherOptions> = {}, failFor: string[] = []): Fake {
+/** `breakOnOpen`: folders whose watch raises `error` 1 ms after it is opened, every time. */
+function start(
+  extra: Partial<FolderWatcherOptions> = {},
+  failFor: string[] = [],
+  breakOnOpen: Set<string> = new Set(),
+): Fake {
   const events: ChangeEvent[] = [];
   const errors: unknown[] = [];
   const listeners = new Map<string, (type: string, name: string | null) => void>();
@@ -58,6 +65,7 @@ function start(extra: Partial<FolderWatcherOptions> = {}, failFor: string[] = []
   const handleErrors = new Map<string, (error: unknown) => void>();
   const opens = new Map<string, number>();
   const attempts = new Map<string, number>();
+  const closes = new Map<string, number>();
   const watchDir: WatchDir = (absDir, listener) => {
     const rel = path.relative(root, absDir).split(path.sep).join('/');
     attempts.set(rel, (attempts.get(rel) ?? 0) + 1);
@@ -69,9 +77,13 @@ function start(extra: Partial<FolderWatcherOptions> = {}, failFor: string[] = []
     const handle: DirWatchHandle = {
       on: (_event, l) => {
         handleErrors.set(rel, l);
+        if (breakOnOpen.has(rel)) {
+          setTimeout(() => l(Object.assign(new Error('watch broke'), { code: 'EBROKE' })), 1);
+        }
       },
       close: () => {
         closed.add(rel);
+        closes.set(rel, (closes.get(rel) ?? 0) + 1);
       },
     };
     return handle;
@@ -90,7 +102,18 @@ function start(extra: Partial<FolderWatcherOptions> = {}, failFor: string[] = []
     if (!l) throw new Error(`no watch on "${folder}"`);
     l('rename', name);
   };
-  return { watcher, events, errors, listeners, closed, handleErrors, opens, attempts, fire };
+  return {
+    watcher,
+    events,
+    errors,
+    listeners,
+    closed,
+    handleErrors,
+    opens,
+    attempts,
+    closes,
+    fire,
+  };
 }
 
 const sorted = (events: ChangeEvent[]) =>
@@ -1255,11 +1278,13 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     await f.watcher.whenIdle();
     expect(f.errors).toHaveLength(1);
     failFor.length = 0;
-    await waitFor(() => f.watcher.stats().failed === 0);
+    // The watch opened again counts as resumed one tick later, when it is still alive.
+    await waitFor(() => f.errors.some(isResumed));
     await f.watcher.whenIdle();
     expect(sorted(f.events)).toEqual(['create bad/d.md', 'create bad/new/c.md']);
     expect(f.errors).toHaveLength(2);
     expect(isResumed(f.errors[1])).toBe(true);
+    expect(retryTimerOf(f.watcher)).toBeNull();
     expect(f.listeners.has('bad')).toBe(true);
     expect(f.listeners.has('bad/new')).toBe(true);
     expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 4, failed: 0 });
@@ -1278,8 +1303,11 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     await f.watcher.whenIdle();
     expect(f.watcher.stats().failed).toBe(1);
     await waitFor(() => f.watcher.stats().failed === 0);
+    // The watch opened again counts as resumed one tick later, when it is still alive.
+    await waitFor(() => f.errors.some(isResumed));
     await f.watcher.whenIdle();
     expect(f.opens.get('keep')).toBe(2);
+    expect(retryTimerOf(f.watcher)).toBeNull();
     expect(f.errors).toHaveLength(2);
     expect((f.errors[0] as Error).message).toBe('watch broke');
     expect(isResumed(f.errors[1])).toBe(true);
@@ -1350,6 +1378,210 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
       expect(isResumed(f.errors[2])).toBe(true);
       expect(f.opens.get('K')).toBe(1);
       expect(f.opens.get('N')).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('a new subfolder that answers gone before its watch is opened counts as failed and is retried', async () => {
+    const f = start({ retryMs: 10 });
+    await f.watcher.ready;
+    let once = false;
+    const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    // N is there for its listing, but the lstat taken before its watch answers gone (a folder
+    // renamed away and back, or swapped in, between the two).
+    const spy = vi.spyOn(fs, 'lstat').mockImplementation(((p: string, ...rest: unknown[]) => {
+      const bigint = (rest[0] as { bigint?: boolean } | undefined)?.bigint === true;
+      if (!once && bigint && path.basename(String(p)) === 'N') {
+        once = true;
+        return Promise.reject(Object.assign(new Error('gone for a moment'), { code: 'ENOENT' }));
+      }
+      return real(p, ...rest);
+    }) as never);
+    try {
+      await write('N/x.md');
+      f.fire('', 'N');
+      await f.watcher.whenIdle();
+      expect(f.events).toEqual([{ type: 'create', path: 'N/x.md' }]);
+      expect(f.listeners.has('N')).toBe(false);
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 1 });
+      await waitFor(() => f.watcher.stats().failed === 0);
+      await f.watcher.whenIdle();
+      expect(f.opens.get('N')).toBe(1);
+      await write('N/y.md');
+      f.fire('N', 'y.md');
+      await f.watcher.whenIdle();
+      expect(f.events.at(-1)).toEqual({ type: 'create', path: 'N/y.md' });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('a vault folder that answers gone before its watch is opened in the scan counts as failed', async () => {
+    await write('a.md');
+    let once = false;
+    const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(fs, 'lstat').mockImplementation(((p: string, ...rest: unknown[]) => {
+      const bigint = (rest[0] as { bigint?: boolean } | undefined)?.bigint === true;
+      if (!once && bigint && path.resolve(String(p)) === root) {
+        once = true;
+        return Promise.reject(Object.assign(new Error('gone for a moment'), { code: 'ENOENT' }));
+      }
+      return real(p, ...rest);
+    }) as never);
+    try {
+      const f = start({ retryMs: 10 });
+      await f.watcher.ready;
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 1, failed: 1 });
+      expect(f.opens.get('')).toBeUndefined();
+      await waitFor(() => f.watcher.stats().failed === 0);
+      await f.watcher.whenIdle();
+      expect(f.opens.get('')).toBe(1);
+      await write('b.md');
+      f.fire('', 'b.md');
+      await f.watcher.whenIdle();
+      expect(f.events).toEqual([{ type: 'create', path: 'b.md' }]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  for (const [label, dangling] of [
+    ['a file', false],
+    ['a link that leads nowhere', true],
+  ] as [string, boolean][]) {
+    it(`a vault path that is ${label} is reported once over many ticks, and no watch stays open`, async (ctx) => {
+      // Creating a link can need a privilege the machine does not grant.
+      if (dangling && !(await canLink())) ctx.skip();
+      await write('a.md');
+      await write('sub/b.md');
+      const f = start({ retryMs: 10 });
+      await f.watcher.ready;
+      let rootLstats = 0;
+      const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+      const spy = vi.spyOn(fs, 'lstat').mockImplementation(((p: string, ...rest: unknown[]) => {
+        if (path.resolve(String(p)) === root) rootLstats += 1;
+        return real(p, ...rest);
+      }) as never);
+      const away = `${root}-away`;
+      await fs.rename(root, away);
+      try {
+        if (dangling) {
+          await fs.symlink(path.join(`${root}-stage`, 'nothing'), root, 'junction');
+        } else {
+          await fs.writeFile(root, 'a file where the vault was');
+        }
+        f.fire('', 'a.md');
+        await f.watcher.whenIdle();
+        const seen = rootLstats;
+        await waitFor(() => rootLstats >= seen + 5); // five ticks looked at the vault path
+        await f.watcher.whenIdle();
+        expect(f.errors).toHaveLength(1);
+        expect(f.events).toEqual([]);
+        expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 2 });
+        for (const rel of ['', 'sub']) {
+          expect(f.opens.get(rel) ?? 0).toBe(f.closes.get(rel) ?? 0);
+        }
+        await fs.rm(root, { force: true });
+        await fs.rename(away, root);
+        await waitFor(() => f.errors.some(isResumed));
+        await f.watcher.whenIdle();
+        expect(f.errors).toHaveLength(2);
+        expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 0 });
+      } finally {
+        spy.mockRestore();
+        // Put the vault folder back if the test ended before it did.
+        if (await fs.lstat(away).catch(() => null)) {
+          await fs.rm(root, { recursive: true, force: true });
+          await fs.rename(away, root);
+        }
+      }
+    });
+  }
+
+  it('a watch that breaks right after it opens is reported once, and resumed once it holds', async () => {
+    await write('share/a.md');
+    const breaking = new Set(['share']);
+    const f = start({ retryMs: 10 }, [], breaking);
+    await f.watcher.ready;
+    await waitFor(() => (f.opens.get('share') ?? 0) >= 11); // ten ticks opened it again
+    await f.watcher.whenIdle();
+    const code = (e: unknown) => (e as NodeJS.ErrnoException).code;
+    expect(f.errors.filter((e) => code(e) === 'EBROKE')).toHaveLength(1);
+    expect(f.errors.filter(isResumed)).toHaveLength(0);
+    breaking.clear();
+    await waitFor(() => f.errors.some(isResumed));
+    await f.watcher.whenIdle();
+    expect(f.errors.filter(isResumed)).toHaveLength(1);
+    expect(f.errors.filter((e) => code(e) === 'EBROKE')).toHaveLength(1);
+    expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 0 });
+    expect(retryTimerOf(f.watcher)).toBeNull();
+  });
+
+  it('a retry never opens a watch on a folder that became a link', async (ctx) => {
+    if (!(await canLink())) ctx.skip();
+    await fs.mkdir(`${root}-stage`, { recursive: true });
+    await fs.writeFile(path.join(`${root}-stage`, 'secret.md'), 's');
+    await write('bad/b.md');
+    const failFor = ['bad'];
+    const f = start({ retryMs: 10 }, failFor);
+    await f.watcher.ready;
+    const attempts = f.attempts.get('bad') ?? 0;
+    await fs.rm(path.join(root, 'bad'), { recursive: true });
+    await fs.symlink(`${root}-stage`, path.join(root, 'bad'), 'junction');
+    failFor.length = 0;
+    await waitFor(() => f.watcher.stats().folders === 1);
+    await f.watcher.whenIdle();
+    expect(f.attempts.get('bad') ?? 0).toBe(attempts);
+    expect(f.opens.get('bad') ?? 0).toBe(0);
+    expect(f.events).toEqual([{ type: 'delete', path: 'bad/b.md' }]);
+  });
+
+  it('a vault folder replaced while a subfolder answers gone is handled as a replaced root', async () => {
+    await write('a.md');
+    await write('sub/b.md');
+    const f = start({ retryMs: 60_000 });
+    await f.watcher.ready;
+    await fs.rename(root, `${root}-away`);
+    await write('c.md'); // a new vault folder, without `sub`
+    f.fire('sub', 'b.md');
+    await f.watcher.whenIdle();
+    expect(sorted(f.events)).toEqual(['create c.md', 'delete a.md', 'delete sub/b.md']);
+    expect(f.opens.get('')).toBe(2);
+    expect(f.errors).toHaveLength(1);
+    expect(isResumed(f.errors[0])).toBe(true);
+    expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 1, failed: 0 });
+  });
+
+  it('a disk whose folder identity changes on every look: no loop, no delete, events still arrive', async () => {
+    await write('a.md');
+    await write('sub/b.md');
+    let bump = 0n;
+    const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(fs, 'lstat').mockImplementation((async (p: string, ...rest: unknown[]) => {
+      const st = (await real(p, ...rest)) as { ino: unknown; isDirectory(): boolean };
+      if (typeof st.ino === 'bigint' && st.isDirectory()) {
+        bump += 1n;
+        st.ino = (st.ino as bigint) + bump * 1_000_000n;
+      }
+      return st;
+    }) as never);
+    try {
+      const f = start({ retryMs: 10 });
+      await f.watcher.ready;
+      f.fire('', 'sub');
+      f.fire('', 'a.md');
+      await f.watcher.whenIdle();
+      f.fire('sub', 'b.md');
+      await f.watcher.whenIdle();
+      await write('sub/c.md');
+      f.fire('sub', 'c.md');
+      await f.watcher.whenIdle();
+      expect(sorted(f.events)).toEqual(['create sub/c.md', 'update a.md', 'update sub/b.md']);
+      expect(f.errors).toEqual([]);
+      expect(f.opens.get('')).toBe(1);
+      expect(f.opens.get('sub')).toBe(1);
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 0 });
     } finally {
       spy.mockRestore();
     }
