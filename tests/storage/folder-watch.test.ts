@@ -284,20 +284,72 @@ describe('FolderWatcher (events, fake watches)', () => {
     expect(f.errors).toEqual([]);
   });
 
-  it.skipIf(process.platform === 'win32')('ignores a FIFO in the vault', async () => {
+  it.skipIf(process.platform === 'win32')('ignores a FIFO in the vault', async (ctx) => {
     await write('a.md');
     const made = spawnSync('mkfifo', [path.join(root, 'pipe.md')]);
-    if (made.status !== 0) return;
+    if (made.status !== 0) ctx.skip();
     const f = start();
     await f.watcher.ready;
     f.fire('', 'pipe.md');
     await f.watcher.whenIdle();
     expect(f.events).toEqual([]);
-    const p = start({ pollMs: 20 });
-    await p.watcher.ready;
-    await new Promise((r) => setTimeout(r, 100));
-    await p.watcher.whenIdle();
-    expect(p.events).toEqual([]);
+    const events: ChangeEvent[] = [];
+    const p = new FolderWatcher({ root, pollMs: 20, onChange: (e) => events.push(e) });
+    watchers.push(p);
+    await p.ready;
+    // A pass that ran past the FIFO still sees a later file.
+    await write('b.md');
+    await waitFor(() => events.some((e) => e.type === 'create' && e.path === 'b.md'));
+    expect(events.some((e) => e.path === 'pipe.md')).toBe(false);
+  });
+
+  it('picks up a folder that replaces a same-named file, and the reverse', async () => {
+    await write('X');
+    await write('Y/old.md');
+    const f = start();
+    await f.watcher.ready;
+    await fs.rm(path.join(root, 'X'));
+    await write('X/a.md');
+    f.fire('', 'X');
+    await f.watcher.whenIdle();
+    expect(sorted(f.events)).toEqual(['create X/a.md', 'delete X']);
+    expect(f.listeners.has('X')).toBe(true);
+    expect(f.watcher.stats().folders).toBe(3);
+    f.events.length = 0;
+    await fs.rm(path.join(root, 'Y'), { recursive: true });
+    await write('Y');
+    f.fire('', 'Y');
+    await f.watcher.whenIdle();
+    expect(sorted(f.events)).toEqual(['create Y', 'delete Y/old.md']);
+    expect(f.closed.has('Y')).toBe(true);
+    expect(f.watcher.stats().folders).toBe(2);
+  });
+
+  it('survives callbacks that throw', async () => {
+    await write('a.md');
+    let calls = 0;
+    const seen: ChangeEvent[] = [];
+    const f = start({
+      onChange: (e) => {
+        calls += 1;
+        seen.push(e);
+        throw new Error('callback boom');
+      },
+      onError: () => {
+        throw new Error('error callback boom');
+      },
+    });
+    await f.watcher.ready;
+    await write('a.md', 'changed');
+    f.fire('', 'a.md');
+    await f.watcher.whenIdle();
+    f.fire('', null);
+    await f.watcher.whenIdle();
+    await write('a.md', 'changed again');
+    f.fire('', 'a.md');
+    await f.watcher.whenIdle();
+    expect(calls).toBe(2);
+    expect(seen.map((e) => e.type)).toEqual(['update', 'update']);
   });
 
   it('handles a change without a file name by listing, then reports it once', async () => {
@@ -395,6 +447,50 @@ describe('FolderWatcher (polling)', () => {
     expect(watcher.stats().folders).toBe(2);
     expect(events.some((e) => e.path === 'seed.md')).toBe(false);
   });
+});
+
+describe('FolderWatcher (polling, unreadable folder)', () => {
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'keeps going past a folder whose entries cannot be read, and reports it once',
+    async (ctx) => {
+      await write('aa/a.md');
+      await write('bad/x.md');
+      await write('zz/n.md');
+      await fs.chmod(path.join(root, 'bad'), 0o444);
+      try {
+        // Without search permission lstat on an entry fails with EACCES; skip where it does not.
+        try {
+          await fs.lstat(path.join(root, 'bad', 'x.md'));
+          ctx.skip();
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== 'EACCES') ctx.skip();
+        }
+        const events: ChangeEvent[] = [];
+        const errors: unknown[] = [];
+        const watcher = new FolderWatcher({
+          root,
+          pollMs: 30,
+          onChange: (e) => events.push(e),
+          onError: (e) => errors.push(e),
+        });
+        watchers.push(watcher);
+        await watcher.ready;
+        expect(watcher.stats().folders).toBe(4);
+        await write('zz/later.md');
+        await waitFor(() => events.some((e) => e.path === 'zz/later.md'));
+        await write('zz/later2.md');
+        await waitFor(() => events.some((e) => e.path === 'zz/later2.md'));
+        expect(events.map((e) => `${e.type} ${e.path}`).sort()).toEqual([
+          'create zz/later.md',
+          'create zz/later2.md',
+        ]);
+        expect(errors).toHaveLength(1);
+        expect((errors[0] as NodeJS.ErrnoException).code).toBe('EACCES');
+      } finally {
+        await fs.chmod(path.join(root, 'bad'), 0o755);
+      }
+    },
+  );
 });
 
 describe('FolderWatcher (native)', () => {

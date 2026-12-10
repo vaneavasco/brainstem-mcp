@@ -86,6 +86,8 @@ export class FolderWatcher {
   private flushTimer: NodeJS.Timeout | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
   private closed = false;
+  /** Paths (folders and files) whose last listing or lstat failed with a real error. */
+  private readonly failing = new Set<string>();
 
   constructor(options: FolderWatcherOptions) {
     this.root = options.root;
@@ -159,11 +161,28 @@ export class FolderWatcher {
   }
 
   private emit(type: ChangeEvent['type'], rel: string): void {
-    if (!this.closed) this.onChange({ type, path: rel });
+    if (this.closed) return;
+    try {
+      this.onChange({ type, path: rel });
+    } catch {
+      // A throwing callback must never break the chain or reject anything.
+    }
   }
 
   private fail(error: unknown): void {
-    if (!this.closed) this.onError?.(error);
+    if (this.closed) return;
+    try {
+      this.onError?.(error);
+    } catch {
+      // see emit
+    }
+  }
+
+  /** Report an error for a path only when it starts failing, not on every pass while it fails. */
+  private failOnce(key: string, error: unknown): void {
+    if (this.failing.has(key)) return;
+    this.failing.add(key);
+    this.fail(error);
   }
 
   private childRel(parent: string, name: string): string {
@@ -171,7 +190,7 @@ export class FolderWatcher {
   }
 
   private ignoredName(parentRel: string, name: string): boolean {
-    return name.startsWith('.') || (parentRel === '' && isReservedName(name));
+    return isWatchIgnoredPath(this.childRel(parentRel, name));
   }
 
   private closeHandle(folder: Folder): void {
@@ -190,6 +209,7 @@ export class FolderWatcher {
   /** Names and kinds of the folder's regular files and subfolders; ignored names and links left out. */
   private async list(folder: Folder): Promise<Map<string, Kind>> {
     const entries = await fs.readdir(folder.abs, { withFileTypes: true });
+    this.failing.delete(folder.rel);
     const listing = new Map<string, Kind>();
     for (const entry of entries) {
       if (this.ignoredName(folder.rel, entry.name)) continue;
@@ -199,13 +219,17 @@ export class FolderWatcher {
     return listing;
   }
 
-  private async stamp(abs: string): Promise<string | null> {
+  /** The `size:mtimeMs` stamp of a regular file; null when it is gone or not a regular file;
+   *  `'unreadable'` when lstat failed for another reason (reported once, state left as it was). */
+  private async stamp(rel: string, abs: string): Promise<string | null | 'unreadable'> {
     try {
       const st = await fs.lstat(abs);
+      this.failing.delete(rel);
       return st.isFile() ? `${st.size}:${st.mtimeMs}` : null;
     } catch (error) {
       if (isGone(error)) return null;
-      throw error;
+      this.failOnce(rel, error);
+      return 'unreadable';
     }
   }
 
@@ -245,7 +269,7 @@ export class FolderWatcher {
     } catch (error) {
       if (this.closed || this.folders.get(rel) !== folder) return;
       if (isGone(error)) this.removeSubtree(rel);
-      else this.fail(error);
+      else this.failOnce(rel, error);
       return;
     }
     if (this.closed || this.folders.get(rel) !== folder) return;
@@ -255,7 +279,7 @@ export class FolderWatcher {
       const childRel = this.childRel(rel, name);
       if (kind === 'file') {
         const stamp = stamps.get(name);
-        if (stamp === undefined) continue;
+        if (stamp === undefined || stamp === null) continue;
         folder.files.set(name, stamp);
         if (announce) this.emit('create', childRel);
       } else {
@@ -267,8 +291,11 @@ export class FolderWatcher {
   }
 
   /** Stamps of the listed files in polling mode (bounded concurrency); '' for all in events mode. */
-  private async stampAll(folder: Folder, listing: Map<string, Kind>): Promise<Map<string, string>> {
-    const out = new Map<string, string>();
+  private async stampAll(
+    folder: Folder,
+    listing: Map<string, Kind>,
+  ): Promise<Map<string, string | null>> {
+    const out = new Map<string, string | null>();
     const names = [...listing].filter(([, kind]) => kind === 'file').map(([name]) => name);
     if (this.pollMs === null) {
       for (const name of names) out.set(name, '');
@@ -278,8 +305,12 @@ export class FolderWatcher {
     const worker = async (): Promise<void> => {
       while (next < names.length && !this.closed) {
         const name = names[next++] as string;
-        const stamp = await this.stamp(path.join(folder.abs, name));
-        if (stamp !== null) out.set(name, stamp);
+        const stamp = await this.stamp(
+          this.childRel(folder.rel, name),
+          path.join(folder.abs, name),
+        );
+        if (stamp === 'unreadable') out.set(name, null);
+        else if (stamp !== null) out.set(name, stamp);
       }
     };
     await Promise.all(
@@ -313,7 +344,7 @@ export class FolderWatcher {
   private async reconcile(
     folder: Folder,
     listing: Map<string, Kind>,
-    stamps: Map<string, string> | null,
+    stamps: Map<string, string | null> | null,
     queued: Set<string | null>,
   ): Promise<void> {
     const live = () => !this.closed && this.folders.get(folder.rel) === folder;
@@ -322,7 +353,7 @@ export class FolderWatcher {
       const childRel = this.childRel(folder.rel, name);
       if (kind === 'file') {
         const stamp = stamps ? stamps.get(name) : '';
-        if (stamp === undefined) continue;
+        if (stamp === undefined || stamp === null) continue;
         const known = folder.files.get(name);
         if (known === undefined) {
           folder.files.set(name, stamp);
@@ -338,6 +369,7 @@ export class FolderWatcher {
     }
     if (!live()) return;
     for (const name of [...folder.files.keys()]) {
+      if (stamps?.get(name) === null) continue;
       if (listing.get(name) !== 'file' || (stamps && !stamps.has(name))) {
         folder.files.delete(name);
         this.emit('delete', this.childRel(folder.rel, name));
@@ -401,29 +433,36 @@ export class FolderWatcher {
       (n) => n !== null && (folder.files.has(n) || folder.subs.has(n)),
     );
     if (allKnown) {
+      const kinds = new Map<string, Kind | null>();
       for (const name of names as Set<string>) {
-        if (this.closed || this.folders.get(folder.rel) !== folder) return;
-        const childRel = this.childRel(folder.rel, name);
-        const isFile = folder.files.has(name);
-        let kind: Kind | null = null;
         try {
           const st = await fs.lstat(path.join(folder.abs, name));
-          kind = st.isFile() ? 'file' : st.isDirectory() ? 'dir' : null;
+          kinds.set(name, st.isFile() ? 'file' : st.isDirectory() ? 'dir' : null);
         } catch (error) {
           if (!isGone(error)) throw error;
+          kinds.set(name, null);
         }
         if (this.closed || this.folders.get(folder.rel) !== folder) return;
-        if (isFile) {
-          if (kind === 'file') this.emit('update', childRel);
-          else {
-            folder.files.delete(name);
-            this.emit('delete', childRel);
-          }
-        } else if (kind !== 'dir') {
-          this.removeSubtree(childRel);
-        }
       }
-      return;
+      // The other kind under a known name decides nothing here: the listing path picks it up.
+      const swapped = [...kinds].some(([name, kind]) =>
+        folder.files.has(name) ? kind === 'dir' : kind === 'file',
+      );
+      if (!swapped) {
+        for (const [name, kind] of kinds) {
+          const childRel = this.childRel(folder.rel, name);
+          if (folder.files.has(name)) {
+            if (kind === 'file') this.emit('update', childRel);
+            else {
+              folder.files.delete(name);
+              this.emit('delete', childRel);
+            }
+          } else if (kind !== 'dir') {
+            this.removeSubtree(childRel);
+          }
+        }
+        return;
+      }
     }
     let listing: Map<string, Kind>;
     try {
@@ -431,7 +470,7 @@ export class FolderWatcher {
     } catch (error) {
       if (this.closed || this.folders.get(folder.rel) !== folder) return;
       if (isGone(error)) this.removeSubtree(folder.rel);
-      else this.fail(error);
+      else this.failOnce(folder.rel, error);
       return;
     }
     await this.reconcile(folder, listing, null, names);
@@ -492,11 +531,15 @@ export class FolderWatcher {
       } catch (error) {
         if (this.closed || this.folders.get(rel) !== folder) continue;
         if (isGone(error)) this.removeSubtree(rel);
-        else this.fail(error);
+        else this.failOnce(rel, error);
         continue;
       }
-      const stamps = await this.stampAll(folder, listing);
-      await this.reconcile(folder, listing, stamps, new Set());
+      try {
+        const stamps = await this.stampAll(folder, listing);
+        await this.reconcile(folder, listing, stamps, new Set());
+      } catch (error) {
+        this.failOnce(`${rel}/`, error);
+      }
     }
   }
 }
