@@ -1654,7 +1654,10 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
   });
 
   it('a new subfolder that answers gone before its watch is opened counts as failed and is retried', async () => {
-    const f = start({ retryMs: 10 });
+    // The test fires the retry tick itself: with a real 10 ms timer the tick could run before the
+    // first `whenIdle()` resolved (a flush slower than 10 ms on a loaded runner) and open N's
+    // watch before the assertions that it has none.
+    const f = start({ retryMs: BY_HAND });
     await f.watcher.ready;
     let once = false;
     const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
@@ -1675,8 +1678,8 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
       expect(f.events).toEqual([{ type: 'create', path: 'N/x.md' }]);
       expect(f.listeners.has('N')).toBe(false);
       expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 1 });
-      await waitFor(() => f.watcher.stats().failed === 0);
-      await f.watcher.whenIdle();
+      await tick(f.watcher);
+      expect(f.watcher.stats().failed).toBe(0);
       expect(f.opens.get('N')).toBe(1);
       await write('N/y.md');
       f.fire('N', 'y.md');
@@ -2705,6 +2708,12 @@ describe('FolderWatcher (native)', () => {
       watcher = await startNative(ctx, events);
       await fs.rename(path.join(outside, 'in'), path.join(root, 'in'));
       const has = (p: string) => () => events.some((e) => e.type === 'create' && e.path === p);
+      // The folders moved in need watches of their own for the last step: check again.
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline && !has('in/sub/y.md')()) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      skipWithoutFreeWatches(ctx, watcher.stats());
       await waitFor(has('in/x.md'), 10_000);
       await waitFor(has('in/sub/y.md'), 10_000);
       expect(watcher.stats().folders).toBe(3);
