@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { CLIENT_SAFE_RESULT_CHARS } from '../../src/storage/limits.ts';
-import { type Harness, startHarness } from './harness.ts';
+import { flatHits, type Harness, startHarness } from './harness.ts';
 
 /**
  * ADR 0007: an argument that is echoed back counts against the result, so it is capped where it
@@ -100,8 +100,9 @@ describe('vault_search is bounded too', () => {
     await h.runtime.index.reconcile(h.runtime.adapter);
     const r = await h.call('vault_search', { query: 'findme', limit: 50 });
     expect(size(r)).toBeLessThanOrEqual(CLIENT_SAFE_RESULT_CHARS);
-    const body = r.structuredContent as { matches: unknown[]; truncated: boolean };
-    expect(body.matches.length).toBeGreaterThan(5);
-    if (body.matches.length < 50) expect(body.truncated).toBe(true);
+    const body = r.structuredContent as { truncated: boolean };
+    const hits = flatHits(r);
+    expect(hits.length).toBeGreaterThan(5);
+    if (hits.length < 50) expect(body.truncated).toBe(true);
   });
 });

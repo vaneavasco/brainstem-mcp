@@ -93,6 +93,7 @@ describe('the stdio entrypoint (src/stdio-main.ts)', () => {
           inputSchema: t.inputSchema,
           outputSchema: t.outputSchema,
           annotations: t.annotations,
+          _meta: t._meta,
         }))
         .sort((a, b) => a.name.localeCompare(b.name));
 

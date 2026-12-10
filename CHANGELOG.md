@@ -8,12 +8,19 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 
 ### Added
 
+- `vault_read` and `vault_daily_note_read` declare `_meta["anthropic/maxResultSizeChars"]` (200,000) in
+  `tools/list`: Claude Code saves a tool result longer than 50,000 characters to a file unless the
+  tool declares it, and a whole-note read can be about 155,000 characters.
 - `brainstem_ping` reports the vault watcher as `index.watch` (`mode`: `events` or `polling`,
   `folders` watched, `failed` folders the watcher could not watch). A watcher error is now logged
   as one warning (its `code` only, at most once per reconcile gap) before the index reconciles.
 
 ### Changed
 
+- **Breaking:** `vault_search` no longer returns the top-level `matches` list; every hit now comes
+  once, grouped per file in `files` (`files[].matches[]` keeps `line` and `text`). The result budget
+  measures what is sent, so about twice as many hits fit. A client holding the previous tool list
+  may reject search results until it refreshes it.
 - The vault watcher now holds one OS watch per folder instead of one per file (a vault of about
   37,700 notes in 76 folders needed about 37,800 watches against a Linux per-user limit of 65,536,
   and macOS opened one file per note); chokidar is no longer a dependency. With `VAULT_WATCH_POLL_MS`

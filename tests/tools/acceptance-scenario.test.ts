@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { type Harness, startHarness, text } from './harness.ts';
+import { flatHits, type Harness, startHarness, text } from './harness.ts';
 
 /**
  * Reproduces, as one ordered sequence, the real claude.ai acceptance run recorded in
@@ -105,7 +105,7 @@ describe('acceptance scenario (claude.ai run, end to end)', () => {
 
     // vault_search 'ZEBRA-42' (JS fallback: startHarness always runs with ripgrepPath: null)
     const search = await h.call('vault_search', { query: 'ZEBRA-42' });
-    expect((search.structuredContent as { matches: { path: string }[] }).matches).toEqual([
+    expect(flatHits(search)).toEqual([
       { path: 'acceptance/note-b.md', line: 5, text: 'See ZEBRA-42 for details.' },
     ]);
 

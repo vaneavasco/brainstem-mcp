@@ -19,6 +19,11 @@ export const MAX_TOOL_INPUT_ELEMENTS = 10_000;
 export const MAX_READ_SECTIONS = 10;
 export const MAX_SEARCH_RESULTS = 50;
 export const MAX_RESULT_CHARS = 120_000;
+/** The `anthropic/maxResultSizeChars` a whole-note read declares in `tools/list`: Claude Code
+ *  saves a tool result longer than 50,000 characters to a file unless the tool declares this key
+ *  (ceiling 500,000). A read is cut at 120,000 characters of text, which serialises to about
+ *  155,000 with frontmatter and JSON escapes. */
+export const DOCUMENT_RESULT_SIZE_HINT_CHARS = 200_000;
 /**
  * What the strictest client seen accepts in one tool result. Measured, not guessed: a client with
  * a token limit on tool results took results of about 51,000 characters and refused (or diverted

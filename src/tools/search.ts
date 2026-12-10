@@ -207,9 +207,8 @@ export function registerSearchTools(server: McpServer, tc: ToolContext): void {
         '[...]/[^...], quantifiers * + ? {m,n}, alternation | and grouping are supported (an ' +
         'unsupported construct is INVALID_INPUT). Narrow first with tags (any/all/none), where ' +
         '(vault_query conditions) and/or glob. ' +
-        `Returns up to ${MAX_SEARCH_RESULTS} matching lines grouped per file in "files" ` +
-        '(prefer this); "matches" is the same hits flat, kept for ' +
-        `compatibility. ${GUIDE_POINTER}`,
+        `Returns up to ${MAX_SEARCH_RESULTS} matching lines grouped per file in "files". ` +
+        GUIDE_POINTER,
       inputSchema: z.strictObject({
         query: z.string().min(1).max(MAX_SEARCH_QUERY_CHARS),
         regex: z
@@ -241,7 +240,6 @@ export function registerSearchTools(server: McpServer, tc: ToolContext): void {
             matches: z.array(z.looseObject({ line: z.number(), text: z.string() })),
           }),
         ),
-        matches: z.array(z.looseObject({ path: z.string(), line: z.number(), text: z.string() })),
         total: z.number(),
         truncated: z.boolean(),
         hint: z.string().optional(),
@@ -301,17 +299,14 @@ export function registerSearchTools(server: McpServer, tc: ToolContext): void {
           }
         }
 
-        // The hits travel twice ("files" groups what "matches" lists flat), so fifty long lines
-        // in long paths outgrow what a client accepts: keep the longest run of hits whose two
-        // renderings fit together beside the rest of the result.
+        // Fifty long lines in long paths can outgrow what a client accepts: keep the longest run
+        // of hits whose grouped rendering (what is sent) fits beside the rest of the result.
         const room = roomBeside(
-          { query, regex: true, files: [], matches: [], total: matches.length, truncated: true },
+          { query, regex: true, files: [], total: matches.length, truncated: true },
           CLIENT_SAFE_RESULT_CHARS,
         );
-        const weight = (count: number) => {
-          const kept = matches.slice(0, count);
-          return JSON.stringify(kept).length + JSON.stringify(groupByFile(kept)).length;
-        };
+        const weight = (count: number) =>
+          JSON.stringify(groupByFile(matches.slice(0, count))).length;
         let fit = matches.length;
         if (weight(fit) > room) {
           let low = 0;
@@ -330,7 +325,6 @@ export function registerSearchTools(server: McpServer, tc: ToolContext): void {
           query,
           regex: regex === true,
           files: groupByFile(matches),
-          matches,
           total: matches.length,
           truncated,
           ...(matches.length === 0
