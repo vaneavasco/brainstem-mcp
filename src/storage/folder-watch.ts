@@ -96,6 +96,12 @@ interface Folder {
   /** True while this folder's last listing failed or could not be confirmed: what is recorded
    *  for it may be out of date (for a new folder: nothing is recorded yet). Both modes. */
   unconfirmed: boolean;
+  /** A listing of this folder has been confirmed at least once (for the root: since it was last
+   *  found replaced). Only such a folder, once dropped or replaced, has its parent listed again
+   *  (`relistParent`) or, for the root, the whole tree retried at once: one confirmed listing
+   *  buys at most one, so a folder that can never be listed (a name the system cannot open
+   *  again, a stale cached listing) costs nothing more. */
+  listed: boolean;
   /** Regular files by name; the value is the `size:mtimeMs` stamp in polling mode and, in events
    *  mode, while the folder has no watch (`stamping`); otherwise '' (no stamp recorded). */
   files: Map<string, string>;
@@ -171,7 +177,8 @@ type Confirmation = 'real' | 'handled' | 'unconfirmed';
  * |                           | path ends it                       | directory (else: root      |
  * |                           |                                    | lost); events mode then    |
  * |                           |                                    | lists its parent again (it |
- * |                           |                                    | may be back)               |
+ * |                           |                                    | may be back), once, if it  |
+ * |                           |                                    | had a confirmed listing    |
  * | replaced (other dev:ino)  | every watch closed, the whole tree | dropped, then added again  |
  * |                           | retried at once                    | by its parent's listing    |
  * | unreadable, unconfirmable | `unconfirmed`: what was read is not used, what is known is    |
@@ -475,8 +482,9 @@ export class FolderWatcher {
     } else if (this.live(folder)) {
       this.removeSubtree(folder.rel);
       // It may be back already (a vault folder away for a moment): events mode has no pass that
-      // would list its parent again, so the parent is queued, as for a replaced folder.
-      if (this.pollMs === null) this.relistParent(folder.rel);
+      // would list its parent again, so the parent is queued, as for a replaced folder; only for
+      // a folder that had a confirmed listing (`listed`), so this cannot cycle.
+      if (this.pollMs === null && folder.listed) this.relistParent(folder.rel);
     }
   }
 
@@ -499,16 +507,23 @@ export class FolderWatcher {
     }
   }
 
-  /** The folder at `folder.abs` is not the one its watch was opened on (events mode). */
+  /** The folder at `folder.abs` is not the one its watch was opened on (events mode). A folder
+   *  found replaced during its own first listing is not looked at again at once (`listed`): a
+   *  sub-folder waits for its parent's next event, the root for the retry timer. */
   private replaced(folder: Folder): void {
     if (folder.rel === '') {
-      // Every watch below may be on the old tree as well: the whole tree is retried, at once.
+      // Every watch below may be on the old tree as well: the whole tree is retried.
       this.unwatchAll();
-      this.run(() => this.retryTick());
+      if (folder.listed) {
+        folder.listed = false; // the folder there now has not been listed yet
+        this.run(() => this.retryTick());
+      } else {
+        this.armRetry();
+      }
       return;
     }
     this.removeSubtree(folder.rel);
-    this.relistParent(folder.rel);
+    if (folder.listed) this.relistParent(folder.rel);
   }
 
   /** Queues a listing of the parent of `rel`, a folder just dropped: if a folder is there now,
@@ -611,6 +626,7 @@ export class FolderWatcher {
     if (!this.live(folder) || (await this.confirm(folder)) !== 'real') return null;
     folder.reported.listing = false;
     folder.unconfirmed = false;
+    folder.listed = true;
     if (folder.rel === '') this.rootLost = false; // polling: the pass found the root again
     if (!probes) return { listing, stamps: null };
     const stamps = new Map<string, string | null>();
@@ -706,6 +722,7 @@ export class FolderWatcher {
       failed: this.pollMs === null, // no watch yet
       held: 0,
       unconfirmed: false,
+      listed: false,
       files: new Map(),
       subs: new Set(),
       reported: { listing: false, pass: false, watch: false, resumed: false, entries: new Set() },

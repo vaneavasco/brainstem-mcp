@@ -1145,6 +1145,37 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
   const heldOf = (w: FolderWatcher, rel: string) =>
     (w as unknown as { folders: Map<string, { held: number }> }).folders.get(rel)?.held;
   const codes = (f: Fake) => f.errors.map((e) => (e as NodeJS.ErrnoException).code);
+  /** Whether `whenIdle()` resolves within `ms`: false for a watcher that keeps itself busy. */
+  const idleWithin = (w: FolderWatcher, ms = 2_000) =>
+    Promise.race([
+      w.whenIdle().then(() => true),
+      new Promise<boolean>((r) => setTimeout(() => r(false), ms)),
+    ]);
+  /** Counts `fs.readdir` calls of the vault folder itself until `restore()`. */
+  const countRootListings = () => {
+    let n = 0;
+    const real = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(fs, 'readdir').mockImplementation(((p: unknown, ...rest: unknown[]) => {
+      if (path.resolve(String(p)) === root) n += 1;
+      return real(p, ...rest);
+    }) as never);
+    return { count: () => n, restore: () => spy.mockRestore() };
+  };
+  /** Makes the `bigint` `lstat` of `rel` show a new identity after every watch opened on it (the
+   *  fake counts them): every confirmation after an opening finds "another" folder, which the two
+   *  re-reads agree on. Real stats otherwise. */
+  const identityMovesWithOpens = (f: Fake, rel: string) => {
+    const abs = rel === '' ? root : path.join(root, ...rel.split('/'));
+    const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    return vi.spyOn(fs, 'lstat').mockImplementation((async (p: unknown, ...rest: unknown[]) => {
+      const st = (await real(p, ...rest)) as { ino: unknown };
+      const bigint = (rest[0] as { bigint?: boolean } | undefined)?.bigint === true;
+      if (bigint && path.resolve(String(p)) === abs) {
+        st.ino = (st.ino as bigint) + 1_000_000n * BigInt(1 + (f.opens.get(rel) ?? 0));
+      }
+      return st;
+    }) as never);
+  };
 
   it('a vault folder that goes away is kept, reported once, and picked up again when back', async () => {
     await write('a.md');
@@ -2024,6 +2055,113 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     expect(f.attempts.get('bad') ?? 0).toBe(attempts);
     expect(f.opens.get('bad') ?? 0).toBe(0);
     expect(f.events).toEqual([{ type: 'delete', path: 'bad/b.md' }]);
+  });
+
+  it('a sub-folder whose listing always answers gone costs its parent one listing, then nothing', async () => {
+    await write('top.md');
+    await write('ghost/g.md');
+    const f = start({ retryMs: BY_HAND });
+    await f.watcher.ready;
+    // From now on the listing of `ghost` answers gone, although the parent's listing keeps
+    // showing it as a folder.
+    let rootListings = 0;
+    const real = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(fs, 'readdir').mockImplementation(((p: unknown, ...rest: unknown[]) => {
+      if (path.resolve(String(p)) === root) rootListings += 1;
+      if (path.basename(String(p)) === 'ghost') {
+        return Promise.reject(Object.assign(new Error('not there'), { code: 'ENOENT' }));
+      }
+      return real(p, ...rest);
+    }) as never);
+    try {
+      f.fire('ghost', 'x.md', 'rename');
+      expect(await idleWithin(f.watcher)).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+    // The drop of a folder that had a confirmed listing lists its parent once; the folder that
+    // listing adds again is dropped during its own first listing, which lists nothing more.
+    expect(rootListings).toBe(1);
+    expect(f.events).toEqual([{ type: 'delete', path: 'ghost/g.md' }]);
+    expect(f.errors).toEqual([]);
+    expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 1, failed: 0 });
+    expect(retryTimerOf(f.watcher)).toBeNull();
+  });
+
+  it.skipIf(process.platform !== 'linux')(
+    'a folder named with a byte that is not UTF-8 does not keep its parent listed (Linux)',
+    async () => {
+      // Node decodes the name with U+FFFD, so the path built from it does not exist: its listing
+      // answers gone every time, while the vault folder's listing keeps showing a folder.
+      await fs.mkdir(Buffer.concat([Buffer.from(`${root}${path.sep}`), Buffer.from([0xe9])]));
+      await write('note.md');
+      const roots = countRootListings();
+      try {
+        const f = start({ retryMs: BY_HAND });
+        await f.watcher.ready;
+        expect(await idleWithin(f.watcher)).toBe(true);
+        if (retryTimerOf(f.watcher) !== null) await tick(f.watcher);
+        expect(retryTimerOf(f.watcher)).toBeNull();
+        await write('new.md');
+        f.fire('', 'new.md', 'rename');
+        expect(await idleWithin(f.watcher)).toBe(true);
+        await write('note.md', 'edited, and longer');
+        f.fire('', 'note.md', 'change');
+        expect(await idleWithin(f.watcher)).toBe(true);
+        expect(f.events).toEqual([
+          { type: 'create', path: 'new.md' },
+          { type: 'update', path: 'note.md' },
+        ]);
+        expect(f.errors).toEqual([]);
+        // The scan's listing and the event's: nothing in between, nothing after.
+        expect(roots.count()).toBe(2);
+      } finally {
+        roots.restore();
+      }
+    },
+  );
+
+  it('a sub-folder found replaced again at every look costs its parent one listing, then nothing', async () => {
+    await write('sub/a.md');
+    const f = start({ retryMs: BY_HAND });
+    await f.watcher.ready;
+    const roots = countRootListings();
+    const moving = identityMovesWithOpens(f, 'sub');
+    try {
+      f.fire('', 'sub', 'change');
+      expect(await idleWithin(f.watcher)).toBe(true);
+    } finally {
+      moving.mockRestore();
+      roots.restore();
+    }
+    // Replaced once: dropped and added again by the parent's listing; the folder added again is
+    // "replaced" during its own first listing and dropped, which lists nothing more.
+    expect(roots.count()).toBe(1);
+    expect(f.opens.get('sub')).toBe(2);
+    expect(f.errors).toEqual([]);
+    expect(retryTimerOf(f.watcher)).toBeNull();
+  });
+
+  it('a vault folder found replaced again at every look is retried by the timer, not at once', async () => {
+    await write('a.md');
+    const f = start({ retryMs: BY_HAND });
+    await f.watcher.ready;
+    const roots = countRootListings();
+    const moving = identityMovesWithOpens(f, '');
+    try {
+      f.fire('', 'a.md', 'change');
+      expect(await idleWithin(f.watcher)).toBe(true);
+      // Replaced: the whole tree went through one retry at once; the folder that retry found was
+      // "replaced" during its own first listing, so the next look waits for the timer.
+      expect(roots.count()).toBe(1);
+      expect(retryTimerOf(f.watcher)).not.toBeNull();
+      await tick(f.watcher);
+      expect(roots.count()).toBe(2);
+      expect(retryTimerOf(f.watcher)).not.toBeNull();
+    } finally {
+      moving.mockRestore();
+      roots.restore();
+    }
   });
 
   it('a sub-folder dropped as gone while it is still there is listed again from its parent', async () => {
