@@ -841,6 +841,61 @@ describe.each(ENGINES)(
         }
       },
     );
+    describe('the remembered listing', () => {
+      it('asks once for 200 reads in one folder', async () => {
+        await fs.writeFile(path.join(root, 'notes', 'a~1.md'), 'x\n');
+        const calls: string[] = [];
+        const vault = await LocalFSAdapter.create(root, {
+          ripgrepPath: engine.ripgrepPath,
+          listNames: listingWithout([], calls),
+        });
+        for (let i = 0; i < 200; i++) await vault.read('notes/a~1.md');
+        expect(calls.length).toBe(1);
+      });
+
+      it('a note created later reads normally', async () => {
+        await fs.writeFile(path.join(root, 'notes', 'a~1.md'), 'x\n');
+        const vault = await LocalFSAdapter.create(root, {
+          ripgrepPath: engine.ripgrepPath,
+          listNames: listingWithout([]),
+        });
+        await vault.read('notes/a~1.md');
+        await vault.write('notes/c~1.md', 'later\n');
+        expect((await vault.read('notes/c~1.md')).body).toContain('later');
+      });
+
+      it('a name missing from the remembered listing is listed again before it is refused', async () => {
+        await fs.writeFile(path.join(root, 'notes', 'a~1.md'), 'x\n');
+        await fs.writeFile(path.join(root, 'notes', 'b~1.md'), 'x\n');
+        const calls: string[] = [];
+        const vault = await LocalFSAdapter.create(root, {
+          ripgrepPath: engine.ripgrepPath,
+          listNames: listingWithout(['b~1.md'], calls),
+        });
+        await vault.read('notes/a~1.md');
+        expect(calls.length).toBe(1);
+        expect(await code(vault.read('notes/b~1.md'))).toBe('INVALID_PATH');
+        expect(calls.length).toBe(2);
+      });
+
+      it('remembers at most 64 folders, dropping the oldest', async () => {
+        for (let i = 0; i < 65; i++) {
+          await fs.mkdir(path.join(root, `d${i}`));
+          await fs.writeFile(path.join(root, `d${i}`, 'x~1.md'), 'x\n');
+        }
+        const calls: string[] = [];
+        const vault = await LocalFSAdapter.create(root, {
+          ripgrepPath: engine.ripgrepPath,
+          listNames: listingWithout([], calls),
+        });
+        for (let i = 0; i < 65; i++) await vault.read(`d${i}/x~1.md`);
+        expect(calls.length).toBe(65);
+        await vault.read('d64/x~1.md');
+        expect(calls.length).toBe(65);
+        await vault.read('d0/x~1.md');
+        expect(calls.length).toBe(66);
+      });
+    });
   },
 );
 

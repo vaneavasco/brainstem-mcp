@@ -122,6 +122,11 @@ async function resolveRipgrepOption(option: string | null | undefined): Promise<
   return resolveOnPath(option, process.env, process.platform);
 }
 
+/** A name as the short-name check compares it: Unicode-normalised and lower-cased. */
+function foldName(name: string): string {
+  return name.normalize('NFC').toLowerCase();
+}
+
 /** Flips every letter's case; `null` when `name` has no letter to flip (nothing to compare). */
 function flipCase(name: string): string | null {
   if (!/[a-zA-Z]/.test(name)) return null;
@@ -329,6 +334,7 @@ export class LocalFSAdapter implements StorageAdapter {
   private readonly realpathNative: (absPath: string) => Promise<string>;
   private readonly identityOf: (absPath: string) => Promise<FileIdentity | null>;
   private readonly listNames: (absDir: string) => Promise<string[]>;
+  private readonly listingMemo = new Map<string, { stamp: number; names: Set<string> }>();
 
   private constructor(
     root: string,
@@ -466,11 +472,10 @@ export class LocalFSAdapter implements StorageAdapter {
         if (isEnoent(error) || (error as NodeJS.ErrnoException).code === 'ENOTDIR') continue;
         throw new VaultError('IO', 'Could not resolve path.');
       }
-      const fold = (n: string) => n.normalize('NFC').toLowerCase();
+      const fold = foldName;
       let listed = false;
       try {
-        const wanted = fold(parts[i] as string); // as typed: stricter than the stripped form
-        listed = (await this.listNames(dir)).some((n) => fold(n) === wanted);
+        listed = await this.isListed(dir, fold(parts[i] as string)); // as typed: stricter
       } catch {
         listed = false;
       }
@@ -478,6 +483,26 @@ export class LocalFSAdapter implements StorageAdapter {
         throw new VaultError('INVALID_PATH', 'Path leads to a location that is not accessible.');
       }
     }
+  }
+
+  /** Whether `wanted` (already folded) is in the listing of `dir`. A folder's folded listing is
+   *  remembered with the folder's `mtimeMs`; a lookup stats the folder and trusts the memory only
+   *  while the time is the same. A name NOT in the remembered set is never refused from memory:
+   *  the folder is read again first, so only a fresh listing says "not listed". A stale entry can
+   *  therefore cost one more read; it cannot refuse a listed name. A name remembered as listed
+   *  stays trusted until the folder's time changes. At most 64 folders are kept, the oldest dropped first. */
+  private async isListed(dir: string, wanted: string): Promise<boolean> {
+    const stamp = (await fs.stat(dir)).mtimeMs;
+    const known = this.listingMemo.get(dir);
+    if (known !== undefined && known.stamp === stamp && known.names.has(wanted)) return true;
+    const names = new Set((await this.listNames(dir)).map(foldName));
+    this.listingMemo.delete(dir);
+    this.listingMemo.set(dir, { stamp, names });
+    if (this.listingMemo.size > 64) {
+      const oldest = this.listingMemo.keys().next().value;
+      if (oldest !== undefined) this.listingMemo.delete(oldest);
+    }
+    return names.has(wanted);
   }
 
   /** The reserved folder under a name no spelling rule can know (a Windows short name seen from
