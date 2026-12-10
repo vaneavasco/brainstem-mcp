@@ -83,10 +83,11 @@ interface Folder {
    *  folder that is not there as a directory when its watch is due sets it. The retry timer
    *  opens a watch for it. Always false in polling mode. */
   failed: boolean;
-  /** Events mode, during a watch-failure episode (`watchKey` is in `failing`): on how many
-   *  consecutive retry ticks the watch opened again has been found alive. The first such tick
-   *  reports the resume (once per episode: `resumedKey`); `settleTicks` of them end the episode.
-   *  A break sets it back to 0. */
+  /** Events mode, during a watch-failure episode (`watchKey` is in `failing`): on how many retry
+   *  ticks the watch has been found alive since it was last opened. Only an opening or a break
+   *  sets it back to 0; a tick that lists the folder (an unconfirmed one) neither counts nor
+   *  resets it. The first counted tick reports the resume (once per episode: `resumedKey`);
+   *  `settleTicks` of them end the episode. */
   held: number;
   /** True while this folder's last listing failed or could not be confirmed: what is recorded
    *  for it may be out of date (for a new folder: nothing is recorded yet). Both modes. */
@@ -207,8 +208,9 @@ export class FolderWatcher {
   private active = 0;
   private flushTimer: NodeJS.Timeout | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
-  /** Events mode: armed while a folder is `failed` or `unconfirmed` or the root is lost. Not
-   *  counted by `whenIdle()`; a running tick is (it is a job on the chain). */
+  /** Events mode: armed while the root is lost or a folder is `failed`, `unconfirmed` or in an
+   *  open watch-failure episode (`due()`). Not counted by `whenIdle()`; a running tick is (it is a
+   *  job on the chain). */
   private retryTimer: NodeJS.Timeout | null = null;
   /** True while the vault folder itself is gone: nothing is emitted or forgotten, every folder
    *  counts in `failed`, flushes are skipped; the retry timer (polling: the next pass) looks for
@@ -1017,6 +1019,7 @@ export class FolderWatcher {
           }
           continue;
         }
+        const listingFailed = folder.unconfirmed;
         await this.watchFolder(folder);
         if (!this.live(folder)) continue;
         let confirmed: boolean;
@@ -1036,8 +1039,10 @@ export class FolderWatcher {
         if (wasLost && folder.rel === '') {
           resumed += 1; // the vault folder found again; within an episode this is its resume
           if (episode) this.failing.add(resumedKey(''));
-        } else if (watched && !episode) {
-          resumed += 1; // within an episode a watch opened again counts from the next tick on
+        } else if (listingFailed || (watched && !episode)) {
+          // A failed listing had its own report, so its recovery counts whatever the episode;
+          // within an episode a watch opened again counts from the next tick on.
+          resumed += 1;
         }
       }
       if (resumed > 0 && !this.rootLost) {

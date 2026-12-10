@@ -1522,30 +1522,80 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     await waitFor(() => retryTimerOf(f.watcher) === null);
   });
 
-  it('a watch that breaks a little after each retry period is one episode: one report each way', async () => {
+  it('a watch that breaks after each tick that saw it alive is one episode: one report each way', async () => {
     await write('share/a.md');
-    // Breaks 1.6 retry periods after every opening: it is found alive once, then breaks.
-    const breaking = new Map([['share', 32]]);
-    const f = start({ retryMs: 20, settleTicks: 3 }, [], breaking);
+    const f = start({ retryMs: 10, settleTicks: 3 });
     await f.watcher.ready;
     const code = (e: unknown) => (e as NodeJS.ErrnoException).code;
     const count = (c: string) => f.errors.filter((e) => code(e) === c).length;
-    await waitFor(() => (f.opens.get('share') ?? 0) >= 12, 10_000); // over 20 periods
+    // What the watcher did decides when it breaks, not the clock: each opening is broken once a
+    // tick has found it alive (the counter the episode keeps).
+    const heldOf = () =>
+      (f.watcher as unknown as { folders: Map<string, { held: number }> }).folders.get('share')
+        ?.held ?? 0;
+    const breakIt = () =>
+      f.handleErrors.get('share')?.(Object.assign(new Error('watch broke'), { code: 'EBROKE' }));
+    breakIt();
+    for (let opening = 2; opening <= 21; opening++) {
+      await waitFor(() => f.opens.get('share') === opening && heldOf() >= 1);
+      breakIt();
+    }
     await f.watcher.whenIdle();
     expect(count('EBROKE')).toBe(1);
     expect(f.errors.filter(isResumed)).toHaveLength(1);
     expect(f.errors).toHaveLength(2);
-    // The watch stops breaking: after `settleTicks` ticks alive the episode ends.
-    breaking.clear();
+    // It stops breaking: after `settleTicks` ticks alive the episode ends and the timer stops.
     await waitFor(() => retryTimerOf(f.watcher) === null && f.watcher.stats().failed === 0);
     await f.watcher.whenIdle();
-    expect(retryTimerOf(f.watcher)).toBeNull();
     expect(f.errors).toHaveLength(2);
     // A break after the episode ended is a new episode, reported again.
-    f.handleErrors.get('share')?.(Object.assign(new Error('watch broke'), { code: 'EBROKE' }));
+    breakIt();
     await f.watcher.whenIdle();
     expect(count('EBROKE')).toBe(2);
   }, 20_000);
+
+  it('a listing that fails inside an open episode gets its own recovery report', async () => {
+    await write('K/a.md');
+    const f = start({ retryMs: 10 });
+    await f.watcher.ready;
+    const heldOf = () =>
+      (f.watcher as unknown as { folders: Map<string, { held: number }> }).folders.get('K')?.held ??
+      0;
+    // An episode whose resume has been reported, with the watch alive.
+    f.handleErrors.get('K')?.(Object.assign(new Error('watch broke'), { code: 'EBROKE' }));
+    await waitFor(() => f.errors.some(isResumed) && heldOf() >= 1);
+    await f.watcher.whenIdle();
+    expect(f.errors).toHaveLength(2);
+    let failures = 1;
+    const real = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(fs, 'readdir').mockImplementation(((p: string, ...rest: unknown[]) => {
+      if (path.basename(String(p)) === 'K' && failures > 0) {
+        failures -= 1;
+        return Promise.reject(Object.assign(new Error('i/o error'), { code: 'EIO' }));
+      }
+      return real(p, ...rest);
+    }) as never);
+    try {
+      await write('K/new.md');
+      f.fire('K', 'new.md');
+      // The failed listing is reported; the tick that lists K again reports its recovery.
+      await waitFor(() => f.errors.filter(isResumed).length === 2);
+      await f.watcher.whenIdle();
+      expect(f.errors.map((e) => (e as NodeJS.ErrnoException).code)).toEqual([
+        'EBROKE',
+        WATCH_RESUMED_CODE,
+        'EIO',
+        WATCH_RESUMED_CODE,
+      ]);
+      expect(f.events).toEqual([{ type: 'create', path: 'K/new.md' }]);
+      // Later alive ticks add nothing, and the episode ends.
+      await waitFor(() => retryTimerOf(f.watcher) === null);
+      await f.watcher.whenIdle();
+      expect(f.errors).toHaveLength(4);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 
   it('a subfolder replaced twice during the identity check is handled as replaced', async () => {
     await write('sub/old.md');

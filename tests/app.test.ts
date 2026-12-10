@@ -150,7 +150,7 @@ describe('/mcp with a 2026-07-28 (modern) client', () => {
       expect(body.index.overBudget).toBe(false);
       expect(() => new Date(body.index.builtAt).toISOString()).not.toThrow();
       // null only because the stub watcher above holds back the pass that follows the watcher's
-      // first scan; a real server shows a date soon after boot (see the polling test below)
+      // first scan; a real server shows a date soon after boot (see the polling test above)
       expect(body.index.reconciledAt).toBeNull();
     } finally {
       await client.close();
