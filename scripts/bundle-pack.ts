@@ -9,8 +9,8 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { unzipSync } from 'fflate';
+import { isMainModule } from '../src/is-main.ts';
 import { bundleBuild } from './bundle-build.ts';
 import {
   collectThirdPartyLicenses,
@@ -211,8 +211,7 @@ export async function bundlePack(): Promise<BundlePackResult> {
   return { version, versionedPath, fixedPath, sumsPath };
 }
 
-const isMain =
-  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+const isMain = isMainModule(import.meta.url);
 
 if (isMain) {
   const pkg = JSON.parse(

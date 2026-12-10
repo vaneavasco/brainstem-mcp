@@ -59,6 +59,8 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 
 ### Fixed
 
+- The server (and the CLI and the build scripts) started through a path that contains a symlinked
+  folder did nothing and said nothing; it now starts.
 - ripgrep is now spawned by absolute path, never by a bare command name (on Windows a bare name is
   looked up in the child's working directory, the vault, before `PATH`).
 - No console window flashes on Windows when ripgrep runs (`windowsHide`).

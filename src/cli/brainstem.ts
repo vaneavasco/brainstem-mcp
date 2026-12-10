@@ -3,9 +3,9 @@ import { randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { confirm, input, select } from '@inquirer/prompts';
 import { Command, Option } from 'commander';
+import { isMainModule } from '../is-main.ts';
 import { runStdioServer } from '../stdio-main.ts';
 import { RESERVED_DIR } from '../storage/path-policy.ts';
 import { locateRipgrep } from '../storage/ripgrep-locate.ts';
@@ -566,7 +566,7 @@ export function buildProgram(
   return program;
 }
 
-const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+const isMain = isMainModule(import.meta.url);
 if (isMain) {
   const program = buildProgram();
   if (process.argv.length <= 2) {

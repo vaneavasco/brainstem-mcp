@@ -9,9 +9,9 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/client';
 import { InMemoryTransport, McpServer } from '@modelcontextprotocol/server';
+import { isMainModule } from '../src/is-main.ts';
 import { VAULT_PROMPTS, type VaultPrompt } from '../src/mcp/prompts.ts';
 import { registerVaultTools } from '../src/tools/register.ts';
 import { createLocalRuntime, type VaultRuntime } from '../src/vault/runtime.ts';
@@ -203,8 +203,7 @@ export async function writeIcon(outPath: string): Promise<void> {
   await fs.writeFile(outPath, renderIconPng(512));
 }
 
-const isMain =
-  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+const isMain = isMainModule(import.meta.url);
 
 if (isMain) {
   const manifestPath = path.join(repoRoot, 'bundle', 'manifest.json');

@@ -2,10 +2,10 @@ import { promises as fs, constants as fsConstants } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
-import { pathToFileURL } from 'node:url';
 import { StdioServerTransport, serveStdio } from '@modelcontextprotocol/server/stdio';
 import { type VaultPathContext, validateVaultPath } from './cli/vault-path.ts';
 import { ConfigError, loadVaultConfig } from './config.ts';
+import { isMainModule } from './is-main.ts';
 import { createLogger, type Logger } from './logger.ts';
 import { createVaultServer } from './mcp/factory.ts';
 import {
@@ -548,8 +548,7 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
   );
 }
 
-const isMain =
-  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+const isMain = isMainModule(import.meta.url);
 
 if (isMain) {
   let vaultOverride: string | undefined;

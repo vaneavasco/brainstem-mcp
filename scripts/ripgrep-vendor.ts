@@ -17,8 +17,8 @@
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { gunzipSync, unzipSync } from 'fflate';
+import { isMainModule } from '../src/is-main.ts';
 
 export const RIPGREP_VERSION = '16.0.0';
 
@@ -223,8 +223,7 @@ export async function vendorRipgrep(opts: VendorRipgrepOptions): Promise<Vendore
   return results;
 }
 
-const isMain =
-  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+const isMain = isMainModule(import.meta.url);
 
 if (isMain) {
   const vendorDir = path.join(repoRoot, 'vendor', 'ripgrep');

@@ -13,8 +13,8 @@
  */
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
+import { isMainModule } from '../src/is-main.ts';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 
@@ -141,8 +141,7 @@ export async function bundleBuild(): Promise<{
   return { version: pkg.version, outfile, packageDirs, embeddedPackages };
 }
 
-const isMain =
-  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+const isMain = isMainModule(import.meta.url);
 
 if (isMain) {
   const started = Date.now();
