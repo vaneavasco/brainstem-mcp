@@ -644,3 +644,174 @@ describe.each(ENGINES)(
     });
   },
 );
+
+describe.each(ENGINES)(
+  'a name that opens an entry but is not in its folder listing ($name engine)',
+  (engine) => {
+    let root: string;
+    const exists = (p: string) =>
+      fs.lstat(path.join(root, p)).then(
+        () => true,
+        () => false,
+      );
+    /** The real listing, minus the names in `hide` (what a disk that keeps short names shows). */
+    const listingWithout =
+      (hide: string[], calls: string[] = []) =>
+      async (absDir: string) => {
+        calls.push(absDir);
+        return (await fs.readdir(absDir)).filter((n) => !hide.includes(n));
+      };
+
+    beforeEach(async () => {
+      root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-listing-')));
+      await fs.mkdir(path.join(root, 'notes'));
+      await fs.writeFile(path.join(root, 'notes', 'a.md'), 'ordinary needle\n');
+      await fs.mkdir(path.join(root, 'LONGFO~1'));
+      await fs.writeFile(path.join(root, 'LONGFO~1', 'x.md'), 'folder needle\n');
+    });
+
+    afterEach(async () => {
+      await fs.rm(root, { recursive: true, force: true });
+    });
+
+    it('refuses a short-name component the listing hides, for every operation', async () => {
+      const vault = await LocalFSAdapter.create(root, {
+        ripgrepPath: engine.ripgrepPath,
+        listNames: listingWithout(['LONGFO~1']),
+      });
+      expect(await code(vault.read('LONGFO~1/x.md'))).toBe('INVALID_PATH');
+      expect(await code(vault.write('LONGFO~1/new.md', 'x\n'))).toBe('INVALID_PATH');
+      expect(await code(vault.list('LONGFO~1'))).toBe('INVALID_PATH');
+      expect(await code(vault.search('needle', { pathPrefix: 'LONGFO~1' }))).toBe('INVALID_PATH');
+      expect(await exists('LONGFO~1/new.md')).toBe(false);
+    });
+
+    it('refuses a hidden last component too (the file itself)', async () => {
+      await fs.writeFile(path.join(root, 'notes', 'SECRET~1.MD'), 'secret\n');
+      const vault = await LocalFSAdapter.create(root, {
+        ripgrepPath: engine.ripgrepPath,
+        listNames: listingWithout(['SECRET~1.MD']),
+      });
+      expect(await code(vault.read('notes/SECRET~1.MD'))).toBe('INVALID_PATH');
+      expect(await code(vault.exists('notes/SECRET~1.MD'))).toBe('INVALID_PATH');
+    });
+
+    it('a real name that merely looks like a short name works when it is listed', async () => {
+      const vault = await LocalFSAdapter.create(root, { ripgrepPath: engine.ripgrepPath });
+      expect((await vault.read('LONGFO~1/x.md')).body).toContain('folder needle');
+      await vault.write('LONGFO~1/new.md', 'x\n');
+      expect(await exists('LONGFO~1/new.md')).toBe(true);
+      expect((await vault.list('LONGFO~1')).map((e) => e.path)).toContain('LONGFO~1/x.md');
+      expect((await vault.search('needle', { pathPrefix: 'LONGFO~1' })).length).toBeGreaterThan(0);
+    });
+
+    it('ordinary names with a tilde write, read, list, search, move and delete', async () => {
+      const vault = await LocalFSAdapter.create(root, { ripgrepPath: engine.ripgrepPath });
+      await vault.write('back~up/notes~2.md', 'tilde needle\n');
+      await vault.write('a~1.md', 'one needle\n');
+      await vault.write('x~y/long name with ~1 in it.md', 'long needle\n');
+      expect((await vault.read('back~up/notes~2.md')).body).toContain('tilde needle');
+      expect((await vault.read('a~1.md')).body).toContain('one needle');
+      expect((await vault.read('x~y/long name with ~1 in it.md')).body).toContain('long needle');
+      expect((await vault.list('back~up')).map((e) => e.path)).toEqual(['back~up/notes~2.md']);
+      expect((await vault.search('needle', { pathPrefix: 'x~y' })).length).toBe(1);
+      await vault.move('a~1.md', 'back~up/a~1.md');
+      expect(await exists('back~up/a~1.md')).toBe(true);
+      await vault.softDelete('back~up/notes~2.md', true);
+      expect(await exists('.trash/back~up/notes~2.md')).toBe(true);
+    });
+
+    it('a listing that fails refuses an existing short-name component, and only that', async () => {
+      const failing = path.join(root, 'notes');
+      await fs.writeFile(path.join(root, 'notes', 'b~1.md'), 'tilde\n');
+      const vault = await LocalFSAdapter.create(root, {
+        ripgrepPath: engine.ripgrepPath,
+        listNames: async (absDir) => {
+          if (absDir === failing) throw new Error('listing failed');
+          return fs.readdir(absDir);
+        },
+      });
+      expect(await code(vault.read('notes/b~1.md'))).toBe('INVALID_PATH');
+      expect((await vault.read('notes/a.md')).body).toContain('ordinary needle');
+      // A component that does not exist is no alias, whatever the listing does.
+      await vault.write('notes/new~1.md', 'x\n');
+    });
+
+    it('never asks for a listing when no component has a tilde and a digit', async () => {
+      const calls: string[] = [];
+      const vault = await LocalFSAdapter.create(root, {
+        ripgrepPath: engine.ripgrepPath,
+        listNames: listingWithout([], calls),
+      });
+      await vault.read('notes/a.md');
+      await vault.write('notes/b~x.md', 'x\n');
+      await vault.list('notes');
+      await vault.search('needle', { pathPrefix: 'notes' });
+      expect(calls).toEqual([]);
+    });
+  },
+);
+
+describe.skipIf(process.platform !== 'win32')(
+  'Windows short names of hidden and long names',
+  () => {
+    let root: string;
+
+    beforeEach(async () => {
+      root = await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-shortname-'));
+      await fs.mkdir(path.join(root, '.obsidian'));
+      await fs.writeFile(path.join(root, '.obsidian', 'app.json'), '{"needle":true}\n');
+      await fs.mkdir(path.join(root, 'notes'));
+      await fs.writeFile(path.join(root, 'notes', '.secret.md'), 'hidden needle\n');
+      await fs.mkdir(path.join(root, 'Long Folder Name'));
+      await fs.writeFile(path.join(root, 'Long Folder Name', 'x.md'), 'long needle\n');
+    });
+
+    afterEach(async () => {
+      await fs.rm(root, { recursive: true, force: true });
+    });
+
+    /** The alias, or a skip (a failure on CI: a volume without short names proves nothing there). */
+    function needed(alias: string | null, ctx: { skip: (note?: string) => never }): string {
+      if (alias === null) {
+        if (process.env.CI) throw new Error('this volume keeps no 8.3 short names');
+        ctx.skip('this volume keeps no 8.3 short names, so there is no alias');
+      }
+      return alias as string;
+    }
+
+    it('a hidden folder typed by its short name is refused', async (ctx) => {
+      const a = needed(await findAlias(root, '.obsidian', 'OBSIDI'), ctx);
+      const vault = await LocalFSAdapter.create(root, { ripgrepPath: null });
+      expect(await code(vault.read(`${a}/app.json`))).toBe('INVALID_PATH');
+      expect(await code(vault.write(`${a}/new.json`, '{}\n'))).toBe('INVALID_PATH');
+      expect(await code(vault.list(a))).toBe('INVALID_PATH');
+      expect(await fs.readdir(path.join(root, '.obsidian'))).toEqual(['app.json']);
+    });
+
+    it('a hidden file typed by its short name is refused and not reported', async (ctx) => {
+      const real = await fs.stat(path.join(root, 'notes', '.secret.md'), { bigint: true });
+      let alias: string | null = null;
+      for (let n = 1; n <= 9 && alias === null; n++) {
+        const candidate = `SECRET~${n}.MD`;
+        try {
+          const st = await fs.stat(path.join(root, 'notes', candidate), { bigint: true });
+          if (st.dev === real.dev && st.ino === real.ino) alias = candidate;
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+        }
+      }
+      const a = needed(alias, ctx);
+      const vault = await LocalFSAdapter.create(root, { ripgrepPath: null });
+      expect(await code(vault.read(`notes/${a}`))).toBe('INVALID_PATH');
+      expect(await code(vault.exists(`notes/${a}`))).toBe('INVALID_PATH');
+    });
+
+    it('the short name of an ordinary long folder is refused; its real name works', async (ctx) => {
+      const a = needed(await findAlias(root, 'Long Folder Name', 'LONGFO'), ctx);
+      const vault = await LocalFSAdapter.create(root, { ripgrepPath: null });
+      expect(await code(vault.read(`${a}/x.md`))).toBe('INVALID_PATH');
+      expect((await vault.read('Long Folder Name/x.md')).body).toContain('long needle');
+    });
+  },
+);

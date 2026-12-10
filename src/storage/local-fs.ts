@@ -88,6 +88,9 @@ export interface LocalFSOptions {
   /** Replaces the stat that learns a folder's identity (device + file number) for the check that
    *  recognises the reserved folder under another name. `null` means no identity. For tests only. */
   identityOf?: (absPath: string) => Promise<FileIdentity | null>;
+  /** Replaces the folder listing (`fs.readdir`) the short-name check compares a typed component
+   *  against. For tests only: it lets a disk that hides short names from its listings be faked. */
+  listNames?: (absDir: string) => Promise<string[]>;
 }
 
 /** What makes two paths the same folder on disk. */
@@ -325,6 +328,7 @@ export class LocalFSAdapter implements StorageAdapter {
   private readonly maxBinaryBytes: number;
   private readonly realpathNative: (absPath: string) => Promise<string>;
   private readonly identityOf: (absPath: string) => Promise<FileIdentity | null>;
+  private readonly listNames: (absDir: string) => Promise<string[]>;
 
   private constructor(
     root: string,
@@ -334,6 +338,7 @@ export class LocalFSAdapter implements StorageAdapter {
     caseInsensitive: boolean,
     realpathNative: (absPath: string) => Promise<string>,
     identityOf: (absPath: string) => Promise<FileIdentity | null>,
+    listNames: (absDir: string) => Promise<string[]>,
   ) {
     this.root = root;
     this.rg = rg;
@@ -342,6 +347,7 @@ export class LocalFSAdapter implements StorageAdapter {
     this.caseInsensitive = caseInsensitive;
     this.realpathNative = realpathNative;
     this.identityOf = identityOf;
+    this.listNames = listNames;
   }
 
   static async create(rootDir: string, opts: LocalFSOptions = {}): Promise<LocalFSAdapter> {
@@ -357,6 +363,7 @@ export class LocalFSAdapter implements StorageAdapter {
       caseInsensitive,
       opts.realpathNative ?? defaultRealpathNative,
       opts.identityOf ?? defaultIdentityOf,
+      opts.listNames ?? ((absDir) => fs.readdir(absDir)),
     );
   }
 
@@ -388,6 +395,7 @@ export class LocalFSAdapter implements StorageAdapter {
     absPath: string,
     opts: { allowTrash?: boolean } = {},
   ): Promise<void> {
+    await this.assertNoUnlistedAlias(absPath);
     let probe = absPath;
     // realpath OPENS what it resolves on macOS: on a FIFO it never returns (measured: the suite
     // hung there for hours, on the very test that guards reads against FIFOs — a guard that runs
@@ -430,6 +438,37 @@ export class LocalFSAdapter implements StorageAdapter {
         if (parent === probe) throw new VaultError('IO', 'Could not resolve vault root.');
         tail.unshift(path.basename(probe));
         probe = parent;
+      }
+    }
+  }
+
+  /** A short name (Windows 8.3, `NAME~1`) opens an entry but is not in its folder's listing, which
+   *  shows only the long name. A component of the typed path that has the shape, exists, and is
+   *  not listed is such an alias and is refused, the last component included. Only `lstat` is
+   *  used on the entry (no open: a FIFO or an online-only file is not touched). A listing that
+   *  fails is not a pass: the entry exists, so what it is called cannot be verified, and the
+   *  safe reading is "not listed". Paths without a `~digit` component cost nothing. */
+  private async assertNoUnlistedAlias(absPath: string): Promise<void> {
+    const parts = this.rel(absPath).split('/');
+    for (let i = 0; i < parts.length; i++) {
+      const name = parts[i] as string;
+      if (name.length > 12 || !/~\d/.test(name)) continue;
+      const dir = path.join(this.root, ...parts.slice(0, i));
+      try {
+        await fs.lstat(path.join(dir, name));
+      } catch {
+        continue; // does not exist (or cannot be seen): not an alias
+      }
+      const fold = (n: string) => n.normalize('NFC').toLowerCase();
+      let listed = false;
+      try {
+        const wanted = fold(name);
+        listed = (await this.listNames(dir)).some((n) => fold(n) === wanted);
+      } catch {
+        listed = false;
+      }
+      if (!listed) {
+        throw new VaultError('INVALID_PATH', 'Path leads to a location that is not accessible.');
       }
     }
   }
