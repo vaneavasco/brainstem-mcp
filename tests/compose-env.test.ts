@@ -35,14 +35,23 @@ describe('compose.yaml passes every documented setting to the app', () => {
   });
 });
 
+/** The app service's published `ports:` entries, for either line ending (a Windows checkout has CRLF). */
+function appPorts(compose: string): string[] {
+  const app = compose.slice(compose.indexOf('  app:'), compose.indexOf('  tunnel:'));
+  const block = app.match(/^\s+ports:[ \t]*\r?\n((?:[ \t]+- .*\r?\n)+)/m)?.[1] ?? '';
+  return [...block.matchAll(/-\s+"([^"]*)"/g)].map((m) => m[1] as string);
+}
+
 describe('the published port', () => {
   it('is published on the loopback interface unless BIND_ADDRESS says otherwise', () => {
     const compose = readFileSync('compose.yaml', 'utf8');
-    const app = compose.slice(compose.indexOf('  app:'), compose.indexOf('  tunnel:'));
-    const ports = [...app.matchAll(/^\s+ports:\s*\n((?:\s+- .*\n)+)/gm)][0]?.[1] ?? '';
-    const entries = [...ports.matchAll(/-\s+"([^"]*)"/g)].map((m) => m[1]);
+    const lf = compose.replace(/\r\n/g, '\n');
+    const crlf = lf.replace(/\n/g, '\r\n');
     // biome-ignore lint/suspicious/noTemplateCurlyInString: the literal Compose interpolation text
-    expect(entries).toEqual(['${BIND_ADDRESS:-127.0.0.1}:${PORT:-3000}:3000']);
+    const expected = ['${BIND_ADDRESS:-127.0.0.1}:${PORT:-3000}:3000'];
+    expect(appPorts(compose)).toEqual(expected);
+    expect(appPorts(lf)).toEqual(expected);
+    expect(appPorts(crlf)).toEqual(expected);
   });
 
   it('documents BIND_ADDRESS in .env.example', () => {
