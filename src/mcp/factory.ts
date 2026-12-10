@@ -156,6 +156,7 @@ export async function createVaultServer(
     () =>
       tracked({ runtime }, async (): Promise<CallToolResult> => {
         const indexState = runtime.indexState();
+        const watchStats = runtime.adapter.watchStats?.(); // once: a stats read lists nothing, but two reads can differ
         const out = {
           server: SERVER_INFO.name,
           version: SERVER_INFO.version,
@@ -172,7 +173,7 @@ export async function createVaultServer(
             indexed: indexState.done,
             total: indexState.total,
             ...(indexState.unreadable ? { unreadable: indexState.unreadable } : {}),
-            ...(runtime.adapter.watchStats?.() ? { watch: runtime.adapter.watchStats() } : {}),
+            ...(watchStats ? { watch: watchStats } : {}),
             ...(runtime.indexCacheStats() ? { cache: runtime.indexCacheStats() } : {}),
           },
           readOnly,

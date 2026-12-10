@@ -241,6 +241,40 @@ describe('brainstem_ping and the vault watcher', () => {
     expect(typeof watch?.failed).toBe('number');
   });
 
+  it('omits index.watch when the adapter has no watcher, and asks for the stats once per ping', async () => {
+    let asked = 0;
+    h = await startHarness(undefined, null, await seededRoot(), {
+      createAdapter: async (...args) => {
+        const adapter = await LocalFSAdapter.create(...args);
+        adapter.watchStats = () => {
+          asked += 1;
+          return null;
+        };
+        return adapter;
+      },
+    });
+    asked = 0;
+    expect(watchOf(await h.call('brainstem_ping'))).toBeUndefined();
+    expect(asked).toBe(1);
+  });
+
+  it('asks the adapter for the watch stats once per ping when there are some', async () => {
+    let asked = 0;
+    h = await startHarness(undefined, null, await seededRoot(), {
+      createAdapter: async (...args) => {
+        const adapter = await LocalFSAdapter.create(...args);
+        adapter.watchStats = () => {
+          asked += 1;
+          return { mode: 'events', folders: 1, failed: 0 };
+        };
+        return adapter;
+      },
+    });
+    asked = 0;
+    expect(watchOf(await h.call('brainstem_ping'))?.folders).toBe(1);
+    expect(asked).toBe(1);
+  });
+
   it('reports polling when a poll interval is set', async () => {
     h = await startHarness(undefined, null, await seededRoot(), { watchPollMs: 200 });
     expect(watchOf(await h.call('brainstem_ping'))?.mode).toBe('polling');
