@@ -238,6 +238,10 @@ export class FolderWatcher {
   private tail: Promise<void> = Promise.resolve();
   private active = 0;
   private flushTimer: NodeJS.Timeout | null = null;
+  /** A flush job is queued or running. The flush timer is not armed meanwhile: events queue up,
+   *  and `run`'s end arms it again, so at most one flush job is ever on the chain, however long
+   *  a listing takes. */
+  private flushing = false;
   private pollTimer: NodeJS.Timeout | null = null;
   /** Events mode: armed while the root is lost or a folder is `failed`, `unconfirmed` or in an
    *  open watch-failure episode (`due()`). Not counted by `whenIdle()`; a running tick is (it is a
@@ -940,12 +944,19 @@ export class FolderWatcher {
   }
 
   private armFlush(): void {
-    if (this.closed || this.flushTimer || this.queue.size === 0) return;
+    if (this.closed || this.flushTimer || this.flushing || this.queue.size === 0) return;
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
       const batch = [...this.queue].sort(([a], [b]) => (a < b ? -1 : 1));
       this.queue.clear();
-      this.run(() => this.flush(batch));
+      this.flushing = true;
+      this.run(async () => {
+        try {
+          await this.flush(batch);
+        } finally {
+          this.flushing = false;
+        }
+      });
     }, this.coalesceMs);
     this.flushTimer.unref();
   }

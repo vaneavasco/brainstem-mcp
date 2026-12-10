@@ -1001,6 +1001,53 @@ describe('FolderWatcher (events, fake watches)', () => {
     }
   });
 
+  it('a burst of rename events during a slow listing waits for it: one flush job at a time', async () => {
+    for (let i = 0; i <= 9; i++) await write(`n${i}.md`, 'one');
+    const f = start({ retryMs: 3_600_000 });
+    await f.watcher.ready;
+    const flushTimerOf = (w: FolderWatcher) => (w as unknown as { flushTimer: unknown }).flushTimer;
+    // The first listing of the vault folder is held open until the burst is over.
+    let rootListings = 0;
+    let release: () => void = () => {};
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    let reached: () => void = () => {};
+    const isHeld = new Promise<void>((r) => {
+      reached = r;
+    });
+    const real = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(fs, 'readdir').mockImplementation(((p: unknown, ...rest: unknown[]) => {
+      if (path.resolve(String(p)) !== root) return real(p, ...rest);
+      rootListings += 1;
+      if (rootListings > 1) return real(p, ...rest);
+      reached();
+      return held.then(() => real(p, ...rest));
+    }) as never);
+    try {
+      // Atomic saves: each note rewritten, one rename-type event naming it.
+      await write('n0.md', 'two');
+      f.fire('', 'n0.md', 'rename');
+      await isHeld;
+      for (let i = 1; i <= 9; i++) {
+        await write(`n${i}.md`, 'two');
+        f.fire('', `n${i}.md`, 'rename');
+        // Queued, but no second flush is set up while the first one runs.
+        expect(flushTimerOf(f.watcher)).toBeNull();
+      }
+      release();
+      await f.watcher.whenIdle();
+    } finally {
+      release();
+      spy.mockRestore();
+    }
+    // The held listing, then one for everything queued meanwhile.
+    expect(rootListings).toBe(2);
+    expect(sorted(f.events)).toEqual(
+      Array.from({ length: 10 }, (_, i) => `update n${i}.md`).sort((a, b) => a.localeCompare(b)),
+    );
+  });
+
   it('an event that arrives while a flush is running is handled by the next flush', async () => {
     await write('a.md');
     await write('b.md');
