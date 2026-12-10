@@ -430,6 +430,8 @@ export class LocalFSAdapter implements StorageAdapter {
           throw new VaultError('INVALID_PATH', 'Path leads to a location that is not accessible.');
         }
         await this.assertNotReservedByIdentity(resolved);
+        // The same rule on where the path really leads: a link whose target is a short name.
+        if (resolved !== absPath) await this.assertNoUnlistedAlias(resolved);
         return;
       } catch (error) {
         if (error instanceof VaultError) throw error;
@@ -451,18 +453,23 @@ export class LocalFSAdapter implements StorageAdapter {
   private async assertNoUnlistedAlias(absPath: string): Promise<void> {
     const parts = this.rel(absPath).split('/');
     for (let i = 0; i < parts.length; i++) {
-      const name = parts[i] as string;
+      // A host that strips trailing dots and spaces opens `NAME~1.....` as `NAME~1`, so the
+      // shape is judged without them.
+      const name = (parts[i] as string).replace(/[. ]+$/, '');
       if (name.length > 12 || !/~\d/.test(name)) continue;
       const dir = path.join(this.root, ...parts.slice(0, i));
       try {
-        await fs.lstat(path.join(dir, name));
-      } catch {
-        continue; // does not exist (or cannot be seen): not an alias
+        await fs.lstat(path.join(dir, parts[i] as string));
+      } catch (error) {
+        // Only "there is nothing of that name" means "not an alias". An entry that cannot be
+        // examined (no permission, I/O error) is not a pass.
+        if (isEnoent(error) || (error as NodeJS.ErrnoException).code === 'ENOTDIR') continue;
+        throw new VaultError('IO', 'Could not resolve path.');
       }
       const fold = (n: string) => n.normalize('NFC').toLowerCase();
       let listed = false;
       try {
-        const wanted = fold(name);
+        const wanted = fold(parts[i] as string); // as typed: stricter than the stripped form
         listed = (await this.listNames(dir)).some((n) => fold(n) === wanted);
       } catch {
         listed = false;

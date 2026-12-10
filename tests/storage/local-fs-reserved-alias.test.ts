@@ -751,18 +751,96 @@ describe.each(ENGINES)(
       await vault.write('notes/new~1.md', 'x\n');
     });
 
-    it('never asks for a listing when no component has a tilde and a digit', async () => {
+    it('asks for a listing only for an existing component of the 8.3 shape', async () => {
+      await fs.writeFile(path.join(root, 'notes', 'b~x.md'), 'x\n');
+      await fs.writeFile(path.join(root, 'notes', 'a-long-name-with~1-inside.md'), 'x\n');
+      await fs.writeFile(path.join(root, 'notes', 'a~1.md'), 'x\n');
       const calls: string[] = [];
       const vault = await LocalFSAdapter.create(root, {
         ripgrepPath: engine.ripgrepPath,
         listNames: listingWithout([], calls),
       });
+      await vault.read('notes/b~x.md'); // a tilde but no digit
+      await vault.read('notes/a-long-name-with~1-inside.md'); // longer than 12
       await vault.read('notes/a.md');
-      await vault.write('notes/b~x.md', 'x\n');
       await vault.list('notes');
-      await vault.search('needle', { pathPrefix: 'notes' });
       expect(calls).toEqual([]);
+      await vault.read('notes/a~1.md');
+      expect(calls).toEqual([path.join(root, 'notes')]);
     });
+
+    it('compares names without regard to letter case', async () => {
+      await fs.writeFile(path.join(root, 'notes', 'a~1.md'), 'x\n');
+      const vault = await LocalFSAdapter.create(root, {
+        ripgrepPath: engine.ripgrepPath,
+        listNames: async (absDir) =>
+          (await fs.readdir(absDir)).map((n) => (n === 'a~1.md' ? 'A~1.MD' : n)),
+      });
+      expect((await vault.read('notes/a~1.md')).body).toContain('x');
+    });
+
+    it('refuses a short name followed by dots or spaces that the host would strip', async () => {
+      // Windows cannot create such a name, and there the host strips it anyway.
+      if (process.platform === 'win32') return;
+      await fs.mkdir(path.join(root, 'LONGFO~1.....'));
+      await fs.writeFile(path.join(root, 'LONGFO~1.....', 'y.md'), 'y\n');
+      const vault = await LocalFSAdapter.create(root, {
+        ripgrepPath: engine.ripgrepPath,
+        listNames: listingWithout(['LONGFO~1.....']),
+      });
+      expect(await code(vault.read('LONGFO~1...../y.md'))).toBe('INVALID_PATH');
+    });
+
+    it('refuses a link whose target is a short name the listing hides', async () => {
+      await fs.symlink(path.join(root, 'LONGFO~1'), path.join(root, 'notes', 'lnk'), 'junction');
+      const hidden = await LocalFSAdapter.create(root, {
+        ripgrepPath: engine.ripgrepPath,
+        listNames: listingWithout(['LONGFO~1']),
+      });
+      expect(await code(hidden.read('notes/lnk/x.md'))).toBe('INVALID_PATH');
+      expect(await code(hidden.write('notes/lnk/new.md', 'x\n'))).toBe('INVALID_PATH');
+      expect(await code(hidden.list('notes/lnk'))).toBe('INVALID_PATH');
+      expect(await code(hidden.search('needle', { pathPrefix: 'notes/lnk' }))).toBe('INVALID_PATH');
+      expect(await exists('LONGFO~1/new.md')).toBe(false);
+      const plain = await LocalFSAdapter.create(root, { ripgrepPath: engine.ripgrepPath });
+      expect((await plain.read('notes/lnk/x.md')).body).toContain('folder needle');
+    });
+
+    // A file link needs a privilege on Windows.
+    it.skipIf(process.platform === 'win32')(
+      'refuses a file link to a hidden short name',
+      async () => {
+        await fs.writeFile(path.join(root, 'notes', 'SECRE~1.MD'), 'secret\n');
+        await fs.symlink(
+          path.join(root, 'notes', 'SECRE~1.MD'),
+          path.join(root, 'notes', 'flnk.md'),
+        );
+        const hidden = await LocalFSAdapter.create(root, {
+          ripgrepPath: engine.ripgrepPath,
+          listNames: listingWithout(['SECRE~1.MD']),
+        });
+        expect(await code(hidden.read('notes/flnk.md'))).toBe('INVALID_PATH');
+        const plain = await LocalFSAdapter.create(root, { ripgrepPath: engine.ripgrepPath });
+        expect((await plain.read('notes/flnk.md')).body).toContain('secret');
+      },
+    );
+
+    // No seam exists for lstat, and none is added: a folder that cannot be searched makes the
+    // entry impossible to examine, which must not read as "not an alias".
+    it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+      'an entry that cannot be examined is reported, not passed',
+      async () => {
+        await fs.mkdir(path.join(root, 'locked'));
+        await fs.writeFile(path.join(root, 'locked', 't~1.md'), 'x\n');
+        await fs.chmod(path.join(root, 'locked'), 0o000);
+        try {
+          const vault = await LocalFSAdapter.create(root, { ripgrepPath: engine.ripgrepPath });
+          expect(await code(vault.read('locked/t~1.md'))).toBe('IO');
+        } finally {
+          await fs.chmod(path.join(root, 'locked'), 0o700);
+        }
+      },
+    );
   },
 );
 
