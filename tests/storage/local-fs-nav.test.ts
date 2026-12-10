@@ -285,30 +285,26 @@ describe('reserved _brainstem directory', () => {
     expect(entries.some((e) => e.path.startsWith('_brainstem'))).toBe(false);
   });
 
-  it.skipIf(CI_DARWIN_NATIVE_WATCH_BROKEN)(
-    'watch() never reports anything inside the reserved _brainstem folder',
-    async () => {
-      await fs.mkdir(path.join(root, '_brainstem'), { recursive: true });
-      await fs.writeFile(path.join(root, '_brainstem', 'state.json'), '{}');
-      const seen: ChangeEvent[] = [];
-      const stop = vault.watch((ev) => seen.push(ev));
-      try {
-        await proveWatching({
-          write: (name) => fs.writeFile(path.join(root, name), 'x'),
-          seen: (name) => seen.some((e) => e.path === name),
-          stats: () => vault.watchStats(),
-        });
-        await fs.writeFile(path.join(root, '_brainstem', 'public-url'), 'https://x');
-        await fs.writeFile(path.join(root, 'other.md'), '# o');
-        await until(() => seen.some((e) => e.path === 'other.md'), 10_000);
-        expect(seen.map((e) => e.path)).toContain('other.md');
-        expect(seen.some((e) => e.path.startsWith('_brainstem'))).toBe(false);
-      } finally {
-        stop();
-      }
-    },
-    30_000,
-  );
+  it('watch() never reports anything inside the reserved _brainstem folder', async () => {
+    await fs.mkdir(path.join(root, '_brainstem'), { recursive: true });
+    await fs.writeFile(path.join(root, '_brainstem', 'state.json'), '{}');
+    const seen: ChangeEvent[] = [];
+    const stop = vault.watch((ev) => seen.push(ev));
+    try {
+      await proveWatching({
+        write: (name) => fs.writeFile(path.join(root, name), 'x'),
+        seen: (name) => seen.some((e) => e.path === name),
+        stats: () => vault.watchStats(),
+      });
+      await fs.writeFile(path.join(root, '_brainstem', 'public-url'), 'https://x');
+      await fs.writeFile(path.join(root, 'other.md'), '# o');
+      await until(() => seen.some((e) => e.path === 'other.md'), 10_000);
+      expect(seen.map((e) => e.path)).toContain('other.md');
+      expect(seen.some((e) => e.path.startsWith('_brainstem'))).toBe(false);
+    } finally {
+      stop();
+    }
+  }, 30_000);
 
   it('search() never returns matches from inside the reserved _brainstem folder (JS fallback)', async () => {
     const needle = 'xyzzybrainstemneedle';
@@ -320,112 +316,88 @@ describe('reserved _brainstem directory', () => {
   });
 });
 
-// GitHub Actions' macOS runners were confirmed, on CI, to never deliver a single native fs.watch
-// event: a retrying canary (a freshly named file, each attempt waited on individually) saw NOTHING
-// across 20 s and dozens of attempts, while `watchPollMs` polling mode — exercised by the very
-// next test, on the very same adapter — worked and passed. That rules out a path-computation bug
-// in `rel()`/`watch()` here (the two modes share every line of that code; only whether the
-// watcher listens to the OS or re-lists each folder on a timer differs) and points at the native backend itself being unavailable in this
-// specific sandboxed/virtualized environment — a known category of limitation for GitHub Actions
-// macOS runners, not something a developer's own Mac is expected to hit. `CI_DARWIN_NATIVE_WATCH_BROKEN`
-// names that finding so it reads as a decision, not a silent skip, and is scoped to CI so a real
-// Mac still gets full coverage of this test.
-const CI_DARWIN_NATIVE_WATCH_BROKEN = process.platform === 'darwin' && process.env.CI === 'true';
-
 describe('watch', () => {
-  it.skipIf(CI_DARWIN_NATIVE_WATCH_BROKEN)(
-    'emits create/update/delete events with vault-relative paths',
-    async () => {
-      const adapter: StorageAdapter = vault;
-      const events: ChangeEvent[] = [];
-      const unsubscribe = adapter.watch?.((e) => events.push(e));
-      expect(unsubscribe).toBeTypeOf('function');
-      // Everything from here on runs inside try/finally: an assertion (or a timeout loop simply
-      // finding nothing) throwing before `unsubscribe()` ran left a watcher — and its
-      // live fs.watch handles — orphaned for the rest of THIS WORKER's process, which is what
-      // actually produced a 6-HOUR HUNG CI JOB the one time this test failed under an earlier,
-      // less careful version of itself: Node never exits while a handle like that stays open, so
-      // the whole job just sat there until GitHub's own 6 h ceiling killed it. `unsubscribe()`
-      // now runs unconditionally, first, in `finally`, however this test ends.
-      try {
-        // A fixed sleep to "let the watcher finish its first scan" is exactly the kind of race
-        // that showed up on CI as flat-out missing events (docs/plans/2026-09-21-claude-desktop
-        // -integration.md phase 6 triage, item H). The watcher's first scan is asynchronous and
-        // reports nothing for what it finds, so a file created before that scan has listed the
-        // folder is indistinguishable, to the watcher, from one that was already there when
-        // watching began: its "create" is never emitted, however long anything then waits. A
-        // single canary has the identical race, so this retries a fresh one — a real, escalating
-        // wait, not a hope — until the watcher proves, by actually emitting a create for a file
-        // created after this loop starts probing, that its first scan is behind it and new files
-        // are being tracked for real.
-        await proveWatching({
-          write: (name) => fs.writeFile(path.join(root, name), 'x'),
-          seen: (name) => events.some((e) => e.path === name && e.type === 'create'),
-          stats: () => vault.watchStats(),
-        });
+  it('emits create/update/delete events with vault-relative paths', async () => {
+    const adapter: StorageAdapter = vault;
+    const events: ChangeEvent[] = [];
+    const unsubscribe = adapter.watch?.((e) => events.push(e));
+    expect(unsubscribe).toBeTypeOf('function');
+    // Everything from here on runs inside try/finally: an assertion (or a timeout loop simply
+    // finding nothing) throwing before `unsubscribe()` ran left a watcher — and its
+    // live fs.watch handles — orphaned for the rest of THIS WORKER's process, which is what
+    // actually produced a 6-HOUR HUNG CI JOB the one time this test failed under an earlier,
+    // less careful version of itself: Node never exits while a handle like that stays open, so
+    // the whole job just sat there until GitHub's own 6 h ceiling killed it. `unsubscribe()`
+    // now runs unconditionally, first, in `finally`, however this test ends.
+    try {
+      // A fixed sleep to "let the watcher finish its first scan" is exactly the kind of race
+      // that showed up on CI as flat-out missing events (docs/plans/2026-09-21-claude-desktop
+      // -integration.md phase 6 triage, item H). The watcher's first scan is asynchronous and
+      // reports nothing for what it finds, so a file created before that scan has listed the
+      // folder is indistinguishable, to the watcher, from one that was already there when
+      // watching began: its "create" is never emitted, however long anything then waits. A
+      // single canary has the identical race, so this retries a fresh one — a real, escalating
+      // wait, not a hope — until the watcher proves, by actually emitting a create for a file
+      // created after this loop starts probing, that its first scan is behind it and new files
+      // are being tracked for real.
+      await proveWatching({
+        write: (name) => fs.writeFile(path.join(root, name), 'x'),
+        seen: (name) => events.some((e) => e.path === name && e.type === 'create'),
+        stats: () => vault.watchStats(),
+      });
 
-        // One step at a time, each waited for: a file created and removed again before the
-        // watcher has listed its new folder is never seen, by design.
-        const seenFor = (type: string) =>
-          events.some((e) => e.path === 'watched/new.md' && e.type === type);
-        await vault.write('watched/new.md', 'v1');
-        await until(() => seenFor('create'), 20_000);
-        await vault.write('watched/new.md', 'v2');
-        await until(() => seenFor('update'), 20_000);
-        await fs.rm(path.join(root, 'watched/new.md'));
-        await until(() => seenFor('delete'), 20_000);
-        const types = events.filter((e) => e.path === 'watched/new.md').map((e) => e.type);
-        expect(types[0]).toBe('create');
-        // Events mode reports an update for a write whatever its size (v1 and v2 are equal).
-        expect(types.slice(1, -1)).toContain('update');
-        expect(types.slice(1, -1).every((t) => t === 'update')).toBe(true);
-        expect(types.at(-1)).toBe('delete');
-      } finally {
-        unsubscribe?.();
+      // One step at a time, each waited for: a file created and removed again before the
+      // watcher has listed its new folder is never seen, by design.
+      const seenFor = (type: string) =>
+        events.some((e) => e.path === 'watched/new.md' && e.type === type);
+      await vault.write('watched/new.md', 'v1');
+      await until(() => seenFor('create'), 20_000);
+      await vault.write('watched/new.md', 'v2');
+      await until(() => seenFor('update'), 20_000);
+      await fs.rm(path.join(root, 'watched/new.md'));
+      await until(() => seenFor('delete'), 20_000);
+      const types = events.filter((e) => e.path === 'watched/new.md').map((e) => e.type);
+      expect(types[0]).toBe('create');
+      // Events mode reports an update for a write whatever its size (v1 and v2 are equal).
+      expect(types.slice(1, -1)).toContain('update');
+      expect(types.slice(1, -1).every((t) => t === 'update')).toBe(true);
+      expect(types.at(-1)).toBe('delete');
+    } finally {
+      unsubscribe?.();
+    }
+  }, 30_000);
+
+  it('a link into the reserved folder is not watched', async () => {
+    await fs.mkdir(path.join(root, '_brainstem'));
+    await fs.mkdir(path.join(root, 'notes'), { recursive: true });
+    await fs.symlink(path.join(root, '_brainstem'), path.join(root, 'notes', 'alias'), 'junction');
+    const events: ChangeEvent[] = [];
+    const unsubscribe = vault.watch((e) => events.push(e));
+    try {
+      // Same canary as above: retried until the watcher proves its first scan is behind it.
+      await proveWatching({
+        write: (name) => fs.writeFile(path.join(root, name), 'x'),
+        seen: (name) => events.some((e) => e.path === name && e.type === 'create'),
+        stats: () => vault.watchStats(),
+      });
+
+      await fs.writeFile(path.join(root, '_brainstem', 'planted.md'), 'x');
+      // An ordinary note written after it: once its event is in, the planted file's would have
+      // been too, had the watcher followed the link.
+      await fs.writeFile(path.join(root, 'notes', 'after.md'), 'x');
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline && !events.some((e) => e.path === 'notes/after.md')) {
+        await new Promise((r) => setTimeout(r, 25));
       }
-    },
-    30_000,
-  );
-
-  it.skipIf(CI_DARWIN_NATIVE_WATCH_BROKEN)(
-    'a link into the reserved folder is not watched',
-    async () => {
-      await fs.mkdir(path.join(root, '_brainstem'));
-      await fs.mkdir(path.join(root, 'notes'), { recursive: true });
-      await fs.symlink(
-        path.join(root, '_brainstem'),
-        path.join(root, 'notes', 'alias'),
-        'junction',
-      );
-      const events: ChangeEvent[] = [];
-      const unsubscribe = vault.watch((e) => events.push(e));
-      try {
-        // Same canary as above: retried until the watcher proves its first scan is behind it.
-        await proveWatching({
-          write: (name) => fs.writeFile(path.join(root, name), 'x'),
-          seen: (name) => events.some((e) => e.path === name && e.type === 'create'),
-          stats: () => vault.watchStats(),
-        });
-
-        await fs.writeFile(path.join(root, '_brainstem', 'planted.md'), 'x');
-        // An ordinary note written after it: once its event is in, the planted file's would have
-        // been too, had the watcher followed the link.
-        await fs.writeFile(path.join(root, 'notes', 'after.md'), 'x');
-        const deadline = Date.now() + 10_000;
-        while (Date.now() < deadline && !events.some((e) => e.path === 'notes/after.md')) {
-          await new Promise((r) => setTimeout(r, 25));
-        }
-        expect(events.some((e) => e.path === 'notes/after.md')).toBe(true);
-        await new Promise((r) => setTimeout(r, 300));
-        expect(
-          events.filter((e) => e.path.includes('planted') || e.path.startsWith('notes/alias')),
-        ).toEqual([]);
-      } finally {
-        unsubscribe();
-      }
-    },
-    30_000,
-  );
+      expect(events.some((e) => e.path === 'notes/after.md')).toBe(true);
+      await new Promise((r) => setTimeout(r, 300));
+      expect(
+        events.filter((e) => e.path.includes('planted') || e.path.startsWith('notes/alias')),
+      ).toEqual([]);
+    } finally {
+      unsubscribe();
+    }
+  }, 30_000);
 
   it('watch() honours watchPollMs: watchStats reports polling, events without it, null after stop', async () => {
     const polled = await LocalFSAdapter.create(root, { ripgrepPath: null, watchPollMs: 300 });

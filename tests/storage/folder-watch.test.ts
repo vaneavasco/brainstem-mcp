@@ -14,9 +14,6 @@ import {
 import type { ChangeEvent } from '../../src/storage/types.ts';
 import { proveWatching } from '../helpers/watch-ready.ts';
 
-// Native fs.watch events do not arrive on GitHub's macOS runners (see AGENTS.md).
-const CI_DARWIN_NATIVE_WATCH_BROKEN = process.platform === 'darwin' && process.env.CI === 'true';
-
 let root: string;
 const watchers: FolderWatcher[] = [];
 
@@ -1465,45 +1462,40 @@ describe('FolderWatcher (polling, unreadable folder)', () => {
 });
 
 describe('FolderWatcher (native)', () => {
-  it.skipIf(CI_DARWIN_NATIVE_WATCH_BROKEN)(
-    'reports create, change and delete in a subfolder from real fs.watch events',
-    async () => {
-      await write('sub/seed.md');
-      const events: ChangeEvent[] = [];
-      const watcher = new FolderWatcher({ root, onChange: (e) => events.push(e) });
-      watchers.push(watcher);
-      try {
-        await watcher.ready;
-        // A retried canary proves the watch delivers before the real assertions run.
-        const canaryDeadline = Date.now() + 5_000;
-        let seen = false;
-        for (let i = 0; Date.now() < canaryDeadline && !seen; i++) {
-          const name = `sub/canary-${i}.md`;
-          await write(name);
-          const probe = Date.now() + 500;
-          while (Date.now() < probe && !events.some((e) => e.path === name)) {
-            await new Promise((r) => setTimeout(r, 25));
-          }
-          seen = events.some((e) => e.path === name);
+  it('reports create, change and delete in a subfolder from real fs.watch events', async () => {
+    await write('sub/seed.md');
+    const events: ChangeEvent[] = [];
+    const watcher = new FolderWatcher({ root, onChange: (e) => events.push(e) });
+    watchers.push(watcher);
+    try {
+      await watcher.ready;
+      // A retried canary proves the watch delivers before the real assertions run.
+      const canaryDeadline = Date.now() + 5_000;
+      let seen = false;
+      for (let i = 0; Date.now() < canaryDeadline && !seen; i++) {
+        const name = `sub/canary-${i}.md`;
+        await write(name);
+        const probe = Date.now() + 500;
+        while (Date.now() < probe && !events.some((e) => e.path === name)) {
+          await new Promise((r) => setTimeout(r, 25));
         }
-        expect(seen).toBe(true);
-        const has = (t: string) => () =>
-          events.some((e) => e.type === t && e.path === 'sub/real.md');
-        await write('sub/real.md', 'v1');
-        await waitFor(has('create'), 10_000);
-        await write('sub/real.md', 'v2 longer');
-        await waitFor(has('update'), 10_000);
-        await fs.rm(path.join(root, 'sub', 'real.md'));
-        await waitFor(has('delete'), 10_000);
-      } finally {
-        watcher.close();
+        seen = events.some((e) => e.path === name);
       }
-    },
-    30_000,
-  );
+      expect(seen).toBe(true);
+      const has = (t: string) => () => events.some((e) => e.type === t && e.path === 'sub/real.md');
+      await write('sub/real.md', 'v1');
+      await waitFor(has('create'), 10_000);
+      await write('sub/real.md', 'v2 longer');
+      await waitFor(has('update'), 10_000);
+      await fs.rm(path.join(root, 'sub', 'real.md'));
+      await waitFor(has('delete'), 10_000);
+    } finally {
+      watcher.close();
+    }
+  }, 30_000);
 
   // Windows refuses to rename a folder that is being watched.
-  it.skipIf(CI_DARWIN_NATIVE_WATCH_BROKEN || process.platform === 'win32')(
+  it.skipIf(process.platform === 'win32')(
     'picks the vault folder up again after it was renamed away and back',
     async () => {
       await write('sub/seed.md');
@@ -1551,52 +1543,44 @@ describe('FolderWatcher (native)', () => {
     return watcher;
   }
 
-  it.skipIf(CI_DARWIN_NATIVE_WATCH_BROKEN)(
-    'reports every file of a folder removed from disk while its watches are open',
-    async () => {
-      await write('gone/a.md');
-      await write('gone/deep/b.md');
-      const events: ChangeEvent[] = [];
-      let watcher: FolderWatcher | undefined;
-      try {
-        watcher = await startNative(events);
-        expect(watcher.stats().folders).toBe(3);
-        await fs.rm(path.join(root, 'gone'), { recursive: true });
-        const has = (p: string) => () => events.some((e) => e.type === 'delete' && e.path === p);
-        await waitFor(has('gone/a.md'), 10_000);
-        await waitFor(has('gone/deep/b.md'), 10_000);
-        await waitFor(() => watcher?.stats().folders === 1, 10_000);
-        expect(watcher.stats().folders).toBe(1);
-      } finally {
-        watcher?.close();
-      }
-    },
-    30_000,
-  );
+  it('reports every file of a folder removed from disk while its watches are open', async () => {
+    await write('gone/a.md');
+    await write('gone/deep/b.md');
+    const events: ChangeEvent[] = [];
+    let watcher: FolderWatcher | undefined;
+    try {
+      watcher = await startNative(events);
+      expect(watcher.stats().folders).toBe(3);
+      await fs.rm(path.join(root, 'gone'), { recursive: true });
+      const has = (p: string) => () => events.some((e) => e.type === 'delete' && e.path === p);
+      await waitFor(has('gone/a.md'), 10_000);
+      await waitFor(has('gone/deep/b.md'), 10_000);
+      await waitFor(() => watcher?.stats().folders === 1, 10_000);
+      expect(watcher.stats().folders).toBe(1);
+    } finally {
+      watcher?.close();
+    }
+  }, 30_000);
 
-  it.skipIf(CI_DARWIN_NATIVE_WATCH_BROKEN)(
-    'watches a tree renamed into the vault from outside it',
-    async () => {
-      const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'folder-watch-outside-'));
-      const events: ChangeEvent[] = [];
-      let watcher: FolderWatcher | undefined;
-      try {
-        await fs.mkdir(path.join(outside, 'in', 'sub'), { recursive: true });
-        await fs.writeFile(path.join(outside, 'in', 'x.md'), 'x');
-        await fs.writeFile(path.join(outside, 'in', 'sub', 'y.md'), 'y');
-        watcher = await startNative(events);
-        await fs.rename(path.join(outside, 'in'), path.join(root, 'in'));
-        const has = (p: string) => () => events.some((e) => e.type === 'create' && e.path === p);
-        await waitFor(has('in/x.md'), 10_000);
-        await waitFor(has('in/sub/y.md'), 10_000);
-        expect(watcher.stats().folders).toBe(3);
-        await write('in/sub/z.md');
-        await waitFor(has('in/sub/z.md'), 10_000);
-      } finally {
-        watcher?.close();
-        await fs.rm(outside, { recursive: true, force: true });
-      }
-    },
-    30_000,
-  );
+  it('watches a tree renamed into the vault from outside it', async () => {
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'folder-watch-outside-'));
+    const events: ChangeEvent[] = [];
+    let watcher: FolderWatcher | undefined;
+    try {
+      await fs.mkdir(path.join(outside, 'in', 'sub'), { recursive: true });
+      await fs.writeFile(path.join(outside, 'in', 'x.md'), 'x');
+      await fs.writeFile(path.join(outside, 'in', 'sub', 'y.md'), 'y');
+      watcher = await startNative(events);
+      await fs.rename(path.join(outside, 'in'), path.join(root, 'in'));
+      const has = (p: string) => () => events.some((e) => e.type === 'create' && e.path === p);
+      await waitFor(has('in/x.md'), 10_000);
+      await waitFor(has('in/sub/y.md'), 10_000);
+      expect(watcher.stats().folders).toBe(3);
+      await write('in/sub/z.md');
+      await waitFor(has('in/sub/z.md'), 10_000);
+    } finally {
+      watcher?.close();
+      await fs.rm(outside, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
