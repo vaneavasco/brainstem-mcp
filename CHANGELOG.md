@@ -92,6 +92,7 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 
 ### Changed
 
+- The server's instructions now say, near the top, that `brainstem_guide` returns all of them (the owner's text included) when a client cuts long instructions short.
 - In the tool schemas a value that may be null is now written `"type": ["string", "null"]`
   instead of `"anyOf": [{"type": "string"}, {"type": "null"}]` (same meaning), in four places:
   `brainstem_ping` (`index.reconciledAt`), `vault_links` (`outgoing[].resolvedPath`),

@@ -7,6 +7,7 @@ import path from 'node:path';
  * is sent on every connection and competes with the conversation for context.
  */
 export const DEFAULT_INSTRUCTIONS = `brainstem-mcp gives you read/write access to the owner's personal Obsidian vault (notes, canvases, bases, attachments).
+- If this text reaches you cut short (some clients cut long instructions), brainstem_guide returns all of it, the owner's instructions for this vault included: call it before your first search or edit.
 - Paths are vault-relative, forward slashes, with extension (\`projects/alpha.md\`).
 - Find, don't scan: vault_search, vault_query for structured filters over frontmatter (\`countOnly\` to count), vault_recent for what changed lately, vault_tags for tag lookups, vault_links for a note's backlinks and outgoing links.
 - Understand before you edit: vault_outline for headings/tags/word count, vault_read with \`section\` / \`sections\` for just those headings. vault_batch_read takes \`sections\` too (notes share one budget).

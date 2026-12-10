@@ -32,7 +32,12 @@ describe('DEFAULT_INSTRUCTIONS', () => {
       expect(DEFAULT_INSTRUCTIONS).toContain(needle);
     }
     // Sent on every connection: short. Tool names are spelled out in full so the check below covers them.
-    expect(DEFAULT_INSTRUCTIONS.length).toBeLessThan(2_100);
+    expect(DEFAULT_INSTRUCTIONS.length).toBeLessThan(2_400);
+  });
+
+  it('names brainstem_guide near the top, so a client that cuts the text still shows it', () => {
+    expect(DEFAULT_INSTRUCTIONS).toContain('brainstem_guide');
+    expect(DEFAULT_INSTRUCTIONS.indexOf('brainstem_guide')).toBeLessThan(400);
   });
 
   it('says what to do with a truncated result', () => {
@@ -54,7 +59,7 @@ describe('DEFAULT_INSTRUCTIONS', () => {
       // Includes the "vault without owner instructions" section too: it names tools on the
       // owner's behalf (vault_list, vault_query, ...) just like the defaults do.
       const combined = `${DEFAULT_INSTRUCTIONS}\n${NO_OWNER_INSTRUCTIONS_SECTION}`;
-      const mentioned = [...new Set(combined.match(/vault_[a-z_]+/g) ?? [])];
+      const mentioned = [...new Set(combined.match(/(?:vault|brainstem)_[a-z_]+/g) ?? [])];
       expect(mentioned.length).toBeGreaterThan(5);
       for (const name of mentioned) expect(registered, name).toContain(name);
     } finally {
