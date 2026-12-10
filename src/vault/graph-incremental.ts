@@ -147,19 +147,15 @@ export class IncrementalLinks implements LinkTables {
       const pathKey = norm(stripMd(entry.path));
       trackCollision(this.noteKeyMembers, pathKey, names.notesByPath, entry.path);
       names.notesByPath.set(pathKey, entry.path);
-      const baseKey = norm(stripMd(baseName(entry.path)));
-      const list = names.notesByBase.get(baseKey) ?? [];
-      list.push(entry.path);
-      names.notesByBase.set(baseKey, list);
+      // `pushToList` starts a list as `[path]` (room for one), where `?? []` then `push` would
+      // reserve 17 slots: most base names are unique, so that is about 128 bytes per note.
+      pushToList(names.notesByBase, norm(stripMd(baseName(entry.path))), entry.path);
     }
     for (const assetPath of this.index.assets()) {
       const pathKey = norm(assetPath);
       trackCollision(this.assetKeyMembers, pathKey, names.assetsByPath, assetPath);
       names.assetsByPath.set(pathKey, assetPath);
-      const baseKey = norm(baseName(assetPath));
-      const list = names.assetsByBase.get(baseKey) ?? [];
-      list.push(assetPath);
-      names.assetsByBase.set(baseKey, list);
+      pushToList(names.assetsByBase, norm(baseName(assetPath)), assetPath);
     }
 
     this.outgoingByPath = new Map();

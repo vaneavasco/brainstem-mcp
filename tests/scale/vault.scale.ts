@@ -19,7 +19,7 @@ import { type Harness, startHarness } from '../tools/harness.ts';
  * It asserts what this seed measures, with about 1.4x of headroom on memory (time bounds are loose:
  * a CI runner is several times slower than a workstation):
  *   index    ~2.0 KB serialized per note                          → under 2.8 KB
- *   memory   ~3.4 KB of heap per note, ~6.9 KB with the graph     → under 4.8 KB and 8 KB
+ *   memory   ~3.4 KB of heap per note, ~6.7 KB with the graph     → under 4.8 KB and 8 KB
  *   heap / serialized ~1.7                                        → under 2.5
  *   build    17–28 s                                              → under 240 s
  *   idle reconcile pass 2–5 s, re-reads nothing                   → under 30 s, 0 changes
@@ -309,10 +309,10 @@ describe(`a vault of ${NOTES} notes`, () => {
     expect(m.fullRebuildMs).toBeLessThan(6_000);
     // Every entry replaced with no query in between: more paths than MAX_INCREMENTAL_CHANGES,
     // so the graph releases its tables (and the old entries they held) until its next query.
-    // Measured here: -2,937 B/note in each of three runs (the clones replacing the entries cost
+    // Measured here: -2,809 B/note in each of three runs (the clones replacing the entries cost
     // a little more than the index's own compact entries; the released tables much less).
-    // Without the release the same run measured +3,620 B/note (one old entry kept per note),
-    // so the bound is "no growth".
+    // Without the release (and before the base-name lists were sized to fit) the same run
+    // measured +3,620 B/note, one old entry kept per note; so the bound is "no growth".
     expect(perNote(m.churnGrowth)).toBeLessThan(0);
     // the generator's folders plus the vault root
     expect(m.watch.folders).toBe(FOLDERS + 1);
@@ -320,7 +320,7 @@ describe(`a vault of ${NOTES} notes`, () => {
     expect(m.notes).toBe(NOTES + 1);
     expect(m.buildMs).toBeLessThan(240_000);
     // Bounds sit about 1.4x above what this seed measures (2.0 KB serialized, 3.4 KB of heap),
-    // except the graph's: 6.9 KB with the incremental graph, so 8 KB leaves only about 1.17x.
+    // except the graph's: 6.7 KB with the incremental graph, so 8 KB leaves only about 1.19x.
     // With the copy in FrontmatterIndex.fromNote disabled the same seed measures 11.4 KB and
     // 13.9 KB, so the retention bug fails all three heap assertions.
     expect(perNote(m.indexBytes)).toBeLessThan(2_800);

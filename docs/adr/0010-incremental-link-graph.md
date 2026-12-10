@@ -32,5 +32,6 @@ Each module's opening comment says what it owns and what it must never do.
 
 - A write costs the changed notes plus the sources depending on them; a path-set change scans every source's dependency record, which is linear in the number of sources (a reverse token index is the next step if that shows in measurements).
 - Backlinks, unresolved and ambiguous lists come back in a stable order.
-- The graph adds a per-note `seen` entry, a token record and a per-target source map; the 8,000 bytes per note bound of the scale test still holds.
+- The graph adds a per-note `seen` entry, a token record and a per-target source map; the 8,000 bytes per note bound of the scale test still holds (6.7 KB per note measured, the base-name lists being sized to fit).
+- Between two queries `seen` keeps the old entry of each note replaced since the last update: at most `MAX_INCREMENTAL_CHANGES` (2,000) of them, since one more pending path is an overflow, which releases every incremental table at once (the next query rebuilds them anyway). The scale test replaces every entry without a query and asserts the heap does not grow.
 - Rollback is the previous release.
