@@ -1,0 +1,437 @@
+import { spawnSync } from 'node:child_process';
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  type DirWatchHandle,
+  FolderWatcher,
+  type FolderWatcherOptions,
+  isWatchIgnoredPath,
+  type WatchDir,
+} from '../../src/storage/folder-watch.ts';
+import type { ChangeEvent } from '../../src/storage/types.ts';
+
+// Native fs.watch events do not arrive on GitHub's macOS runners (see AGENTS.md).
+const CI_DARWIN_NATIVE_WATCH_BROKEN = process.platform === 'darwin' && process.env.CI === 'true';
+
+let root: string;
+const watchers: FolderWatcher[] = [];
+
+beforeEach(async () => {
+  root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'folder-watch-')));
+});
+
+afterEach(async () => {
+  for (const w of watchers.splice(0)) w.close();
+  await fs.rm(root, { recursive: true, force: true });
+});
+
+const write = async (rel: string, text = 'x') => {
+  const abs = path.join(root, ...rel.split('/'));
+  await fs.mkdir(path.dirname(abs), { recursive: true });
+  await fs.writeFile(abs, text);
+};
+
+interface Fake {
+  watcher: FolderWatcher;
+  events: ChangeEvent[];
+  errors: unknown[];
+  /** Listener per watched folder, keyed by vault-relative path ('' = root). */
+  listeners: Map<string, (type: string, name: string | null) => void>;
+  closed: Set<string>;
+  handleErrors: Map<string, (error: unknown) => void>;
+  fire: (folder: string, name: string | null) => void;
+}
+
+function start(extra: Partial<FolderWatcherOptions> = {}, failFor: string[] = []): Fake {
+  const events: ChangeEvent[] = [];
+  const errors: unknown[] = [];
+  const listeners = new Map<string, (type: string, name: string | null) => void>();
+  const closed = new Set<string>();
+  const handleErrors = new Map<string, (error: unknown) => void>();
+  const watchDir: WatchDir = (absDir, listener) => {
+    const rel = path.relative(root, absDir).split(path.sep).join('/');
+    if (failFor.includes(rel)) {
+      throw Object.assign(new Error('no space left'), { code: 'ENOSPC' });
+    }
+    listeners.set(rel, listener);
+    const handle: DirWatchHandle = {
+      on: (_event, l) => {
+        handleErrors.set(rel, l);
+      },
+      close: () => {
+        closed.add(rel);
+      },
+    };
+    return handle;
+  };
+  const watcher = new FolderWatcher({
+    root,
+    onChange: (e) => events.push(e),
+    onError: (e) => errors.push(e),
+    watchDir,
+    coalesceMs: 10,
+    ...extra,
+  });
+  watchers.push(watcher);
+  const fire = (folder: string, name: string | null) => {
+    const l = listeners.get(folder);
+    if (!l) throw new Error(`no watch on "${folder}"`);
+    l('rename', name);
+  };
+  return { watcher, events, errors, listeners, closed, handleErrors, fire };
+}
+
+const sorted = (events: ChangeEvent[]) =>
+  events.map((e) => `${e.type} ${e.path}`).sort((a, b) => a.localeCompare(b));
+
+async function waitFor(cond: () => boolean, ms = 5000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!cond() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+  expect(cond()).toBe(true);
+}
+
+/** A link to a folder, on all three systems (a junction on Windows). */
+const linkDir = (target: string, at: string) =>
+  fs.symlink(path.join(root, target), path.join(root, at), 'junction');
+
+describe('isWatchIgnoredPath', () => {
+  it('ignores hidden segments and the reserved root folder only', () => {
+    expect(isWatchIgnoredPath('.obsidian/x.md')).toBe(true);
+    expect(isWatchIgnoredPath('a/.hidden.md')).toBe(true);
+    expect(isWatchIgnoredPath('_brainstem/x.json')).toBe(true);
+    expect(isWatchIgnoredPath('_Brainstem/x.md')).toBe(true);
+    expect(isWatchIgnoredPath('sub/_brainstem/x.md')).toBe(false);
+    expect(isWatchIgnoredPath('notes/a.md')).toBe(false);
+  });
+});
+
+describe('FolderWatcher (events, fake watches)', () => {
+  it('emits nothing for the initial contents and counts the folders', async () => {
+    await write('a.md');
+    await write('notes/b.md');
+    await write('notes/deep/c.md');
+    const f = start();
+    await f.watcher.ready;
+    await f.watcher.whenIdle();
+    expect(f.events).toEqual([]);
+    expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 3, failed: 0 });
+  });
+
+  it('reports create, update and delete at the root and in a subfolder', async () => {
+    await write('notes/seed.md');
+    const f = start();
+    await f.watcher.ready;
+    await write('a.md');
+    f.fire('', 'a.md');
+    await f.watcher.whenIdle();
+    await write('a.md', 'longer');
+    f.fire('', 'a.md');
+    await f.watcher.whenIdle();
+    await fs.rm(path.join(root, 'a.md'));
+    f.fire('', 'a.md');
+    await f.watcher.whenIdle();
+    await write('notes/n.md');
+    f.fire('notes', 'n.md');
+    await f.watcher.whenIdle();
+    await write('notes/n.md', 'longer');
+    f.fire('notes', 'n.md');
+    await f.watcher.whenIdle();
+    await fs.rm(path.join(root, 'notes', 'n.md'));
+    f.fire('notes', 'n.md');
+    await f.watcher.whenIdle();
+    expect(f.events).toEqual([
+      { type: 'create', path: 'a.md' },
+      { type: 'update', path: 'a.md' },
+      { type: 'delete', path: 'a.md' },
+      { type: 'create', path: 'notes/n.md' },
+      { type: 'update', path: 'notes/n.md' },
+      { type: 'delete', path: 'notes/n.md' },
+    ]);
+  });
+
+  it('coalesces twenty events for one known file into one update', async () => {
+    await write('a.md');
+    const f = start({ coalesceMs: 50 });
+    await f.watcher.ready;
+    await write('a.md', 'changed');
+    for (let i = 0; i < 20; i++) f.fire('', 'a.md');
+    await f.watcher.whenIdle();
+    expect(f.events).toEqual([{ type: 'update', path: 'a.md' }]);
+  });
+
+  it('reports one update when a temp file is renamed over a note', async () => {
+    await write('a.md', 'old');
+    const f = start();
+    await f.watcher.ready;
+    await write('.a.md.tmp', 'new');
+    f.fire('', '.a.md.tmp');
+    await fs.rename(path.join(root, '.a.md.tmp'), path.join(root, 'a.md'));
+    f.fire('', '.a.md.tmp');
+    f.fire('', 'a.md');
+    await f.watcher.whenIdle();
+    expect(f.events).toEqual([{ type: 'update', path: 'a.md' }]);
+  });
+
+  it('reports every file of a tree moved in, and later changes inside it', async () => {
+    const f = start();
+    await f.watcher.ready;
+    const stage = await fs.mkdtemp(path.join(os.tmpdir(), 'folder-watch-stage-'));
+    try {
+      await fs.mkdir(path.join(stage, 'in', 'sub', 'deep'), { recursive: true });
+      await fs.writeFile(path.join(stage, 'in', 'sub', 'deep', 'x.md'), 'x');
+      await fs.writeFile(path.join(stage, 'in', 'y.md'), 'y');
+      await fs.cp(path.join(stage, 'in'), path.join(root, 'in'), { recursive: true });
+    } finally {
+      await fs.rm(stage, { recursive: true, force: true });
+    }
+    f.fire('', 'in');
+    await f.watcher.whenIdle();
+    expect(sorted(f.events)).toEqual(['create in/sub/deep/x.md', 'create in/y.md']);
+    expect(f.watcher.stats().folders).toBe(4);
+    f.events.length = 0;
+    await write('in/sub/deep/x.md', 'changed');
+    f.fire('in/sub/deep', 'x.md');
+    await f.watcher.whenIdle();
+    expect(f.events).toEqual([{ type: 'update', path: 'in/sub/deep/x.md' }]);
+  });
+
+  it('reports a renamed folder as deletes and creates, and closes the old watches', async () => {
+    await write('old/a.md');
+    await write('old/sub/b.md');
+    const f = start();
+    await f.watcher.ready;
+    await fs.rename(path.join(root, 'old'), path.join(root, 'new'));
+    f.fire('', 'old');
+    f.fire('', 'new');
+    await f.watcher.whenIdle();
+    expect(sorted(f.events)).toEqual([
+      'create new/a.md',
+      'create new/sub/b.md',
+      'delete old/a.md',
+      'delete old/sub/b.md',
+    ]);
+    expect(f.closed.has('old')).toBe(true);
+    expect(f.closed.has('old/sub')).toBe(true);
+    expect(f.watcher.stats().folders).toBe(3);
+  });
+
+  it('reports a removed folder as deletes for all its files', async () => {
+    await write('gone/a.md');
+    await write('gone/sub/b.md');
+    const f = start();
+    await f.watcher.ready;
+    expect(f.watcher.stats().folders).toBe(3);
+    await fs.rm(path.join(root, 'gone'), { recursive: true });
+    f.fire('', 'gone');
+    await f.watcher.whenIdle();
+    expect(sorted(f.events)).toEqual(['delete gone/a.md', 'delete gone/sub/b.md']);
+    expect(f.watcher.stats().folders).toBe(1);
+    expect(f.closed.has('gone')).toBe(true);
+    expect(f.closed.has('gone/sub')).toBe(true);
+  });
+
+  it('tells a case-only rename apart: delete the old name, create the new one', async () => {
+    await write('Note.md');
+    const f = start();
+    await f.watcher.ready;
+    await fs.rename(path.join(root, 'Note.md'), path.join(root, 'note.tmp'));
+    await fs.rename(path.join(root, 'note.tmp'), path.join(root, 'note.md'));
+    f.fire('', 'Note.md');
+    f.fire('', 'note.md');
+    await f.watcher.whenIdle();
+    expect(sorted(f.events)).toEqual(['create note.md', 'delete Note.md']);
+  });
+
+  it('never reports or enters hidden or reserved entries', async () => {
+    await write('seed.md');
+    await write('.obsidian/app.json');
+    await write('_brainstem/x.json');
+    const f = start();
+    await f.watcher.ready;
+    expect(f.watcher.stats().folders).toBe(1);
+    await write('.obsidian/b.json');
+    await write('.hidden.md');
+    await write('_brainstem/y.json');
+    await write('_Brainstem/x.md');
+    f.fire('', '.obsidian');
+    f.fire('', '.hidden.md');
+    f.fire('', '_brainstem');
+    f.fire('', '_Brainstem');
+    await f.watcher.whenIdle();
+    expect(f.events).toEqual([]);
+    expect(f.watcher.stats().folders).toBe(1);
+    // The name is reserved at the root only.
+    await write('sub/_brainstem/x.md');
+    f.fire('', 'sub');
+    await f.watcher.whenIdle();
+    expect(f.events).toEqual([{ type: 'create', path: 'sub/_brainstem/x.md' }]);
+  });
+
+  it('does not track links, and an event naming one emits nothing', async () => {
+    await write('real/a.md');
+    await write('_brainstem/x.json');
+    await linkDir('real', 'lnk');
+    await linkDir('_brainstem', 'sneaky');
+    const f = start();
+    await f.watcher.ready;
+    expect(f.watcher.stats().folders).toBe(2);
+    f.fire('', 'lnk');
+    f.fire('', 'sneaky');
+    await f.watcher.whenIdle();
+    expect(f.events).toEqual([]);
+    expect(f.errors).toEqual([]);
+  });
+
+  it.skipIf(process.platform === 'win32')('ignores a FIFO in the vault', async () => {
+    await write('a.md');
+    const made = spawnSync('mkfifo', [path.join(root, 'pipe.md')]);
+    if (made.status !== 0) return;
+    const f = start();
+    await f.watcher.ready;
+    f.fire('', 'pipe.md');
+    await f.watcher.whenIdle();
+    expect(f.events).toEqual([]);
+    const p = start({ pollMs: 20 });
+    await p.watcher.ready;
+    await new Promise((r) => setTimeout(r, 100));
+    await p.watcher.whenIdle();
+    expect(p.events).toEqual([]);
+  });
+
+  it('handles a change without a file name by listing, then reports it once', async () => {
+    const f = start();
+    await f.watcher.ready;
+    await write('late.md');
+    f.fire('', null);
+    await f.watcher.whenIdle();
+    expect(f.events).toEqual([{ type: 'create', path: 'late.md' }]);
+    expect(f.errors).toHaveLength(1);
+    expect(String((f.errors[0] as Error).message)).toMatch(/without a file name/);
+  });
+
+  it('keeps a folder whose watch cannot be attached, and counts it as failed', async () => {
+    await write('ok/a.md');
+    await write('bad/b.md');
+    const f = start({}, ['bad']);
+    await f.watcher.ready;
+    expect(f.errors).toHaveLength(1);
+    expect((f.errors[0] as NodeJS.ErrnoException).code).toBe('ENOSPC');
+    expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 3, failed: 1 });
+    await write('ok/c.md');
+    f.fire('ok', 'c.md');
+    await f.watcher.whenIdle();
+    expect(f.events).toEqual([{ type: 'create', path: 'ok/c.md' }]);
+  });
+
+  it('on a handle error: reports it while the folder exists, removes the subtree when gone', async () => {
+    await write('keep/a.md');
+    await write('lose/b.md');
+    const f = start();
+    await f.watcher.ready;
+    f.handleErrors.get('keep')?.(new Error('boom'));
+    await f.watcher.whenIdle();
+    expect(f.errors).toHaveLength(1);
+    expect(f.watcher.stats().failed).toBe(1);
+    expect(f.closed.has('keep')).toBe(true);
+    await fs.rm(path.join(root, 'lose'), { recursive: true });
+    f.handleErrors.get('lose')?.(new Error('gone'));
+    await f.watcher.whenIdle();
+    expect(f.errors).toHaveLength(1);
+    expect(f.events).toEqual([{ type: 'delete', path: 'lose/b.md' }]);
+    expect(f.watcher.stats().folders).toBe(2);
+  });
+
+  it('handles an event named like the folder itself after the folder was removed', async () => {
+    await write('proj/a.md');
+    const f = start();
+    await f.watcher.ready;
+    await fs.rm(path.join(root, 'proj'), { recursive: true });
+    f.fire('proj', 'proj');
+    await f.watcher.whenIdle();
+    expect(f.events).toEqual([{ type: 'delete', path: 'proj/a.md' }]);
+    expect(f.errors).toEqual([]);
+    expect(f.watcher.stats().folders).toBe(1);
+  });
+
+  it('closes every handle on close() and emits nothing afterwards', async () => {
+    await write('a/b.md');
+    const f = start();
+    await f.watcher.ready;
+    const fire = f.listeners.get('a');
+    await write('a/c.md');
+    f.watcher.close();
+    f.watcher.close();
+    expect([...f.closed].sort()).toEqual(['', 'a']);
+    fire?.('rename', 'c.md');
+    await f.watcher.whenIdle();
+    expect(f.events).toEqual([]);
+    expect(f.errors).toEqual([]);
+  });
+});
+
+describe('FolderWatcher (polling)', () => {
+  it('reports create, change, delete and a new subfolder with a file', async () => {
+    await write('seed.md');
+    const events: ChangeEvent[] = [];
+    const watcher = new FolderWatcher({
+      root,
+      pollMs: 100,
+      onChange: (e) => events.push(e),
+    });
+    watchers.push(watcher);
+    await watcher.ready;
+    expect(watcher.stats()).toEqual({ mode: 'polling', folders: 1, failed: 0 });
+    const has = (t: string, p: string) => () => events.some((e) => e.type === t && e.path === p);
+    await write('a.md', 'one');
+    await waitFor(has('create', 'a.md'));
+    await write('a.md', 'one and more');
+    await waitFor(has('update', 'a.md'));
+    await fs.rm(path.join(root, 'a.md'));
+    await waitFor(has('delete', 'a.md'));
+    await write('sub/n.md');
+    await waitFor(has('create', 'sub/n.md'));
+    expect(watcher.stats().folders).toBe(2);
+    expect(events.some((e) => e.path === 'seed.md')).toBe(false);
+  });
+});
+
+describe('FolderWatcher (native)', () => {
+  it.skipIf(CI_DARWIN_NATIVE_WATCH_BROKEN)(
+    'reports create, change and delete in a subfolder from real fs.watch events',
+    async () => {
+      await write('sub/seed.md');
+      const events: ChangeEvent[] = [];
+      const watcher = new FolderWatcher({ root, onChange: (e) => events.push(e) });
+      watchers.push(watcher);
+      try {
+        await watcher.ready;
+        // A retried canary proves the watch delivers before the real assertions run.
+        const canaryDeadline = Date.now() + 5_000;
+        let seen = false;
+        for (let i = 0; Date.now() < canaryDeadline && !seen; i++) {
+          const name = `sub/canary-${i}.md`;
+          await write(name);
+          const probe = Date.now() + 500;
+          while (Date.now() < probe && !events.some((e) => e.path === name)) {
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          seen = events.some((e) => e.path === name);
+        }
+        expect(seen).toBe(true);
+        const has = (t: string) => () =>
+          events.some((e) => e.type === t && e.path === 'sub/real.md');
+        await write('sub/real.md', 'v1');
+        await waitFor(has('create'), 10_000);
+        await write('sub/real.md', 'v2 longer');
+        await waitFor(has('update'), 10_000);
+        await fs.rm(path.join(root, 'sub', 'real.md'));
+        await waitFor(has('delete'), 10_000);
+      } finally {
+        watcher.close();
+      }
+    },
+    30_000,
+  );
+});

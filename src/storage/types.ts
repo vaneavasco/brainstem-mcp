@@ -128,6 +128,14 @@ export interface ChangeEvent {
   path: string;
 }
 
+export interface WatchStats {
+  mode: 'events' | 'polling';
+  /** Folders tracked right now, the vault root included. */
+  folders: number;
+  /** Tracked folders that have no live OS watch (always 0 in polling mode). */
+  failed: number;
+}
+
 export type Unsubscribe = () => void;
 
 export interface Caps {
