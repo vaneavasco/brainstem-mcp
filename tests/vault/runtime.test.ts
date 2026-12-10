@@ -85,7 +85,13 @@ describe('index budget', () => {
   });
 });
 
-/** A real adapter whose watcher error callback the test can fire: injected, nothing is patched. */
+/**
+ * A real adapter whose watcher is a stub: it never touches the OS, so a machine with no free
+ * watches reports no error of its own, and the runtime's answer to every watcher error (a pass)
+ * cannot colour a test that counts passes. `fail` reports an error as the real watcher would.
+ * `watchReady` never resolves, so the pass that follows the watcher's
+ * first scan cannot stand in for the pass a test is waiting for.
+ */
 function adapterWithWatcherErrors(): {
   createAdapter: typeof LocalFSAdapter.create;
   fail: (error: unknown) => void;
@@ -94,11 +100,11 @@ function adapterWithWatcherErrors(): {
   return {
     createAdapter: async (...args) => {
       const adapter = await LocalFSAdapter.create(...args);
-      const watch = adapter.watch.bind(adapter);
-      adapter.watch = (onChange, onError) => {
+      adapter.watch = (_onChange, onError) => {
         onWatcherError = onError;
-        return watch(onChange, onError);
+        return () => {};
       };
+      adapter.watchReady = () => new Promise<void>(() => {});
       return adapter;
     },
     fail: (error) => onWatcherError?.(error),
@@ -132,18 +138,20 @@ describe('background reconcile', () => {
 
   it('reconcileMs: 0 disables the timer', async () => {
     const calls: ReconcileResult[] = [];
+    // A watcher whose first scan never ends: the pass that follows it is not the timer's, and
+    // must not stand in for one here.
+    const watcher = adapterWithWatcherErrors();
     const runtime = await createLocalRuntime({
       vaultPath: root,
       ripgrepPath: null,
       reconcileMs: 0,
+      createAdapter: watcher.createAdapter,
       onReconcile: (r) => calls.push(r),
     });
     try {
-      // The one pass that follows the watcher's first scan is not the timer's: wait for it, then
-      // see that nothing else follows.
-      await waitFor(() => calls.length >= 1);
       await new Promise((r) => setTimeout(r, 150));
-      expect(calls).toHaveLength(1);
+      expect(calls).toEqual([]);
+      expect(runtime.index.reconciledAt).toBeNull();
     } finally {
       await runtime.close();
     }
@@ -430,6 +438,8 @@ describe('the pass that follows the watcher first scan (no deferred index)', () 
     });
     const createAdapter: typeof LocalFSAdapter.create = async (...args) => {
       const adapter = await LocalFSAdapter.create(...args);
+      // a stub watcher, so a machine without free OS watches reports no error (and so no pass)
+      adapter.watch = () => () => {};
       adapter.watchReady = () => gate;
       return adapter;
     };

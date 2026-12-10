@@ -145,7 +145,14 @@ describe('createLocalRuntime({ deferIndex: true })', () => {
       ripgrepPath: null,
       reconcileMs: 0,
       deferIndex: true,
-      createAdapter: slowAdapter(30),
+      createAdapter: async (...args) => {
+        const adapter = await slowAdapter(30)(...args);
+        // a stub watcher that is ready at once: with a real one on a machine without free OS
+        // watches, every error it reports would add a pass to the count
+        adapter.watch = () => () => {};
+        adapter.watchReady = async () => {};
+        return adapter;
+      },
       onReconcile: () => reconciles.push(Date.now()),
     });
     try {
@@ -423,11 +430,11 @@ function gatedWatchAdapter() {
   });
   const createAdapter: typeof LocalFSAdapter.create = async (...args) => {
     const adapter = await LocalFSAdapter.create(...args);
-    const watch = adapter.watch.bind(adapter);
-    adapter.watch = (onChange, onError) => {
-      const unsubscribe = watch(onChange, onError);
+    // a stub watcher: a machine without free OS watches reports an error, and the runtime
+    // answers every watcher error with a pass, which would start one before the gate opens
+    adapter.watch = () => {
       started();
-      return unsubscribe;
+      return () => {};
     };
     adapter.watchReady = () => gate;
     return adapter;
