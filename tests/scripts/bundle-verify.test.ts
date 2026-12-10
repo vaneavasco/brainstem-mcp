@@ -4,7 +4,7 @@ import path from 'node:path';
 import { zipSync } from 'fflate';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { verifyPackedBundle } from '../../scripts/bundle-pack.ts';
-import type { RipgrepAsset } from '../../scripts/ripgrep-vendor.ts';
+import { RIPGREP_ASSETS, type RipgrepAsset } from '../../scripts/ripgrep-vendor.ts';
 
 const assets: readonly RipgrepAsset[] = [
   { target: 'linux-x64', archive: 'a.tar.gz', sha256: '0'.repeat(64), binary: 'rg' },
@@ -64,5 +64,43 @@ describe('verifyPackedBundle', () => {
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).toMatch(/vendor\/ripgrep\/linux-x64\/rg/);
     expect((err as Error).message).toMatch(/vendor\/ripgrep\/NOTICE\.md/);
+  });
+
+  it('names a single missing binary when the notice and licences are all present', async () => {
+    const two: readonly RipgrepAsset[] = [
+      ...assets,
+      { target: 'darwin-arm64', archive: 'b.tar.gz', sha256: '1'.repeat(64), binary: 'rg' },
+    ];
+    const file = await pack([
+      'dist/stdio-main.js',
+      'manifest.json',
+      'vendor/ripgrep/NOTICE.md',
+      ...LICENCES,
+      'vendor/ripgrep/linux-x64/rg',
+    ]);
+    const err = await verifyPackedBundle(file, two).catch((e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain('vendor/ripgrep/darwin-arm64/rg');
+    expect((err as Error).message).not.toContain('linux-x64');
+    expect((err as Error).message).not.toContain('NOTICE');
+  });
+
+  it('requires the Windows binary, win32-x64/rg.exe, like the others', async () => {
+    const present = RIPGREP_ASSETS.filter((a) => a.target !== 'win32-x64').map(
+      (a) => `vendor/ripgrep/${a.target}/${a.binary}`,
+    );
+    const file = await pack([
+      'dist/stdio-main.js',
+      'manifest.json',
+      'vendor/ripgrep/NOTICE.md',
+      ...LICENCES,
+      ...present,
+    ]);
+    const err = await verifyPackedBundle(file).catch((e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain('vendor/ripgrep/win32-x64/rg.exe');
+    for (const a of RIPGREP_ASSETS.filter((x) => x.target !== 'win32-x64')) {
+      expect((err as Error).message).not.toContain(a.target);
+    }
   });
 });
