@@ -433,6 +433,8 @@ interface Move {
   target: string;
   movedTarget: string;
   bareAfter: string;
+  /** The full-path form a wikilink gets instead when the bare name is not unique at move time. */
+  fullAfter: string;
   mdAfter: string;
 }
 const SINGLE: Move = {
@@ -441,6 +443,7 @@ const SINGLE: Move = {
   target: 't.md',
   movedTarget: 'moved/t2.md',
   bareAfter: 't2',
+  fullAfter: 'moved/t2',
   mdAfter: 'moved/t2.md',
 };
 const FOLDER: Move = {
@@ -449,16 +452,36 @@ const FOLDER: Move = {
   target: 'tf/t.md',
   movedTarget: 'mf/t.md',
   bareAfter: 't',
+  fullAfter: 'mf/t',
   mdAfter: 'mf/t.md',
 };
 
-/** A note's text before the move, and what a correct rewrite of it reads after `mv`. */
+/**
+ * A note's text before the move, and what a correct rewrite of it reads after `mv`: `after` with
+ * bare wikilinks kept bare, `afterFull` with them written as full paths. The move picks one style
+ * for all of them (is the new base name unique in the index when it runs?), and a watcher event
+ * still in flight from a folder rename can briefly show the old path too; either is a correct
+ * link to the moved note.
+ */
 function render(
   doc: Pick<Doc, 'tokens' | 'words' | 'folder' | 'eol'>,
   mv: Move,
-): { before: string; after: string } {
+): { before: string; after: string; afterFull: string } {
+  return {
+    before: renderParts(doc, mv, mv.bareAfter, 0),
+    after: renderParts(doc, mv, mv.bareAfter, 1),
+    afterFull: renderParts(doc, mv, mv.fullAfter, 1),
+  };
+}
+
+function renderParts(
+  doc: Pick<Doc, 'tokens' | 'words' | 'folder' | 'eol'>,
+  mv: Move,
+  name: string,
+  k: 0 | 1,
+): string {
   const up = doc.folder === '' ? '' : '../';
-  const b = mv.bareAfter;
+  const b = name;
   const forms: Record<Exclude<Token, 'word'>, [string, string]> = {
     other: ['[[o1]]', '[[o1]]'],
     wiki: ['[[t]]', `[[${b}]]`],
@@ -473,9 +496,9 @@ function render(
     return [w, w];
   });
   // Every third token starts a new line, with the note's own line ends.
-  const join = (k: 0 | 1) =>
-    parts.map((p, i) => (i === 0 ? '' : i % 3 === 0 ? doc.eol : ' ') + p[k]).join('') + doc.eol;
-  return { before: join(0), after: join(1) };
+  return (
+    parts.map((p, i) => (i === 0 ? '' : i % 3 === 0 ? doc.eol : ' ') + p[k]).join('') + doc.eol
+  );
 }
 
 interface Doc {
@@ -502,8 +525,7 @@ const linksToTarget = (d: Doc) => d.tokens.some((t) => TARGET_LINKS.has(t));
 
 /** The moved note links to itself: by name, by heading, and an anchor-only link (never moved). */
 const SELF = { before: '# H\n[[t]] and [[#H]] and [[t#H|self]]\n' };
-const selfAfter = (mv: Move) =>
-  `# H\n[[${mv.bareAfter}]] and [[#H]] and [[${mv.bareAfter}#H|self]]\n`;
+const selfAfter = (name: string) => `# H\n[[${name}]] and [[#H]] and [[${name}#H|self]]\n`;
 
 describe('vault_move under random edits (property)', () => {
   for (let seed = 1; seed <= 16; seed += 1) {
@@ -550,26 +572,27 @@ describe('vault_move under random edits (property)', () => {
       const failed = new Map(body.failed.map((f) => [f.path, f.error]));
       const updated = new Set(body.linksUpdated.map((u) => u.path));
       for (const p of updated) expect(failed.has(p), `${p} is in both lists`).toBe(false);
-      const check = (p: string, before: string, after: string, label: string, final: string) => {
+      const check = (p: string, before: string, after: string[], label: string, final: string) => {
         if (failed.has(p)) {
           expect(final, label).toBe(before);
           expect(failed.get(p), label).toContain(CHANGED);
         } else {
-          expect(final, label).toBe(after);
+          expect(after, `${label}: got ${JSON.stringify(final)}`).toContain(final);
         }
         if (updated.has(p)) expect(final, `${label}: listed as updated`).not.toBe(before);
         else if (!failed.has(p)) expect(final, `${label}: not listed`).toBe(before);
       };
       for (const d of docs) {
         const e = edits.get(d.path);
-        const { before, after } = render(e?.doc ?? d, mv);
+        const { before, after, afterFull } = render(e?.doc ?? d, mv);
         const final = await fs.readFile(path.join(h.root, d.path), 'utf8');
         const label = `seed ${seed} ${d.path} (${e ? `edited ${e.when}${e.disk ? ' on disk' : ''}` : 'not edited'})`;
-        check(d.path, before, after, label, final);
+        check(d.path, before, [after, afterFull], label, final);
         if (!e) expect(failed.has(d.path), `${label}: an unedited note must not fail`).toBe(false);
       }
       const moved = await fs.readFile(path.join(h.root, mv.movedTarget), 'utf8');
-      check(mv.movedTarget, SELF.before, selfAfter(mv), `seed ${seed} the moved note`, moved);
+      const selfForms = [selfAfter(mv.bareAfter), selfAfter(mv.fullAfter)];
+      check(mv.movedTarget, SELF.before, selfForms, `seed ${seed} the moved note`, moved);
       expect(failed.has(mv.movedTarget)).toBe(false);
     });
   }
