@@ -376,6 +376,9 @@ describe('watch', () => {
         await until(() => seenFor('delete'), 20_000);
         const types = events.filter((e) => e.path === 'watched/new.md').map((e) => e.type);
         expect(types[0]).toBe('create');
+        // Events mode reports an update for a write whatever its size (v1 and v2 are equal).
+        expect(types.slice(1, -1)).toContain('update');
+        expect(types.slice(1, -1).every((t) => t === 'update')).toBe(true);
         expect(types.at(-1)).toBe('delete');
       } finally {
         unsubscribe?.();

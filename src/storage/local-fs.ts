@@ -77,6 +77,9 @@ const defaultRealpathNative = promisify(realpathCallback.native);
 export interface LocalFSOptions {
   ripgrepPath?: string | null;
   watchPollMs?: number | null;
+  /** Events mode: delay of the watcher's retry timer (`FolderWatcher`'s `retryMs`). Default
+   *  `WATCH_RETRY_MS`; for tests. */
+  watchRetryMs?: number;
   /** Cap for `writeBinary`. Defaults to `MAX_BINARY_BYTES`; text writes are unaffected. */
   maxBinaryBytes?: number;
   /** Forces whether the vault's filesystem folds letter case, instead of the one-time detection
@@ -326,6 +329,8 @@ export class LocalFSAdapter implements StorageAdapter {
   readonly caseInsensitive: boolean;
   private readonly rg: string | null;
   private readonly watchPollMs: number | null;
+  /** Set once by `create`. */
+  private watchRetryMs: number | undefined;
   private watcher: FolderWatcher | null = null;
   private readonly maxBinaryBytes: number;
   private readonly realpathNative: (absPath: string) => Promise<string>;
@@ -357,7 +362,7 @@ export class LocalFSAdapter implements StorageAdapter {
     const root = await fs.realpath(rootDir);
     const rg = await resolveRipgrepOption(opts.ripgrepPath);
     const caseInsensitive = opts.caseInsensitive ?? (await detectCaseInsensitive(root));
-    return new LocalFSAdapter(
+    const adapter = new LocalFSAdapter(
       root,
       rg,
       opts.watchPollMs ?? null,
@@ -367,6 +372,8 @@ export class LocalFSAdapter implements StorageAdapter {
       opts.identityOf ?? defaultIdentityOf,
       opts.listNames ?? ((absDir) => fs.readdir(absDir)),
     );
+    adapter.watchRetryMs = opts.watchRetryMs;
+    return adapter;
   }
 
   capabilities(): Caps {
@@ -1391,6 +1398,7 @@ export class LocalFSAdapter implements StorageAdapter {
     const watcher = new FolderWatcher({
       root: this.root,
       pollMs: this.watchPollMs,
+      ...(this.watchRetryMs !== undefined ? { retryMs: this.watchRetryMs } : {}),
       onChange,
       ...(onError ? { onError } : {}),
     });

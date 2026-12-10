@@ -107,10 +107,12 @@ watcher do not walk into links; a link named as the base folder or inside a name
 only when it leads to an ordinary place inside the vault (the watcher and
 the index's own events do not pass `assertInsideRoot`: the watcher, `src/storage/folder-watch.ts`,
 only lists folders and `lstat`s entries and never opens a file; it does not walk into an entry that
-is a link, and each time it has read a folder (a listing, or `lstat`s of names in it) it `lstat`s
-the folder itself again and uses what it read only if the folder is still a real directory, so a
-listing made through a link is thrown away; it takes new names only from a folder's listing and
-skips dot names and the reserved name; the index asks the adapter before it adds anything).
+is a link, and each time it has read a folder other than the vault root (a listing, or `lstat`s of
+names in it) it `lstat`s the folder itself again and uses what it read only if the folder is still
+a real directory, so a listing made through a link is thrown away; the vault root is checked for
+being there (and, with OS events, for being the same folder), not for its kind, since it is the
+real path the server was given; it takes new names only from a folder's listing and skips dot
+names and the reserved name; the index asks the adapter before it adds anything).
 
 Not covered:
 

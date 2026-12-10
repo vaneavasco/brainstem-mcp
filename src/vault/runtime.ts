@@ -214,7 +214,10 @@ export interface LocalRuntimeOptions {
 }
 
 /** The `code` of a watcher error when it is a string, `'unknown'` otherwise: the only part of a
- *  file-system error that is safe to log (the rest carries an absolute path). */
+ *  file-system error that is safe to log (the rest carries an absolute path). Besides system
+ *  codes this is the watcher's own `WATCH_RESUMED` (`WATCH_RESUMED_CODE`,
+ *  `src/storage/folder-watch.ts`): watching started again after a gap, so the reconcile pass that
+ *  every reported error starts is what catches up with changes made meanwhile. */
 export function watchErrorCode(error: unknown): string {
   const code = (error as { code?: unknown } | null | undefined)?.code;
   return typeof code === 'string' ? code : 'unknown';

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { LocalFSAdapter } from '../../src/storage/local-fs.ts';
 import type { ReconcileResult } from '../../src/vault/frontmatter-index.ts';
 import { createLocalRuntime, DEFAULT_VAULT_SETTINGS } from '../../src/vault/runtime.ts';
+import { proveWatching } from '../helpers/watch-ready.ts';
 
 let root: string;
 
@@ -350,6 +351,53 @@ describe('background reconcile', () => {
       await runtime.close();
     }
   });
+
+  it('keeps the index while the vault folder is away, and re-reads a note changed meanwhile', async () => {
+    await fs.writeFile(path.join(root, 'n.md'), '---\nv: 1\n---\n');
+    const away = `${root}-away`;
+    let reconcileErrors = 0;
+    // Windows refuses to rename a folder that is being watched: polling there.
+    const runtime = await createLocalRuntime({
+      vaultPath: root,
+      ripgrepPath: null,
+      reconcileMs: 0,
+      reconcileMinGapMs: 0,
+      watchPollMs: process.platform === 'win32' ? 50 : null,
+      createAdapter: (p, o) => LocalFSAdapter.create(p, { ...o, watchRetryMs: 50 }),
+      onReconcileError: () => {
+        reconcileErrors += 1;
+      },
+    });
+    let moved = false;
+    try {
+      await proveWatching({
+        write: (name) => fs.writeFile(path.join(root, name), 'x'),
+        seen: (name) => runtime.index.get(name) !== undefined,
+        stats: () => runtime.adapter.watchStats?.(),
+      });
+      const before = runtime.index.size();
+      const oldSize = runtime.index.get('n.md')?.size;
+      await fs.rename(root, away);
+      moved = true;
+      // Something changes in the folder while it is away.
+      await fs.writeFile(path.join(away, 'n.md'), '---\nv: 2\n---\nchanged while away\n');
+      // Where the system reports it (Linux, and polling), the watcher loses the root and asks
+      // for a reconcile, which fails without touching the index.
+      if (process.platform !== 'darwin') {
+        await waitFor(() => reconcileErrors >= 1, 10_000);
+        expect(reconcileErrors).toBeGreaterThanOrEqual(1);
+      }
+      expect(runtime.index.size()).toBe(before);
+      await fs.rename(away, root);
+      moved = false;
+      await waitFor(() => runtime.index.get('n.md')?.size !== oldSize, 10_000);
+      expect(runtime.index.get('n.md')?.frontmatter).toEqual({ v: 2 });
+      expect(runtime.index.size()).toBe(before);
+    } finally {
+      if (moved) await fs.rename(away, root);
+      await runtime.close();
+    }
+  }, 30_000);
 
   it('triggers one reconcile when the adapter watcher reports an error', async () => {
     const watcher = adapterWithWatcherErrors();

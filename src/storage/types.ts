@@ -133,7 +133,9 @@ export interface WatchStats {
   /** Folders tracked right now, the vault root included. */
   folders: number;
   /** Tracked folders that have no live OS watch (events mode), or whose last listing failed or
-   *  could not be confirmed (either mode), until a later listing of them succeeds. */
+   *  could not be confirmed (either mode), until a later listing of them succeeds. Equal to
+   *  `folders` when the vault folder itself is unreachable; it goes back down when the watcher
+   *  recovers. */
   failed: number;
 }
 
