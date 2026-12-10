@@ -432,6 +432,14 @@ describe('watch', () => {
     const stop = polled.watch((ev) => seen.push(ev.path));
     try {
       expect(polled.watchStats()).toMatchObject({ mode: 'polling', failed: 0 });
+      // A canary is only reported at the next 300 ms pass: a wide probe window, a long deadline.
+      await proveWatching({
+        write: (name) => fs.writeFile(path.join(root, name), 'x'),
+        seen: (name) => seen.includes(name),
+        stats: () => polled.watchStats(),
+        probeMs: 1_500,
+        totalMs: 10_000,
+      });
       await fs.writeFile(path.join(root, 'polled.md'), '# p');
       await until(() => seen.includes('polled.md'), 10_000);
       expect(seen).toContain('polled.md');
@@ -486,11 +494,13 @@ describe.skipIf(process.platform === 'win32')('the watcher and a FIFO', () => {
     const events: string[] = [];
     const unsubscribe = adapter.watch?.((e) => events.push(`${e.type}:${e.path}`));
     try {
-      // a file created before the first scan finished is "already there": retry a canary
-      for (let i = 0; i < 20 && !events.some((e) => e.startsWith('create:canary')); i += 1) {
-        await fs.writeFile(path.join(dir, `canary-${i}.md`), 'x');
-        await until(() => events.some((e) => e.startsWith('create:canary')), 300);
-      }
+      await proveWatching({
+        write: (name) => fs.writeFile(path.join(dir, name), 'x'),
+        seen: (name) => events.includes(`create:${name}`),
+        stats: () => adapter.watchStats(),
+        probeMs: 1_000,
+        totalMs: 10_000,
+      });
       execFileSync('mkfifo', [path.join(dir, 'pipe.md')]);
       await fs.writeFile(path.join(dir, 'plain.md'), '# plain\n');
       const deadline = Date.now() + 5_000;
