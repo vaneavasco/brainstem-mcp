@@ -299,7 +299,9 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
     return result;
   };
 
-  // One reconcile at a time. The timer simply skips a tick while a pass runs (the next tick is
+  // INVARIANT: one reconcile at a time, for every caller of `startPass` (the timer, watcher
+  // errors, the settling loop): a caller that finds `inFlight` set must wait for it or leave a
+  // trigger in `pending`, never start a second pass beside it. The timer simply skips a tick while a pass runs (the next tick is
   // soon enough). A watcher error is different: it means events were lost, so it is never
   // dropped. During a pass it is remembered and answered by one more pass; within `minGapMs` of
   // the last pass it is answered by one trailing pass when the gap ends, because a watcher that
@@ -445,7 +447,8 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
         startWatching();
         // The watcher is still attaching its watches: a note changed between this pass listing
         // its folder and the watcher reaching it would be seen by neither. Start after its first
-        // scan.
+        // scan. So readiness now includes that scan; `LocalFSAdapter`'s always settles (it never
+        // rejects), and an adapter without `watchReady` is not waited on.
         if (adapter.watchReady) await Promise.race([adapter.watchReady(), closeSignal]);
         if (closed) return;
         // The index is READY only once a pass over the disk has SUCCEEDED: that pass is what
@@ -453,6 +456,12 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
         // (proved: a folder unreadable for a moment) used to flip `ready` all the same, and a
         // count stayed wrong until the next timer pass, five minutes later.
         for (let attempt = 0; ; attempt += 1) {
+          // A pass may be running already (a watcher error during the first scan started one; a
+          // finishing pass can start the pending one from its `finally`): wait until none is, and
+          // start ours with nothing awaited between that check and `startPass()`. A pass that
+          // began before the first scan finished does not count as the settling pass.
+          while (inFlight) await inFlight;
+          if (closed) return;
           await startPass();
           if (lastPassOk) break;
           const wait = retryMs[attempt];
