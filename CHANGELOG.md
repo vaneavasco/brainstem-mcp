@@ -26,7 +26,9 @@ All notable changes to brainstem-mcp are recorded here. The format follows
   (nested values included: an array inside a frontmatter value counts element by element) is
   refused before its schema is checked (the SDK's `maxToolInputElements`, GHSA-46jr-4wx8-v453),
   so a small body of a million tiny elements can no longer make validation work through all of
-  them. The largest real inputs (20 paths, 20 operations, 20 notes) hold a few hundred at most.
+  them. The largest real inputs (20 paths, 20 operations, 20 notes) hold a few hundred at most; the one
+  legitimate input the bound does refuse is a single frontmatter value that is a list of more
+  than about ten thousand items.
 - The stdio server still answers the calls already running when its input ends: the newer SDK's
   stdio transport would have dropped them, so the server now feeds it through a pass-through, and
   a read error on stdin ends the server in order as before.
@@ -43,7 +45,8 @@ All notable changes to brainstem-mcp are recorded here. The format follows
   with nothing to install. On a 37,707-note vault (2026-12-09, p50): literal search with hits
   919-984 ms to 11-13 ms, a search matching nothing 4,703 ms to 60 ms. The packed bundle grows
   from about 0.43 MB to about 7.8 MB. The server looks for ripgrep once at start: bundled, then
-  `rg` on `PATH`, then the builtin engine; a candidate must answer `--version` within 10 seconds.
+  `rg` on `PATH`, then the builtin engine; the candidates must answer `--version` within one
+  deadline of 10 seconds for the whole check, and after a timeout `PATH` is not tried.
   CI runs each binary where a runner exists; the Intel macOS one is run once through Rosetta on
   the Apple silicon runner, which is not Intel hardware.
 - `brainstem_ping` gains `search.ripgrep` (`source`: `bundled` or `path`, and `version`) when

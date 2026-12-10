@@ -42,7 +42,7 @@ September's plan left ripgrep out of the bundle ("a later, measured decision"). 
 
 1. **Source.** The official release assets of `BurntSushi/ripgrep` 16.0.0 (MIT or Unlicense), unmodified; archive SHA-256 pinned in `scripts/ripgrep-vendor.ts` and checked before unpacking, not fetched at build time.
 2. **Layout.** `vendor/ripgrep/<platform>-<arch>/rg[.exe]`, the same relative path in a checkout (gitignored) and in the bundle, found from the entry file with `path.join(import.meta.dirname, '..', 'vendor', 'ripgrep')`.
-3. **Probe order at startup, once:** bundled binary, then `rg` on `PATH`, then the builtin engine; a candidate counts only if `--version` prints `ripgrep <x.y.z>` within 10 seconds; the probe never throws.
+3. **Probe order at startup, once:** bundled binary, then `rg` on `PATH`, then the builtin engine; a candidate counts only if `--version` prints `ripgrep <x.y.z>` within one deadline of 10 seconds shared by the whole probe (after a timeout `PATH` is not tried); the probe never throws.
 4. **Absolute paths only**: on Windows a bare name is looked up in the child's working directory (the vault) first.
 5. **No console window on Windows** (`windowsHide: true`).
 6. **Observable:** `brainstem_ping` `search.ripgrep` (`source`, `version`) and `search.bundledRipgrepError` (a short code, never a path).
