@@ -30,14 +30,22 @@ function requireCanvasPath(input: string): string {
 export function registerCanvasTools(server: McpServer, tc: ToolContext): void {
   const { adapter } = tc.runtime;
 
-  async function readCanvasOrEmpty(p: string): Promise<Canvas> {
+  /** The canvas and the hash of the text it was parsed from (null: the file does not exist). */
+  async function readCanvasOrEmpty(p: string): Promise<{ canvas: Canvas; hash: string | null }> {
     try {
-      return parseCanvas((await adapter.read(p)).content);
+      const file = await adapter.read(p);
+      return { canvas: parseCanvas(file.content), hash: file.hash };
     } catch (error) {
       if (error instanceof VaultError && error.code === 'NOT_FOUND')
-        return { nodes: [], edges: [] };
+        return { canvas: { nodes: [], edges: [] }, hash: null };
       throw error;
     }
+  }
+
+  /** Reads an existing canvas: what each read-modify-write below writes back, with its hash. */
+  async function readCanvas(p: string): Promise<{ canvas: Canvas; hash: string }> {
+    const file = await adapter.read(p);
+    return { canvas: parseCanvas(file.content), hash: file.hash };
   }
 
   server.registerTool(
@@ -83,8 +91,14 @@ export function registerCanvasTools(server: McpServer, tc: ToolContext): void {
       guarded(tc.log, async () => {
         const p = requireCanvasPath(path);
         return locked(tc, [p], async () => {
-          const { canvas, node: added } = addNode(await readCanvasOrEmpty(p), node);
-          const written = await adapter.write(p, serializeCanvas(canvas), { expectedHash });
+          const read = await readCanvasOrEmpty(p);
+          const { canvas, node: added } = addNode(read.canvas, node);
+          // Every write below carries the hash of the text it was computed from when the caller
+          // gave none: another program's edit in between is a CONFLICT, not overwritten. (A canvas
+          // that did not exist yet has no hash to carry: see the report on creating files.)
+          const written = await adapter.write(p, serializeCanvas(canvas), {
+            expectedHash: expectedHash ?? read.hash ?? undefined,
+          });
           // Also registers a freshly created canvas as an asset right away, so `[[x.canvas]]`
           // resolves without waiting for the filesystem watcher.
           applyNote(tc, written);
@@ -118,9 +132,11 @@ export function registerCanvasTools(server: McpServer, tc: ToolContext): void {
       guarded(tc.log, async () => {
         const p = requireCanvasPath(path);
         return locked(tc, [p], async () => {
-          const current = parseCanvas((await adapter.read(p)).content);
-          const { canvas, edge: added } = addEdge(current, edge);
-          const written = await adapter.write(p, serializeCanvas(canvas), { expectedHash });
+          const read = await readCanvas(p);
+          const { canvas, edge: added } = addEdge(read.canvas, edge);
+          const written = await adapter.write(p, serializeCanvas(canvas), {
+            expectedHash: expectedHash ?? read.hash,
+          });
           applyNote(tc, written);
           return okJson(
             { path: p, edge: added, hash: written.hash },
@@ -153,9 +169,11 @@ export function registerCanvasTools(server: McpServer, tc: ToolContext): void {
       guarded(tc.log, async () => {
         const p = requireCanvasPath(path);
         return locked(tc, [p], async () => {
-          const current = parseCanvas((await adapter.read(p)).content);
-          const { canvas, node } = updateNode(current, id, patch);
-          const written = await adapter.write(p, serializeCanvas(canvas), { expectedHash });
+          const read = await readCanvas(p);
+          const { canvas, node } = updateNode(read.canvas, id, patch);
+          const written = await adapter.write(p, serializeCanvas(canvas), {
+            expectedHash: expectedHash ?? read.hash,
+          });
           applyNote(tc, written);
           return okJson({ path: p, node, hash: written.hash }, `Updated node ${id} in ${p}.`);
         });
@@ -190,13 +208,15 @@ export function registerCanvasTools(server: McpServer, tc: ToolContext): void {
         }
         const p = requireCanvasPath(path);
         return locked(tc, [p], async () => {
-          const current = parseCanvas((await adapter.read(p)).content);
+          const read = await readCanvas(p);
           const { canvas, removedNodes, removedEdges, missing } = removeNodesAndEdges(
-            current,
+            read.canvas,
             nodeIds ?? [],
             edgeIds ?? [],
           );
-          const written = await adapter.write(p, serializeCanvas(canvas), { expectedHash });
+          const written = await adapter.write(p, serializeCanvas(canvas), {
+            expectedHash: expectedHash ?? read.hash,
+          });
           applyNote(tc, written);
           return okJson(
             { path: p, removedNodes, removedEdges, missing, hash: written.hash },

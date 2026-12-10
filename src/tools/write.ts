@@ -228,7 +228,11 @@ export function registerWriteTools(server: McpServer, tc: ToolContext): void {
               );
             }
             const updated = insertIntoSection(note.content, range, content, position ?? 'end');
-            const after = await adapter.write(p, updated, { expectedHash });
+            // The hash of the text just read, when the caller gave none: an edit another program
+            // makes between that read and this write is a CONFLICT, not overwritten.
+            const after = await adapter.write(p, updated, {
+              expectedHash: expectedHash ?? note.hash,
+            });
             applyNote(tc, after);
             return okJson(
               { path: after.path, bytes: after.meta.size, hash: after.hash },
