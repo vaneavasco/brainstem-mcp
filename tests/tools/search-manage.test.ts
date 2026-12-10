@@ -362,7 +362,7 @@ describe('vault_move / vault_delete', () => {
       base64: png,
       mimeType: 'image/png',
     });
-    // The chokidar watcher registers new assets asynchronously; do it deterministically here.
+    // The folder watcher registers new assets asynchronously; do it deterministically here.
     h.runtime.index.addAsset('att/img.png');
     h.runtime.index.addAsset('more/deep/img2.png');
     await h.call('vault_write', { path: 'uses.md', content: '![[att/img.png]]\n' });

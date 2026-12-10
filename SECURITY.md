@@ -69,8 +69,10 @@ the target of a link. The rule was run on a real NTFS disk mounted on Linux duri
 (typed names and link targets); the Windows cases are in the CI suite. Listing, search, the index and the file
 watcher do not walk into links; a link named as the base folder or inside a named path is followed
 only when it leads to an ordinary place inside the vault (the watcher and
-the index's own events do not pass `assertInsideRoot`: the watcher's `ignored` rule and
-`followSymlinks: false` cover them, and the index asks the adapter before it adds anything).
+the index's own events do not pass `assertInsideRoot`: the watcher, `src/storage/folder-watch.ts`,
+only lists folders and `lstat`s entries, never follows a link, never opens a file, takes new names
+only from a folder's listing and skips dot names and the reserved name; the index asks the adapter
+before it adds anything).
 
 Not covered:
 

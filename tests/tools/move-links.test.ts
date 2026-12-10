@@ -251,7 +251,7 @@ describe('vault_move — link rewriting', () => {
       base64: Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64'),
       mimeType: 'image/png',
     });
-    // The chokidar watcher registers new assets asynchronously; do it deterministically here.
+    // The folder watcher registers new assets asynchronously; do it deterministically here.
     h.runtime.index.addAsset('att/img.png');
     await h.call('vault_write', {
       path: 'a.md',

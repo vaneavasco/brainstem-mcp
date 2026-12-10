@@ -10,10 +10,10 @@ import {
 import path from 'node:path';
 import readline from 'node:readline';
 import { promisify } from 'node:util';
-import { watch as chokidarWatch } from 'chokidar';
 import picomatch from 'picomatch';
 import { sha256hex } from '../auth/hash.ts';
 import { compileSafeSearch, type SafeSearchMatcher } from '../vault/safe-regex.ts';
+import { FolderWatcher } from './folder-watch.ts';
 import {
   applyFrontmatterUpdate,
   joinFrontmatter,
@@ -63,6 +63,7 @@ import {
   type TextPatch,
   type Unsubscribe,
   VaultError,
+  type WatchStats,
   type WriteOpts,
 } from './types.ts';
 import { assertExpectedHash } from './write-gate.ts';
@@ -325,6 +326,7 @@ export class LocalFSAdapter implements StorageAdapter {
   readonly caseInsensitive: boolean;
   private readonly rg: string | null;
   private readonly watchPollMs: number | null;
+  private watcher: FolderWatcher | null = null;
   private readonly maxBinaryBytes: number;
   private readonly realpathNative: (absPath: string) => Promise<string>;
   private readonly identityOf: (absPath: string) => Promise<FileIdentity | null>;
@@ -1386,36 +1388,21 @@ export class LocalFSAdapter implements StorageAdapter {
   // ---- watch ---------------------------------------------------------------
 
   watch(onChange: (event: ChangeEvent) => void, onError?: (error: unknown) => void): Unsubscribe {
-    const watcher = chokidarWatch(this.root, {
-      ignoreInitial: true,
-      // Links are kept out of the watch today only because the `ignored` callback below drops
-      // anything that is not a plain file or a folder; this states it outright, so a link that
-      // leads into the reserved or a hidden folder is never walked.
-      followSymlinks: false,
-      ignored: (absPath: string, stats?: Stats) => {
-        if (absPath === this.root) return false;
-        if (path.basename(absPath).startsWith('.')) return true;
-        // chokidar puts an fs.watch on every file it tracks; on macOS that OPENS the file (kqueue
-        // needs a descriptor), and opening a FIFO blocks until a writer comes — never, here. So
-        // anything that is not a plain file or a folder is not watched at all (a FIFO or socket
-        // named like a note was never a note: no listing shows it). Measured: a FIFO in the vault
-        // froze the whole suite on macOS, three runs in a row, while Linux never noticed.
-        if (stats !== undefined && !stats.isFile() && !stats.isDirectory()) return true;
-        return isReservedName(path.relative(this.root, absPath).split(path.sep)[0] as string);
-      },
-      awaitWriteFinish: false,
-      ...(this.watchPollMs
-        ? { usePolling: true, interval: this.watchPollMs, binaryInterval: this.watchPollMs }
-        : {}),
+    const watcher = new FolderWatcher({
+      root: this.root,
+      pollMs: this.watchPollMs,
+      onChange,
+      ...(onError ? { onError } : {}),
     });
-    watcher.on('add', (abs) => onChange({ type: 'create', path: this.rel(abs) }));
-    watcher.on('change', (abs) => onChange({ type: 'update', path: this.rel(abs) }));
-    watcher.on('unlink', (abs) => onChange({ type: 'delete', path: this.rel(abs) }));
-    // chokidar's own inotify/fsevents/polling backend surfaces a queue overflow or similar here —
-    // never thrown, so an unhandled listener is silent unless a caller wires this in.
-    if (onError) watcher.on('error', onError);
+    this.watcher = watcher;
     return () => {
-      void watcher.close();
+      watcher.close();
+      if (this.watcher === watcher) this.watcher = null;
     };
+  }
+
+  /** Stats of the watcher the most recent `watch()` started; null when none is running. */
+  watchStats(): WatchStats | null {
+    return this.watcher ? this.watcher.stats() : null;
   }
 }

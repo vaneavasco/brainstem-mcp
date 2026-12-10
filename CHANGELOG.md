@@ -6,6 +6,13 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The vault watcher now holds one OS watch per folder instead of one per file (a vault of about
+  37,700 notes in 76 folders needed about 37,800 watches against a Linux per-user limit of 65,536,
+  and macOS opened one file per note); chokidar is no longer a dependency. With `VAULT_WATCH_POLL_MS`
+  set, polling is a timed scan of the folders.
+
 ## [0.9.0] — 2026-12-10
 
 ### Security

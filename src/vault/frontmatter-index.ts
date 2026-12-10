@@ -600,7 +600,7 @@ export class FrontmatterIndex {
         return;
       }
       void this.refreshPath(adapter, event.path).catch(() => {
-        /* a transient read failure leaves the previous entry in place; the next event or TTL rebuild fixes it */
+        /* a transient read failure leaves the previous entry in place; the next event or the reconcile pass fixes it */
       });
     }, onError);
   }

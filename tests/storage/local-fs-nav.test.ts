@@ -7,6 +7,11 @@ import type { ChangeEvent, StorageAdapter } from '../../src/storage/types.ts';
 import { VaultError } from '../../src/storage/types.ts';
 import { TEST_RIPGREP } from '../helpers/ripgrep.ts';
 
+async function until(condition: () => boolean, ms: number): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline && !condition()) await new Promise((r) => setTimeout(r, 25));
+}
+
 let root: string;
 let vault: LocalFSAdapter;
 
@@ -303,7 +308,7 @@ describe('reserved _brainstem directory', () => {
 // event: a retrying canary (a freshly named file, each attempt waited on individually) saw NOTHING
 // across 20 s and dozens of attempts, while `watchPollMs` polling mode — exercised by the very
 // next test, on the very same adapter — worked and passed. That rules out a path-computation bug
-// in `rel()`/`watch()` here (the two modes share every line of that code; only chokidar's
+// in `rel()`/`watch()` here (the two modes share every line of that code; only the watcher's
 // `usePolling` option differs) and points at the native backend itself being unavailable in this
 // specific sandboxed/virtualized environment — a known category of limitation for GitHub Actions
 // macOS runners, not something a developer's own Mac is expected to hit. `CI_DARWIN_NATIVE_WATCH_BROKEN`
@@ -320,22 +325,22 @@ describe('watch', () => {
       const unsubscribe = adapter.watch?.((e) => events.push(e));
       expect(unsubscribe).toBeTypeOf('function');
       // Everything from here on runs inside try/finally: an assertion (or a timeout loop simply
-      // finding nothing) throwing before `unsubscribe()` ran left a chokidar watcher — and its
+      // finding nothing) throwing before `unsubscribe()` ran left a watcher — and its
       // live fs.watch handles — orphaned for the rest of THIS WORKER's process, which is what
       // actually produced a 6-HOUR HUNG CI JOB the one time this test failed under an earlier,
       // less careful version of itself: Node never exits while a handle like that stays open, so
       // the whole job just sat there until GitHub's own 6 h ceiling killed it. `unsubscribe()`
       // now runs unconditionally, first, in `finally`, however this test ends.
       try {
-        // A fixed sleep to "let chokidar finish its initial scan" is exactly the kind of race
+        // A fixed sleep to "let the watcher finish its initial scan" is exactly the kind of race
         // that showed up on CI as flat-out missing events (docs/plans/2026-09-21-claude-desktop
         // -integration.md phase 6 triage, item H). Reproduced locally on Linux with the ORIGINAL
-        // 300ms-sleep version of this test: chokidar's own initial directory scan is
+        // 300ms-sleep version of this test: the watcher's own initial directory scan is
         // asynchronous, and a file created before that scan has observed the directory is
-        // indistinguishable, to chokidar, from one that was already there when watching began —
+        // indistinguishable, to the watcher, from one that was already there when watching began —
         // with `ignoreInitial: true` that file's own "create" is simply never emitted, no matter
         // how long anything then waits. A single canary has the identical race, so this retries a
-        // fresh one — a real, escalating wait, not a hope — until chokidar proves, by actually
+        // fresh one — a real, escalating wait, not a hope — until the watcher proves, by actually
         // emitting a create for a file created after this loop starts probing, that its scan is
         // behind it and new files are being tracked for real.
         const canaryDeadline = Date.now() + 5_000;
@@ -351,18 +356,16 @@ describe('watch', () => {
         }
         expect(canarySeen).toBe(true);
 
+        // One step at a time, each waited for: a file created and removed again before the
+        // watcher has listed its new folder is never seen, by design.
+        const seenFor = (type: string) =>
+          events.some((e) => e.path === 'watched/new.md' && e.type === type);
         await vault.write('watched/new.md', 'v1');
+        await until(() => seenFor('create'), 20_000);
         await vault.write('watched/new.md', 'v2');
+        await until(() => seenFor('update'), 20_000);
         await fs.rm(path.join(root, 'watched/new.md'));
-        // 20 s, not 5: on a machine busy writing thousands of fixture files for other suites the
-        // watcher's events arrive late, and this test is about what arrives, not how fast.
-        const deadline = Date.now() + 20_000;
-        while (
-          Date.now() < deadline &&
-          !events.some((e) => e.type === 'delete' && e.path === 'watched/new.md')
-        ) {
-          await new Promise((r) => setTimeout(r, 50));
-        }
+        await until(() => seenFor('delete'), 20_000);
         const types = events.filter((e) => e.path === 'watched/new.md').map((e) => e.type);
         expect(types[0]).toBe('create');
         expect(types.at(-1)).toBe('delete');
@@ -420,21 +423,59 @@ describe('watch', () => {
     30_000,
   );
 
-  it('watch() honours watchPollMs by using chokidar polling', async () => {
+  it('watch() honours watchPollMs: watchStats reports polling, events without it, null after stop', async () => {
     const polled = await LocalFSAdapter.create(root, { ripgrepPath: null, watchPollMs: 300 });
+    expect(polled.watchStats()).toBeNull();
     const seen: string[] = [];
     const stop = polled.watch((ev) => seen.push(ev.path));
-    await new Promise((r) => setTimeout(r, 400));
-    await fs.writeFile(path.join(root, 'polled.md'), '# p');
-    await new Promise((r) => setTimeout(r, 1200));
-    stop();
-    expect(seen).toContain('polled.md');
-    expect(polled.capabilities().watch).toBe(true);
+    try {
+      expect(polled.watchStats()).toMatchObject({ mode: 'polling', failed: 0 });
+      await fs.writeFile(path.join(root, 'polled.md'), '# p');
+      await until(() => seen.includes('polled.md'), 10_000);
+      expect(seen).toContain('polled.md');
+      expect(polled.capabilities().watch).toBe(true);
+    } finally {
+      stop();
+    }
+    expect(polled.watchStats()).toBeNull();
+
+    const native = await LocalFSAdapter.create(root, { ripgrepPath: null });
+    const stopNative = native.watch(() => {});
+    try {
+      expect(native.watchStats()).toMatchObject({ mode: 'events' });
+    } finally {
+      stopNative();
+    }
+    expect(native.watchStats()).toBeNull();
+  });
+
+  it('holds one watch per folder: 300 files in 3 folders make 4 folders', async () => {
+    const big = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-watch-300-')));
+    try {
+      for (const folder of ['a', 'b', 'c']) {
+        await fs.mkdir(path.join(big, folder));
+        await Promise.all(
+          Array.from({ length: 100 }, (_, i) =>
+            fs.writeFile(path.join(big, folder, `note-${i}.md`), `# ${i}\n`),
+          ),
+        );
+      }
+      const adapter = await LocalFSAdapter.create(big, { ripgrepPath: null });
+      const stop = adapter.watch(() => {});
+      try {
+        await until(() => adapter.watchStats()?.folders === 4, 10_000);
+        expect(adapter.watchStats()).toEqual({ mode: 'events', folders: 4, failed: 0 });
+      } finally {
+        stop();
+      }
+    } finally {
+      await fs.rm(big, { recursive: true, force: true });
+    }
   });
 });
 
 describe.skipIf(process.platform === 'win32')('the watcher and a FIFO', () => {
-  it('never watches a FIFO — chokidar would fs.watch it, which opens it on macOS and never returns', async () => {
+  it('never opens a FIFO — opening one on macOS blocks until a writer comes, which never happens', async () => {
     const { execFileSync } = await import('node:child_process');
     const dir = await fs.realpath(
       await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-watch-fifo-')),
@@ -443,7 +484,11 @@ describe.skipIf(process.platform === 'win32')('the watcher and a FIFO', () => {
     const events: string[] = [];
     const unsubscribe = adapter.watch?.((e) => events.push(`${e.type}:${e.path}`));
     try {
-      await new Promise((r) => setTimeout(r, 200)); // past the initial scan
+      // a file created before the first scan finished is "already there": retry a canary
+      for (let i = 0; i < 20 && !events.some((e) => e.startsWith('create:canary')); i += 1) {
+        await fs.writeFile(path.join(dir, `canary-${i}.md`), 'x');
+        await until(() => events.some((e) => e.startsWith('create:canary')), 300);
+      }
       execFileSync('mkfifo', [path.join(dir, 'pipe.md')]);
       await fs.writeFile(path.join(dir, 'plain.md'), '# plain\n');
       const deadline = Date.now() + 5_000;

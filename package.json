@@ -59,7 +59,6 @@
     "@modelcontextprotocol/express": "2.0.2",
     "@modelcontextprotocol/node": "2.1.2",
     "@modelcontextprotocol/server": "2.4.0",
-    "chokidar": "^5.0.0",
     "commander": "15.0.0",
     "date-fns": "^4.4.0",
     "diff": "^9.0.0",

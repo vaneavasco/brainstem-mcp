@@ -314,22 +314,47 @@ describe('mutation helpers', () => {
   });
 });
 
+async function waitUntil(condition: () => boolean, ms: number): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline && !condition()) await new Promise((r) => setTimeout(r, 25));
+}
+
+// A file created before a watcher's first scan ends counts as already there and raises no event,
+// so write a fresh canary until the index sees one: that proves new files are tracked.
+async function canary(
+  write: (name: string) => Promise<unknown>,
+  seen: (name: string) => boolean,
+  ext = '.md',
+): Promise<void> {
+  for (let i = 0; i < 40; i += 1) {
+    const name = `canary-${i}${ext}`;
+    await write(name);
+    await waitUntil(() => seen(name), 250);
+    if (seen(name)) return;
+  }
+  throw new Error('the watcher never reported a new file');
+}
+
 describe('attach', () => {
   it('follows filesystem changes through the adapter watcher', async () => {
     const index = await FrontmatterIndex.build(vault);
     const detach = index.attach(vault);
-    await new Promise((r) => setTimeout(r, 300));
-    await vault.write('live.md', '---\ntype: live\n---\n');
-    const deadline = Date.now() + 5000;
-    while (Date.now() < deadline && !index.get('live.md'))
-      await new Promise((r) => setTimeout(r, 50));
-    expect(index.get('live.md')?.frontmatter).toEqual({ type: 'live' });
-    await fs.rm(path.join(root, 'live.md'));
-    const deadline2 = Date.now() + 5000;
-    while (Date.now() < deadline2 && index.get('live.md'))
-      await new Promise((r) => setTimeout(r, 50));
-    expect(index.get('live.md')).toBeUndefined();
-    detach();
+    try {
+      // A file created before the watcher's first scan ends counts as already there: write a
+      // fresh canary until the index sees one, which proves new files are tracked.
+      await canary(
+        (name) => vault.write(name, '---\ntype: canary\n---\n'),
+        (name) => index.get(name) !== undefined,
+      );
+      await vault.write('live.md', '---\ntype: live\n---\n');
+      await waitUntil(() => index.get('live.md') !== undefined, 5000);
+      expect(index.get('live.md')?.frontmatter).toEqual({ type: 'live' });
+      await fs.rm(path.join(root, 'live.md'));
+      await waitUntil(() => index.get('live.md') === undefined, 5000);
+      expect(index.get('live.md')).toBeUndefined();
+    } finally {
+      detach();
+    }
   });
 });
 
@@ -420,32 +445,32 @@ describe('assets via watch', () => {
     const wVault = await LocalFSAdapter.create(wRoot, { ripgrepPath: null, watchPollMs: 300 });
     const index = await FrontmatterIndex.build(wVault);
     const detach = index.attach(wVault);
-    await new Promise((r) => setTimeout(r, 400));
+    try {
+      await canary(
+        (name) => wVault.writeBinary(name, PNG_BYTES, 'image/png'),
+        (name) => index.assets().has(name),
+        '.png',
+      );
 
-    await wVault.writeBinary('img2.png', PNG_BYTES, 'image/png');
-    const created = Date.now() + 5000;
-    while (Date.now() < created && !index.assets().has('img2.png'))
-      await new Promise((r) => setTimeout(r, 50));
-    expect(index.assets().has('img2.png')).toBe(true);
+      await wVault.writeBinary('img2.png', PNG_BYTES, 'image/png');
+      await waitUntil(() => index.assets().has('img2.png'), 5000);
+      expect(index.assets().has('img2.png')).toBe(true);
 
-    await wVault.move('img2.png', 'moved/img2.png');
-    const moved = Date.now() + 5000;
-    while (
-      Date.now() < moved &&
-      (index.assets().has('img2.png') || !index.assets().has('moved/img2.png'))
-    )
-      await new Promise((r) => setTimeout(r, 50));
-    expect(index.assets().has('img2.png')).toBe(false);
-    expect(index.assets().has('moved/img2.png')).toBe(true);
+      await wVault.move('img2.png', 'moved/img2.png');
+      await waitUntil(
+        () => !index.assets().has('img2.png') && index.assets().has('moved/img2.png'),
+        5000,
+      );
+      expect(index.assets().has('img2.png')).toBe(false);
+      expect(index.assets().has('moved/img2.png')).toBe(true);
 
-    await wVault.softDelete('moved/img2.png', true);
-    const deleted = Date.now() + 5000;
-    while (Date.now() < deleted && index.assets().has('moved/img2.png'))
-      await new Promise((r) => setTimeout(r, 50));
-    expect(index.assets().has('moved/img2.png')).toBe(false);
-
-    detach();
-    await fs.rm(wRoot, { recursive: true, force: true });
+      await wVault.softDelete('moved/img2.png', true);
+      await waitUntil(() => !index.assets().has('moved/img2.png'), 5000);
+      expect(index.assets().has('moved/img2.png')).toBe(false);
+    } finally {
+      detach();
+      await fs.rm(wRoot, { recursive: true, force: true });
+    }
   });
 });
 

@@ -175,6 +175,8 @@ export interface StorageAdapter {
   /** `onError` surfaces the underlying watcher's own error event (e.g. an inotify overflow);
    *  optional so adapters/tests that don't wire it stay valid. */
   watch?(onChange: (e: ChangeEvent) => void, onError?: (error: unknown) => void): Unsubscribe;
+  /** Stats of the running watcher (folders tracked, folders without an OS watch); null when none. */
+  watchStats?(): WatchStats | null;
   capabilities(): Caps;
   /** True when the adapter detected (or was told) that the filesystem holding the vault folds
    *  letter case — a vault path is exact on every platform, so an adapter that sets this refuses
