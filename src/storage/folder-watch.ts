@@ -113,6 +113,14 @@ interface Survey {
   stamps: Map<string, string | null> | null;
 }
 
+/** What the events of one folder since its last flush said: the names they gave (null: an event
+ *  without one), and whether any was not of the `change` type (`rename`, or another), which only
+ *  a listing can answer. */
+interface Queued {
+  names: Set<string | null>;
+  rename: boolean;
+}
+
 /** What `confirm` decided. `handled`: nothing read may be used, and what was found (a folder
  *  gone, a link or a file in its place, a lost or replaced folder) has been dealt with. */
 type Confirmation = 'real' | 'handled' | 'unconfirmed';
@@ -161,7 +169,9 @@ const byRel = (a: Folder, b: Folder): number => (a.rel < b.rel ? -1 : a.rel > b.
  * It only ever lists folders and `lstat`s entries and never opens a file. It never walks into an
  * entry that is a link, and it confirms a folder with `lstat` after reading it and before using
  * what it read there (`confirm`, which also says what that does not cover). New names enter only
- * from a folder listing, never from an event's file name.
+ * from a folder listing, never from an event's file name. A flush lists the folder, except when
+ * all of its events since the last flush were of the `change` type and named known entries: those
+ * names are `lstat`ed instead (`flushFolder`). A `rename` event is always answered by a listing.
  *
  * Failure model (events mode; polling mode differs where it says so):
  *
@@ -204,7 +214,7 @@ export class FolderWatcher {
   private readonly retryMs: number;
   private readonly settleTicks: number;
   private readonly folders = new Map<string, Folder>();
-  private readonly queue = new Map<string, Set<string | null>>();
+  private readonly queue = new Map<string, Queued>();
   private readonly idleWaiters: (() => void)[] = [];
   private tail: Promise<void> = Promise.resolve();
   private active = 0;
@@ -494,7 +504,7 @@ export class FolderWatcher {
   private relistParent(rel: string): void {
     const [parentRel, name] = splitRel(rel);
     const parent = this.folders.get(parentRel);
-    if (parent) this.onWatchEvent(parent, name);
+    if (parent) this.onWatchEvent(parent, name, 'rename');
   }
 
   // ---- listing -------------------------------------------------------------
@@ -656,8 +666,8 @@ export class FolderWatcher {
       return;
     }
     try {
-      const handle = this.watchDir(folder.abs, (_eventType, filename) =>
-        this.onWatchEvent(folder, filename),
+      const handle = this.watchDir(folder.abs, (eventType, filename) =>
+        this.onWatchEvent(folder, filename, eventType),
       );
       handle.on('error', (error) => this.onHandleError(folder, handle, error));
       folder.handle = handle;
@@ -850,15 +860,18 @@ export class FolderWatcher {
 
   // ---- events mode ---------------------------------------------------------
 
-  private onWatchEvent(folder: Folder, filename: string | null): void {
+  /** `eventType` as the OS gave it: `change` (a file's content or metadata) or `rename` (an entry
+   *  added, removed or renamed; also anything else). */
+  private onWatchEvent(folder: Folder, filename: string | null, eventType: string): void {
     if (this.closed) return;
     if (filename !== null && this.ignoredName(folder.rel, filename)) return;
-    let names = this.queue.get(folder.rel);
-    if (!names) {
-      names = new Set();
-      this.queue.set(folder.rel, names);
+    let queued = this.queue.get(folder.rel);
+    if (!queued) {
+      queued = { names: new Set(), rename: false };
+      this.queue.set(folder.rel, queued);
     }
-    names.add(filename);
+    queued.names.add(filename);
+    if (eventType !== 'change') queued.rename = true;
     this.armFlush();
   }
 
@@ -873,24 +886,32 @@ export class FolderWatcher {
     this.flushTimer.unref();
   }
 
-  private async flush(batch: [string, Set<string | null>][]): Promise<void> {
-    for (const [rel, names] of batch) {
+  private async flush(batch: [string, Queued][]): Promise<void> {
+    for (const [rel, queued] of batch) {
       // While the root is lost the retry tick lists everything once it is back.
       if (this.closed || this.rootLost) return;
       const folder = this.folders.get(rel);
       if (!folder) continue;
       try {
-        await this.flushFolder(folder, names);
+        await this.flushFolder(folder, queued);
       } catch (error) {
         this.fail(error);
       }
     }
   }
 
-  private async flushFolder(folder: Folder, names: Set<string | null>): Promise<void> {
-    // A folder whose last listing was not used goes through a listing: what is known may be stale.
+  /**
+   * Only `change` events whose names are all known take the `lstat` route. A `rename` event goes
+   * through a listing whatever it names: a rename can be reported with the old name alone, and on
+   * a disk that ignores letter case the old name still answers `lstat`, so only a listing shows
+   * what is there now. So does a folder whose last listing was not used (what is known may be
+   * stale), and an event without a name or with a name not known.
+   */
+  private async flushFolder(folder: Folder, queued: Queued): Promise<void> {
+    const names = queued.names;
     const allKnown =
       !folder.unconfirmed &&
+      !queued.rename &&
       [...names].every((n) => n !== null && (folder.files.has(n) || folder.subs.has(n)));
     if (allKnown) {
       const probes = new Map<string, Probe>();

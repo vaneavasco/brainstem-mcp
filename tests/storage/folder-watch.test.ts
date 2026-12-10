@@ -49,7 +49,10 @@ interface Fake {
   attempts: Map<string, number>;
   /** Watches closed, per folder. */
   closes: Map<string, number>;
-  fire: (folder: string, name: string | null) => void;
+  /** Raises an OS event on a folder's watch. `type` defaults to `'change'`: before the watcher
+   *  told the two types apart, every event took the route a `'change'` event takes now, so the
+   *  default keeps each older test meaning what it meant. */
+  fire: (folder: string, name: string | null, type?: 'rename' | 'change') => void;
 }
 
 function start(extra: Partial<FolderWatcherOptions> = {}, failFor: string[] = []): Fake {
@@ -89,10 +92,10 @@ function start(extra: Partial<FolderWatcherOptions> = {}, failFor: string[] = []
     ...extra,
   });
   watchers.push(watcher);
-  const fire = (folder: string, name: string | null) => {
+  const fire = (folder: string, name: string | null, type: 'rename' | 'change' = 'change') => {
     const l = listeners.get(folder);
     if (!l) throw new Error(`no watch on "${folder}"`);
-    l('rename', name);
+    l(type, name);
   };
   return {
     watcher,
@@ -339,6 +342,56 @@ describe('FolderWatcher (events, fake watches)', () => {
     f.fire('', 'note.md');
     await f.watcher.whenIdle();
     expect(sorted(f.events)).toEqual(['create note.md', 'delete Note.md']);
+  });
+
+  it('a known file renamed with only its old name in a rename event: delete the old, create the new', async () => {
+    await write('a.md');
+    const f = start();
+    await f.watcher.ready;
+    await fs.rename(path.join(root, 'a.md'), path.join(root, 'b.md'));
+    f.fire('', 'a.md', 'rename');
+    await f.watcher.whenIdle();
+    expect(sorted(f.events)).toEqual(['create b.md', 'delete a.md']);
+  });
+
+  it('a case-only rename with only the old name in a rename event: delete it, create the new one', async () => {
+    await write('Note.md');
+    const f = start();
+    await f.watcher.ready;
+    // Through a temporary name: a disk that ignores letter case may refuse a case-only rename.
+    await fs.rename(path.join(root, 'Note.md'), path.join(root, 'note.tmp'));
+    await fs.rename(path.join(root, 'note.tmp'), path.join(root, 'note.md'));
+    // On a disk that ignores case `Note.md` still answers `lstat`; the listing has the real name.
+    f.fire('', 'Note.md', 'rename');
+    await f.watcher.whenIdle();
+    expect(sorted(f.events)).toEqual(['create note.md', 'delete Note.md']);
+  });
+
+  it('a change event for a known file is handled without a listing; a rename event in the batch lists', async () => {
+    await write('a.md');
+    const f = start();
+    await f.watcher.ready;
+    let listings = 0;
+    const real = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(fs, 'readdir').mockImplementation(((p: string, ...rest: unknown[]) => {
+      if (path.resolve(String(p)) === root) listings += 1;
+      return real(p, ...rest);
+    }) as never);
+    try {
+      await write('a.md', 'a longer text');
+      f.fire('', 'a.md', 'change');
+      await f.watcher.whenIdle();
+      expect(f.events).toEqual([{ type: 'update', path: 'a.md' }]);
+      expect(listings).toBe(0);
+      f.events.length = 0;
+      f.fire('', 'a.md', 'change');
+      f.fire('', 'a.md', 'rename');
+      await f.watcher.whenIdle();
+      expect(f.events).toEqual([{ type: 'update', path: 'a.md' }]);
+      expect(listings).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('never reports or enters hidden or reserved entries', async () => {
