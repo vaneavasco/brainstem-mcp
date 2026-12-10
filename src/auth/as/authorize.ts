@@ -351,11 +351,11 @@ export function createAuthorizeRouter(config: Config, logger: Logger, auth: Auth
 
       // The code is self-contained (carries its own copy of the pending
       // row's binding fields) so it stays checkable after the pending row is
-      // gone; deleting the pending row here — rather than leaving it for the
-      // token exchange — is what makes a replayed approve 400 instead of
-      // silently minting a second code.
+      // gone. `issueCode` deletes the pending row and stores the code in ONE
+      // store step: that is what makes a replayed approve, and two approvals
+      // at the same moment, mint one code and answer the rest 400.
       const code = randomToken(32);
-      await auth.store.putCode(sha256hex(code), {
+      const issued = await auth.store.issueCode(pending.id, sha256hex(code), {
         pendingId: pending.id,
         clientId: pending.clientId,
         clientName: pending.clientName,
@@ -365,7 +365,17 @@ export function createAuthorizeRouter(config: Config, logger: Logger, auth: Auth
         scope: pending.scope,
         expiresAt: now + CODE_TTL_MS,
       });
-      await auth.store.deletePending(pending.id);
+      if (!issued) {
+        res
+          .status(400)
+          .send(
+            renderErrorPage(
+              'Session expired',
+              'This authorization request has expired or was already used. Go back to Claude and start again.',
+            ),
+          );
+        return;
+      }
       logger.info({ clientName: pending.clientName }, 'oauth authorization code issued');
       redirectCode(res, pending.redirectUri, code, pending.state, iss);
     },

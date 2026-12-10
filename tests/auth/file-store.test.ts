@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { randomToken, sha256hex } from '../../src/auth/hash.ts';
 import {
   FileTokenStore,
@@ -68,74 +68,346 @@ describe('FileTokenStore', () => {
     expect(await fs.readdir(path.dirname(file))).toEqual(['state.json']); // no leftover .tmp
   });
 
-  it('consumeCode answers ok, reused or invalid', async () => {
+  it('loses no revocation when reads run between back-to-back writes', async () => {
+    for (let round = 0; round < 30; round++) {
+      const f = path.join(dir, `round-${round}`, 'state.json');
+      const store = await FileTokenStore.open(f);
+      await store.putToken('t', tok({ familyId: 'fam', expiresAt: 9e15 }));
+      let stop = false;
+      const readers = Array.from({ length: 4 }, () =>
+        (async () => {
+          while (!stop) await store.getToken('t');
+        })(),
+      );
+      for (let k = 0; k < 5; k++) void store.putToken(`o${k}`, tok({ familyId: 'o' }));
+      await store.revokeFamily('fam', 1);
+      for (let k = 0; k < 5; k++) await store.putToken(`p${k}`, tok({ familyId: 'o' }));
+      stop = true;
+      await Promise.all(readers);
+      expect((await store.getToken('t'))?.revokedAt).toBe(1);
+      expect((await (await FileTokenStore.open(f)).getToken('t'))?.revokedAt).toBe(1);
+    }
+  });
+
+  it('a read held open mid-reload does not undo a write queued after it', async () => {
+    // The old shape: write M1 renamed but its stamp not yet taken, a read reloads M1's file, a
+    // second write M2 applies to the document, the read then replaces the document with M1's.
+    // Holds are placed on the file's stat after a rename and on the read of its content.
     const store = await FileTokenStore.open(file);
-    await store.putCode('h', codeRec({ expiresAt: 1_000 }));
-    expect(await store.consumeCode('h', 1_500, 'f')).toEqual({ status: 'invalid' }); // expired
-    expect(await store.consumeCode('nope', 1_000, 'f')).toEqual({ status: 'invalid' });
-    await store.putCode('h2', codeRec({ expiresAt: 5_000 }));
-    const first = await store.consumeCode('h2', 1_000, 'fam-a');
-    expect(first).toMatchObject({ status: 'ok', record: { pendingId: 'p', familyId: 'fam-a' } });
-    const second = await store.consumeCode('h2', 1_001, 'fam-b');
-    expect(second).toMatchObject({
-      status: 'reused',
-      record: { familyId: 'fam-a', usedAt: 1_000 },
+    const realStat = fs.stat.bind(fs);
+    const realRename = fs.rename.bind(fs);
+    const realReadFile = fs.readFile.bind(fs);
+    let armed = false;
+    const statGates: Array<() => void> = [];
+    let heldStats = 0;
+    let readGate: (() => void) | undefined;
+    let readHeld = false;
+    const statSpy = vi.spyOn(fs, 'stat').mockImplementation((async (p: unknown, o?: unknown) => {
+      if (armed && p === file) {
+        armed = false;
+        heldStats++;
+        await new Promise<void>((resolve) => statGates.push(resolve));
+      }
+      return realStat(p as string, o as never);
+    }) as never);
+    const renameSpy = vi.spyOn(fs, 'rename').mockImplementation((async (a: string, b: string) => {
+      await realRename(a, b);
+      if (b === file) armed = true;
+    }) as never);
+    const readSpy = vi.spyOn(fs, 'readFile').mockImplementation((async (
+      p: unknown,
+      o?: unknown,
+    ) => {
+      const content = await realReadFile(p as string, o as never);
+      if (p === file && !readHeld && readGate === undefined) {
+        readHeld = true;
+        await new Promise<void>((resolve) => {
+          readGate = resolve;
+        });
+      }
+      return content;
+    }) as never);
+    const until = async (cond: () => boolean, ms: number): Promise<void> => {
+      const end = Date.now() + ms;
+      while (!cond() && Date.now() < end) await new Promise((r) => setTimeout(r, 5));
+    };
+    try {
+      const p1 = store.putToken('a', tok());
+      const p2 = store.putToken('b', tok());
+      await until(() => heldStats >= 1, 2_000);
+      const reader = store.getToken('a');
+      await until(() => readHeld, 300); // never true when reads wait their turn in the queue
+      statGates.shift()?.();
+      await until(() => heldStats >= 2, 500);
+      readGate?.(); // the held read now finishes, after the second write was applied
+      await new Promise((r) => setTimeout(r, 20));
+      // let everything still waiting go, so the three calls can finish
+      const timer = setInterval(() => {
+        while (statGates.length > 0) statGates.shift()?.();
+        readGate?.();
+      }, 5);
+      try {
+        await Promise.all([p1, p2, reader]);
+      } finally {
+        clearInterval(timer);
+      }
+    } finally {
+      statSpy.mockRestore();
+      renameSpy.mockRestore();
+      readSpy.mockRestore();
+    }
+    expect(await store.getToken('a')).toBeDefined();
+    expect(await store.getToken('b')).toBeDefined();
+    expect(await (await FileTokenStore.open(file)).getToken('b')).toBeDefined();
+  });
+
+  it('a failed write leaves the document, no temp file, and the queue usable', async () => {
+    const store = await FileTokenStore.open(file);
+    await store.putToken('good', tok());
+    const spy = vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('disk says no'));
+    try {
+      const failing = store.putToken('bad', tok());
+      const behind = store.getToken('bad'); // queued behind the failing write
+      await expect(failing).rejects.toThrow('disk says no');
+      expect(await behind).toBeUndefined();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await store.getToken('good')).toBeDefined();
+    expect(await fs.readdir(path.dirname(file))).toEqual(['state.json']);
+    await store.putToken('after', tok());
+    expect(await store.getToken('after')).toBeDefined();
+  });
+
+  it('sees a write by a second instance that kept the size and the modification time', async () => {
+    const a = await FileTokenStore.open(file);
+    await a.putToken('h', tok({ familyId: 'AAAA' }));
+    const when = new Date(Math.floor(Date.now() / 1000) * 1000 - 5_000);
+    await fs.utimes(file, when, when);
+    expect((await a.getToken('h'))?.familyId).toBe('AAAA'); // a now holds this file's stamp
+    const b = await FileTokenStore.open(file);
+    await b.putToken('h', tok({ familyId: 'BBBB' })); // same size, new file
+    await fs.utimes(file, when, when);
+    expect((await a.getToken('h'))?.familyId).toBe('BBBB');
+  });
+
+  describe('exchangeCode', () => {
+    const grant = (bound: boolean, family = 'fam-x') => ({
+      bound: () => bound,
+      mint: () => [
+        { hash: 'acc', record: tok({ familyId: family, expiresAt: 9_000 }) },
+        { hash: 'ref', record: tok({ familyId: family, kind: 'refresh', expiresAt: 9_000 }) },
+      ],
     });
-    // a reused answer changes nothing
-    expect(await store.consumeCode('h2', 1_002, 'fam-c')).toMatchObject({
-      status: 'reused',
-      record: { familyId: 'fam-a', usedAt: 1_000 },
+
+    it('unknown and expired codes are invalid and change nothing', async () => {
+      const store = await FileTokenStore.open(file);
+      expect(await store.exchangeCode('nope', 1_000, 'f', grant(true))).toEqual({
+        status: 'invalid',
+      });
+      await store.putCode('h', codeRec({ expiresAt: 1_000 }));
+      expect(await store.exchangeCode('h', 1_000, 'f', grant(true))).toEqual({ status: 'invalid' });
+      expect(await store.getToken('acc')).toBeUndefined();
     });
-    // once expired it is invalid again
-    expect(await store.consumeCode('h2', 5_000, 'fam-d')).toEqual({ status: 'invalid' });
+
+    it('a fresh code that is not bound is spent and stores nothing', async () => {
+      const store = await FileTokenStore.open(file);
+      await store.putCode('h', codeRec());
+      expect(await store.exchangeCode('h', 1_000, 'f', grant(false))).toEqual({
+        status: 'invalid',
+      });
+      expect(await store.getToken('acc')).toBeUndefined();
+      // spent: a bound request now sees a used code, not a fresh one
+      expect((await store.exchangeCode('h', 1_001, 'f', grant(true))).status).toBe('reused');
+      expect(await store.getToken('acc')).toBeUndefined();
+    });
+
+    it('a fresh bound code stores the minted tokens and answers ok with a copy', async () => {
+      const store = await FileTokenStore.open(file);
+      await store.putCode('h', codeRec());
+      const res = await store.exchangeCode('h', 1_000, 'fam-x', grant(true));
+      expect(res).toMatchObject({ status: 'ok', record: { pendingId: 'p', usedAt: 1_000 } });
+      expect((await store.getToken('acc'))?.familyId).toBe('fam-x');
+      expect((await store.getToken('ref'))?.kind).toBe('refresh');
+    });
+
+    it('a used code with a request that is not bound changes nothing', async () => {
+      const store = await FileTokenStore.open(file);
+      await store.putCode('h', codeRec());
+      await store.exchangeCode('h', 1_000, 'fam-x', grant(true));
+      expect(await store.exchangeCode('h', 1_001, 'fam-x', grant(false))).toEqual({
+        status: 'invalid',
+      });
+      expect((await store.getToken('acc'))?.revokedAt).toBeUndefined();
+    });
+
+    it('a used code with a bound request revokes the family, then counts 0', async () => {
+      const store = await FileTokenStore.open(file);
+      await store.putCode('h', codeRec());
+      await store.exchangeCode('h', 1_000, 'fam-x', grant(true));
+      await store.putToken('other', tok({ familyId: 'fam-y' }));
+      expect(await store.exchangeCode('h', 1_001, 'fam-x', grant(true))).toEqual({
+        status: 'reused',
+        revoked: 2,
+      });
+      expect((await store.getToken('acc'))?.revokedAt).toBe(1_001);
+      expect((await store.getToken('other'))?.revokedAt).toBeUndefined();
+      expect(await store.exchangeCode('h', 1_002, 'fam-x', grant(true))).toEqual({
+        status: 'reused',
+        revoked: 0,
+      });
+    });
+
+    it('a used code survives sweepExpired before its expiry and is dropped after', async () => {
+      const store = await FileTokenStore.open(file);
+      await store.putCode('h', codeRec({ expiresAt: 5_000 }));
+      await store.exchangeCode('h', 1_000, 'fam-x', grant(true));
+      await store.sweepExpired(4_999);
+      expect((await store.exchangeCode('h', 4_999, 'fam-x', grant(true))).status).toBe('reused');
+      await store.sweepExpired(5_000);
+      expect((await store.exchangeCode('h', 5_000, 'fam-x', grant(true))).status).toBe('invalid');
+    });
+
+    it('a store file written by 0.9.0 (used code, no new fields) loads and behaves', async () => {
+      await fs.mkdir(path.dirname(file), { recursive: true });
+      await fs.writeFile(
+        file,
+        JSON.stringify({
+          version: 1,
+          clients: {},
+          pending: {},
+          codes: { old: codeRec({ usedAt: 900 }), fresh: codeRec() },
+          tokens: {},
+        }),
+      );
+      const store = await FileTokenStore.open(file);
+      expect((await store.exchangeCode('old', 1_000, 'f', grant(true))).status).toBe('reused');
+      expect((await store.exchangeCode('fresh', 1_000, 'f', grant(true))).status).toBe('ok');
+    });
   });
 
-  it('a used code survives sweepExpired until it expires', async () => {
+  describe('rotateRefresh', () => {
+    const mint = (rec: TokenRecord) => [
+      { hash: 'acc2', record: { ...rec, kind: 'access' as const, expiresAt: 9_000 } },
+      { hash: 'ref2', record: { ...rec, kind: 'refresh' as const, expiresAt: 9_000 } },
+    ];
+    const refresh = (over: Partial<TokenRecord> = {}) =>
+      tok({ kind: 'refresh', familyId: 'fam', expiresAt: 9_000, ...over });
+    const CLIENT = 'https://claude.ai/c';
+
+    it('an unknown token is unknown and changes nothing', async () => {
+      const store = await FileTokenStore.open(file);
+      expect(await store.rotateRefresh('nope', CLIENT, 1_000, 60, mint)).toEqual({
+        status: 'unknown',
+      });
+    });
+
+    it.each([
+      ['an access token', { kind: 'access' as const }],
+      ['a revoked token', { revokedAt: 5 }],
+      ['an expired token', { expiresAt: 1_000 }],
+      ['another client', { clientId: 'https://claude.ai/other' }],
+    ])('%s is rejected and its family revoked', async (_name, over) => {
+      const store = await FileTokenStore.open(file);
+      await store.putToken('r', refresh(over));
+      await store.putToken('sibling', tok({ familyId: 'fam', expiresAt: 9_000 }));
+      const res = await store.rotateRefresh('r', CLIENT, 1_000, 60, mint);
+      expect(res.status).toBe('rejected');
+      expect((await store.getToken('sibling'))?.revokedAt).toBe(1_000);
+      expect(await store.getToken('acc2')).toBeUndefined();
+    });
+
+    it('a rotated token used outside the grace window is reuse and revokes the family', async () => {
+      const store = await FileTokenStore.open(file);
+      await store.putToken('r', refresh({ rotatedAt: 1_000 }));
+      await store.putToken('new', tok({ familyId: 'fam', expiresAt: 9_000 }));
+      const res = await store.rotateRefresh('r', CLIENT, 1_061, 60, mint);
+      expect(res).toMatchObject({ status: 'reused', familyId: 'fam' });
+      expect((await store.getToken('new'))?.revokedAt).toBe(1_061);
+      expect(await store.getToken('acc2')).toBeUndefined();
+    });
+
+    it('rotates, and a second use inside the window gets a pair with rotatedAt unmoved', async () => {
+      const store = await FileTokenStore.open(file);
+      await store.putToken('r', refresh());
+      const first = await store.rotateRefresh('r', CLIENT, 1_000, 60, mint);
+      expect(first).toMatchObject({ status: 'ok', record: { familyId: 'fam' } });
+      expect((await store.getToken('acc2'))?.kind).toBe('access');
+      const second = await store.rotateRefresh('r', CLIENT, 1_060, 60, mint);
+      expect(second.status).toBe('ok');
+      expect((await store.getToken('r'))?.rotatedAt).toBe(1_000);
+    });
+
+    it('a revoked family writes nothing', async () => {
+      const store = await FileTokenStore.open(file);
+      await store.putToken('r', refresh());
+      await store.revokeFamily('fam', 500);
+      const res = await store.rotateRefresh('r', CLIENT, 1_000, 60, mint);
+      expect(res.status).toBe('rejected');
+      expect(await store.getToken('acc2')).toBeUndefined();
+      expect(await store.getToken('ref2')).toBeUndefined();
+    });
+  });
+
+  it('issueCode stores the code once and deletes the pending row', async () => {
     const store = await FileTokenStore.open(file);
-    await store.putCode('h', codeRec({ expiresAt: 5_000 }));
-    await store.consumeCode('h', 1_000, 'fam');
-    await store.sweepExpired(4_999);
-    expect((await store.consumeCode('h', 4_999, 'x')).status).toBe('reused');
-    await store.sweepExpired(5_000);
-    expect(await store.consumeCode('h', 5_000, 'x')).toEqual({ status: 'invalid' });
+    await store.putPending({
+      id: 'pid',
+      clientId: 'https://claude.ai/c',
+      clientName: 'Claude',
+      redirectUri: 'http://localhost/callback',
+      codeChallenge: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
+      resource: 'https://b.example.com/mcp',
+      scope: 'vault',
+      state: 's',
+      nonce: 'n',
+      expiresAt: 9_000,
+      loopbackOnly: false,
+    });
+    expect(await store.issueCode('pid', 'c1', codeRec({ pendingId: 'pid' }))).toBe(true);
+    expect(await store.getPending('pid')).toBeUndefined();
+    expect(await store.issueCode('pid', 'c2', codeRec({ pendingId: 'pid' }))).toBe(false);
+    const raw = JSON.parse(await fs.readFile(file, 'utf8')) as { codes: Record<string, unknown> };
+    expect(Object.keys(raw.codes)).toEqual(['c1']);
   });
 
-  it('flagCodeReuse revokes the family, counts it, and returns 0 the second time', async () => {
+  it('touchToken sets lastUsedAt only, keeps a revocation, and never creates a row', async () => {
     const store = await FileTokenStore.open(file);
-    await store.putCode('h', codeRec({ expiresAt: 5_000 }));
-    await store.consumeCode('h', 1_000, 'fam-a');
-    await store.putToken('a', tok({ familyId: 'fam-a', expiresAt: 9_000 }));
-    await store.putToken('r', tok({ familyId: 'fam-a', kind: 'refresh', expiresAt: 9_000 }));
-    await store.putToken('o', tok({ familyId: 'fam-other', expiresAt: 9_000 }));
-    expect(await store.codeReuseState('h')).toBe('clear');
-    expect(await store.flagCodeReuse('h', 2_000)).toBe(2);
-    expect(await store.codeReuseState('h')).toBe('flagged');
-    expect((await store.getToken('a'))?.revokedAt).toBe(2_000);
-    expect((await store.getToken('o'))?.revokedAt).toBeUndefined();
-    expect(await store.flagCodeReuse('h', 3_000)).toBe(0);
-    expect((await store.consumeCode('h', 3_001, 'x')).status).toBe('reused');
-    expect(await store.flagCodeReuse('unknown', 3_000)).toBe(0);
-    expect(await store.codeReuseState('unknown')).toBe('gone');
-    await store.sweepExpired(5_000);
-    expect(await store.codeReuseState('h')).toBe('gone'); // expired and swept
+    await store.putToken('a', tok({ revokedAt: 7 }));
+    await store.touchToken('a', 99);
+    expect(await store.getToken('a')).toMatchObject({ revokedAt: 7, lastUsedAt: 99 });
+    await store.touchToken('missing', 99);
+    expect(await store.getToken('missing')).toBeUndefined();
   });
 
-  it('a store file written without familyId / reusedAt loads', async () => {
-    await fs.mkdir(path.dirname(file), { recursive: true });
-    await fs.writeFile(
-      file,
-      JSON.stringify({
-        version: 1,
-        clients: {},
-        pending: {},
-        codes: { old: codeRec({ usedAt: 900 }), fresh: codeRec() },
-        tokens: {},
-      }),
+  it('writes only the keys 0.9.0 knows', async () => {
+    const store = await FileTokenStore.open(file);
+    await store.putCode('h', codeRec());
+    await store.exchangeCode('h', 1_000, 'fam', {
+      bound: () => true,
+      mint: () => [{ hash: 't', record: tok() }],
+    });
+    const raw = JSON.parse(await fs.readFile(file, 'utf8')) as {
+      codes: Record<string, object>;
+      tokens: Record<string, object>;
+    };
+    expect(Object.keys(raw).sort()).toEqual(['clients', 'codes', 'pending', 'tokens', 'version']);
+    expect(Object.keys(raw.codes.h as object).sort()).toEqual(
+      [
+        'clientId',
+        'clientName',
+        'codeChallenge',
+        'expiresAt',
+        'pendingId',
+        'redirectUri',
+        'resource',
+        'scope',
+        'usedAt',
+      ].sort(),
     );
-    const store = await FileTokenStore.open(file);
-    expect((await store.consumeCode('old', 1_000, 'f')).status).toBe('reused');
-    expect(await store.flagCodeReuse('old', 1_000)).toBe(0); // no family recorded
-    expect((await store.consumeCode('fresh', 1_000, 'f')).status).toBe('ok');
+    expect(Object.keys(raw.tokens.t as object).sort()).toEqual(
+      ['clientId', 'clientName', 'expiresAt', 'familyId', 'kind', 'resource', 'scope'].sort(),
+    );
   });
 
   it('revokeFamily and revokeAll stamp revokedAt; sweepExpired drops dead rows', async () => {

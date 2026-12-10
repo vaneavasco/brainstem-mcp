@@ -29,6 +29,17 @@ type Tokens = {
   scope: string;
 };
 
+/** Delegates every member to `s` except the ones in `over`. */
+function wrapStore(s: FileTokenStore, over: Partial<TokenStore>): TokenStore {
+  return new Proxy(s, {
+    get(target, key) {
+      if (key in over) return over[key as keyof TokenStore];
+      const v = Reflect.get(target, key, target);
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  }) as unknown as TokenStore;
+}
+
 interface AppCtx {
   server: Server;
   base: string;
@@ -369,86 +380,113 @@ describe('a reused authorization code', () => {
   });
 
   it('a first exchange with a wrong verifier spends the code and revokes nothing', async () => {
+    const before = await exchange(await getCode()); // a session that existed before
     const code = await getCode();
     const bad = await post(exchangeBody(code, { code_verifier: 'x'.repeat(43) }));
     expect(bad.status).toBe(400);
     const later = await post(exchangeBody(code));
     expect(later.status).toBe(400);
     expect(((await later.json()) as { error: string }).error).toBe('invalid_grant');
-    // an unrelated session is untouched
-    const other = await exchange(await getCode());
-    expect(await refreshStatus(other)).toBe(200);
+    expect(await mcpStatus(before.access_token)).not.toBe(401);
+    expect(await refreshStatus(before)).toBe(200);
   });
 
-  it('two valid exchanges at once leave no accepted token', async () => {
-    await stopApp(ctx);
-    const delaying = (s: FileTokenStore): TokenStore => {
-      const wrapper = Object.create(s) as TokenStore;
-      for (const key of Object.getOwnPropertyNames(Object.getPrototypeOf(s))) {
-        const fn = (s as unknown as Record<string, unknown>)[key];
-        if (key !== 'constructor' && typeof fn === 'function') {
-          (wrapper as unknown as Record<string, unknown>)[key] = fn.bind(s);
-        }
-      }
-      wrapper.putToken = async (hash: string, rec: TokenRecord) => {
-        await new Promise((r) => setTimeout(r, 40));
-        await s.putToken(hash, rec);
-      };
-      return wrapper;
-    };
-    ctx = await startApp(() => now, delaying);
-    base = ctx.base;
-    store = ctx.store;
+  it('two valid exchanges of one code at once: one 200, and no token of the family works', async () => {
     const code = await getCode();
     const results = await Promise.all([post(exchangeBody(code)), post(exchangeBody(code))]);
-    const ok: Tokens[] = [];
-    for (const r of results) if (r.status === 200) ok.push((await r.json()) as Tokens);
-    expect(ok.length).toBeLessThanOrEqual(1);
-    for (const t of ok) {
-      expect(await mcpStatus(t.access_token)).toBe(401);
-      expect(await refreshStatus(t)).toBe(400);
-    }
-    const doc = JSON.parse(
-      await fs.readFile(path.join(ctx.root, '_brainstem', 'state.json'), 'utf8'),
-    ) as {
-      tokens: Record<string, TokenRecord>;
-    };
-    for (const rec of Object.values(doc.tokens)) expect(rec.revokedAt).toBeTypeOf('number');
+    expect(results.map((r) => r.status).sort()).toEqual([200, 400]);
+    const winner = results.find((r) => r.status === 200);
+    const t = (await winner?.json()) as Tokens;
+    expect(await mcpStatus(t.access_token)).toBe(401);
+    expect(await refreshStatus(t)).toBe(400);
   });
 
-  it('an exchange that outlasts its code fails closed', async () => {
-    await stopApp(ctx);
-    const sweeping = (s: FileTokenStore): TokenStore => {
-      const wrapper = Object.create(s) as TokenStore;
-      for (const key of Object.getOwnPropertyNames(Object.getPrototypeOf(s))) {
-        const fn = (s as unknown as Record<string, unknown>)[key];
-        if (key !== 'constructor' && typeof fn === 'function') {
-          (wrapper as unknown as Record<string, unknown>)[key] = fn.bind(s);
-        }
-      }
-      wrapper.putToken = async (hash: string, rec: TokenRecord) => {
-        await s.putToken(hash, rec);
-        if (rec.kind === 'refresh') {
-          now += 61_000; // the code expires while the exchange is running
-          await s.sweepExpired(now);
-        }
-      };
-      return wrapper;
+  describe('a refresh held just before its store step', () => {
+    const delayRefresh = (s: FileTokenStore): TokenStore =>
+      wrapStore(s, {
+        rotateRefresh: async (...args: Parameters<TokenStore['rotateRefresh']>) => {
+          await new Promise((r) => setTimeout(r, 120));
+          return s.rotateRefresh(...args);
+        },
+      });
+    const restartWithDelay = async (): Promise<void> => {
+      await stopApp(ctx);
+      now = Date.now();
+      ctx = await startApp(() => now, delayRefresh);
+      base = ctx.base;
+      store = ctx.store;
     };
-    now = Date.now();
-    ctx = await startApp(() => now, sweeping);
-    base = ctx.base;
-    store = ctx.store;
-    const code = await getCode();
-    const res = await post(exchangeBody(code));
+    const stateTokens = async (): Promise<TokenRecord[]> =>
+      Object.values(
+        (
+          JSON.parse(
+            await fs.readFile(path.join(ctx.root, '_brainstem', 'state.json'), 'utf8'),
+          ) as { tokens: Record<string, TokenRecord> }
+        ).tokens,
+      );
+
+    it('while /oauth/revoke runs: the refresh fails and no token is accepted', async () => {
+      await restartWithDelay();
+      const first = await exchange(await getCode());
+      const refresh = post({
+        grant_type: 'refresh_token',
+        refresh_token: first.refresh_token,
+        client_id: CLIENT,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      await fetch(`${base}/oauth/revoke`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ token: first.access_token }),
+      });
+      const res = await refresh;
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toBe('invalid_grant');
+      for (const rec of await stateTokens()) expect(rec.revokedAt).toBeTypeOf('number');
+    });
+
+    it('while the family code is presented again: the refresh fails and no token is accepted', async () => {
+      await restartWithDelay();
+      const code = await getCode();
+      const first = await exchange(code);
+      const refresh = post({
+        grant_type: 'refresh_token',
+        refresh_token: first.refresh_token,
+        client_id: CLIENT,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect((await post(exchangeBody(code))).status).toBe(400);
+      expect((await refresh).status).toBe(400);
+      for (const rec of await stateTokens()) expect(rec.revokedAt).toBeTypeOf('number');
+    });
+  });
+
+  it('two refreshes of one token at once inside the grace window each get a pair', async () => {
+    const first = await exchange(await getCode());
+    const body = {
+      grant_type: 'refresh_token',
+      refresh_token: first.refresh_token,
+      client_id: CLIENT,
+    };
+    const [a, b] = await Promise.all([post(body), post(body)]);
+    expect([a.status, b.status]).toEqual([200, 200]);
+    now += 61_000; // outside the window: reuse
+    const late = await post(body);
+    expect(late.status).toBe(400);
+    expect(await refreshStatus((await a.json()) as Tokens)).toBe(400); // family revoked
+  });
+
+  it('an access token presented as refresh_token is refused and ends the session', async () => {
+    const first = await exchange(await getCode());
+    const res = await post({
+      grant_type: 'refresh_token',
+      refresh_token: first.access_token,
+      client_id: CLIENT,
+    });
     expect(res.status).toBe(400);
     expect(((await res.json()) as { error: string }).error).toBe('invalid_grant');
-    const doc = JSON.parse(
-      await fs.readFile(path.join(ctx.root, '_brainstem', 'state.json'), 'utf8'),
-    ) as { tokens: Record<string, TokenRecord> };
-    const recs = Object.values(doc.tokens);
-    expect(recs.length).toBeGreaterThan(0);
-    for (const rec of recs) expect(rec.revokedAt).toBeTypeOf('number');
+    expect(await refreshStatus(first)).toBe(400);
+    expect(await mcpStatus(first.access_token)).toBe(401);
   });
 });
 

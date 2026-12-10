@@ -53,7 +53,7 @@ export function createTokenVerifier(
       // --unhandled-rejections=throw, so catch and log instead.
       if (rec.lastUsedAt === undefined || t - rec.lastUsedAt >= LAST_USED_WRITE_INTERVAL_MS) {
         store
-          .updateToken(hash, { lastUsedAt: t })
+          .touchToken(hash, t)
           .catch((err: unknown) => logger?.warn({ err }, 'lastUsedAt write failed'));
       }
       return {

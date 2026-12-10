@@ -54,15 +54,33 @@ a security issue means a new brainstem-mcp release: the bundled copy does not
 update itself. The binaries statically include PCRE2; the server never enables it
 (it does not pass `-P`).
 
-## Authorization codes
+## Authorization and refresh grants
+
+Every grant is checked and written in one step of the token store (one queue for every read and
+every write), so two requests at the same moment cannot each see a state the other is changing.
 
 A code is single-use and lives 60 seconds. If a code that was already exchanged is presented again
 with the right client, redirect URI, PKCE verifier and resource, the server revokes every token of
 the first exchange (also when the two requests arrive at the same moment) and answers
-`invalid_grant`; the warning in the log carries the token family id and the count, never a code or
-token. An exchange that is still running when its code expires is refused and
-its tokens are revoked (the client asks for a new authorization). A second request without the right verifier, client, redirect URI or resource gets
-`invalid_grant` and ends nothing, so someone who only saw the code cannot close the owner's session.
+`invalid_grant`. The log warning carries the token family id and the count, never a code or a
+token. A second request without the right verifier, client, redirect URI or resource gets
+`invalid_grant` and ends nothing, so someone who only saw the code cannot close the owner's
+session. A refresh token that is rejected, or used again after its 60-second retry window, revokes
+its whole family.
+
+Limits:
+
+- `./brainstem revoke-all` writes the state file from another process. The running app notices the
+  change at its next step, but a write that lands between that step's reload and its rename can be
+  overwritten. For certainty stop the app, run it, then start the app.
+- For 60 seconds after a rotation the same refresh token is still accepted (network retries). A
+  thief who uses it in that window gets a chain of their own, which the next reuse of any token of
+  the family then revokes.
+- Whoever holds an access token can end that client's session (presented as `refresh_token`, or at
+  `/oauth/revoke`).
+- A first presentation of a code with a wrong verifier spends the code; the client asks again.
+- A sync client that restores an older state file restores what that file held, revocations
+  included.
 
 ## Design notes for reviewers
 

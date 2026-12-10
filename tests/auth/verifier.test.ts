@@ -21,11 +21,11 @@ function tok(over: Partial<TokenRecord> = {}): TokenRecord {
 
 function stubStore(
   rec: TokenRecord | undefined,
-  updateToken: TokenStore['updateToken'] = async () => {},
+  touchToken: TokenStore['touchToken'] = async () => {},
 ): TokenStore {
   return {
     getToken: async () => rec,
-    updateToken,
+    touchToken,
   } as unknown as TokenStore;
 }
 
@@ -81,9 +81,9 @@ describe('createTokenVerifier', () => {
     let writes = 0;
     const store = {
       getToken: async () => rec,
-      updateToken: async (_hash: string, patch: Partial<TokenRecord>) => {
+      touchToken: async (_hash: string, lastUsedAt: number) => {
         writes++;
-        Object.assign(rec, patch);
+        rec.lastUsedAt = lastUsedAt;
       },
     } as unknown as TokenStore;
     let t = 1_000_000;
@@ -112,7 +112,7 @@ describe('createTokenVerifier', () => {
       getToken: async () => {
         throw new Error('state file vanished');
       },
-      updateToken: async () => {},
+      touchToken: async () => {},
     } as unknown as TokenStore;
     const verifier = createTokenVerifier(store, MCP_URL, () => Date.now(), logger);
 

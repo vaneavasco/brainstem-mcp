@@ -37,16 +37,7 @@ export interface CodeRecord {
   scope: string;
   expiresAt: number;
   usedAt?: number;
-  /** Family of the tokens issued from this code; written when the code is consumed. */
-  familyId?: string;
-  /** Set when the code was presented again, validly, after it was used. */
-  reusedAt?: number;
 }
-
-export type CodeConsumeResult =
-  | { status: 'ok'; record: CodeRecord }
-  | { status: 'reused'; record: CodeRecord }
-  | { status: 'invalid' };
 
 export interface TokenRecord {
   kind: 'access' | 'refresh';
@@ -61,26 +52,69 @@ export interface TokenRecord {
   lastUsedAt?: number;
 }
 
+/** One token row to store: its SHA-256 hash and its record. */
+export interface TokenWrite {
+  hash: string;
+  record: TokenRecord;
+}
+
+/** What a token request says about a code; both parts run inside the store's one step. */
+export interface CodeGrant {
+  /** True when the request is complete and valid for this code. Synchronous. */
+  bound(rec: CodeRecord): boolean;
+  /** The tokens to store. Synchronous; called only for a fresh code whose `bound` was true. */
+  mint(rec: CodeRecord): TokenWrite[];
+}
+
+export type CodeExchangeResult =
+  | { status: 'ok'; record: CodeRecord }
+  | { status: 'reused'; revoked: number }
+  | { status: 'invalid' };
+
+export type RefreshRotateResult =
+  | { status: 'ok'; record: TokenRecord }
+  | { status: 'rejected' | 'reused'; familyId: string; revoked: number }
+  | { status: 'unknown' };
+
+/**
+ * Every OAuth decision that reads and then writes is ONE method here, run as one step of the
+ * store's queue (see `FileTokenStore`); the interface offers no loose write of a token or a code.
+ */
 export interface TokenStore {
   getClient(clientId: string): Promise<ClientRecord | undefined>;
   putClient(rec: ClientRecord): Promise<void>;
   putPending(rec: PendingRecord): Promise<void>;
   getPending(id: string): Promise<PendingRecord | undefined>;
   deletePending(id: string): Promise<void>;
-  putCode(hash: string, rec: CodeRecord): Promise<void>;
-  /** Unknown or expired: `invalid`. Already used: `reused` (nothing changes). Otherwise marks
-   *  `usedAt` and `familyId` and answers `ok`. */
-  consumeCode(hash: string, now: number, familyId: string): Promise<CodeConsumeResult>;
-  /** One write: sets `reusedAt` on the code (kept if already set) and revokes every token of
-   *  its family. Returns how many tokens it newly revoked; 0 for an unknown code or one
-   *  without a family. */
-  flagCodeReuse(hash: string, now: number): Promise<number>;
-  /** `gone` when the store no longer holds the code (it expired and was swept): the caller
-   *  cannot then prove the code was not presented again, and treats it like `flagged`. */
-  codeReuseState(hash: string): Promise<'clear' | 'flagged' | 'gone'>;
-  putToken(hash: string, rec: TokenRecord): Promise<void>;
+  /** When the pending request exists: deletes it, stores the code, answers `true`; otherwise
+   *  `false` and nothing changes. Two approvals of one request cannot both succeed. */
+  issueCode(pendingId: string, codeHash: string, rec: CodeRecord): Promise<boolean>;
+  /**
+   * Unknown or expired code: `invalid`. A used code: when the request is bound, revokes every
+   * token of `familyId` (`reused`), otherwise `invalid`. A fresh code is marked used; when the
+   * request is not bound that is all (`invalid`), when it is, the minted tokens are stored (`ok`).
+   */
+  exchangeCode(
+    hash: string,
+    now: number,
+    familyId: string,
+    grant: CodeGrant,
+  ): Promise<CodeExchangeResult>;
+  /**
+   * The whole refresh decision in one step: unknown token, rejection (wrong kind, revoked,
+   * expired, other client: the family is revoked), reuse outside `graceMs` (family revoked), or
+   * rotation (`rotatedAt` set once, the minted tokens stored).
+   */
+  rotateRefresh(
+    hash: string,
+    clientId: string,
+    now: number,
+    graceMs: number,
+    mint: (rec: TokenRecord) => TokenWrite[],
+  ): Promise<RefreshRotateResult>;
   getToken(hash: string): Promise<TokenRecord | undefined>;
-  updateToken(hash: string, patch: Partial<TokenRecord>): Promise<void>;
+  /** Sets `lastUsedAt` on an existing row and nothing else. */
+  touchToken(hash: string, lastUsedAt: number): Promise<void>;
   /** Returns the number of tokens newly revoked by this call. */
   revokeFamily(familyId: string, now: number): Promise<number>;
   /**

@@ -15,17 +15,6 @@ All notable changes to brainstem-mcp are recorded here. The format follows
   `folders` watched, `failed` folders the watcher could not watch). A watcher error is now logged
   as one warning (its `code` only, at most once per reconcile gap) before the index reconciles.
 
-### Security
-
-- A reused authorization code now revokes the tokens issued from it (OAuth 2.1): when a code that
-  was already exchanged is presented again with the right client, redirect URI, PKCE verifier and
-  resource, every token of the first exchange is revoked and the request gets `invalid_grant`. A
-  second request without the right verifier (or client, redirect URI, resource) only gets
-  `invalid_grant` and ends nothing, so seeing a code is not enough to close the owner's session.
-  A used code is now kept until it expires (60 s) so the second presentation can be recognised; a
-  state file written by 0.9.0 loads unchanged.
-  An exchange still running when its code expires is refused and its tokens revoked.
-
 ### Changed
 
 - **Affects everyone running the Docker stack:** the app's port is now published on `127.0.0.1`
@@ -52,6 +41,20 @@ All notable changes to brainstem-mcp are recorded here. The format follows
   comment claiming it protected long responses; it never did, it only limits receiving the
   request). It is now Node's default of 5 minutes, so a client that sends a request very slowly is
   disconnected; an open response stream (SSE) is not cut by it.
+
+### Security
+
+- A reused authorization code now revokes the tokens issued from it (OAuth 2.1): when a code that
+  was already exchanged is presented again with the right client, redirect URI, PKCE verifier and
+  resource, every token of the first exchange is revoked and the request gets `invalid_grant`. A
+  second request without the right verifier (or client, redirect URI, resource) only gets
+  `invalid_grant` and ends nothing, so seeing a code is not enough to close the owner's session. A
+  used code is kept until it expires (60 s) so a second presentation can be recognised; the state
+  file keeps its 0.9.0 format.
+- The token store could lose a write when a request read it between two writes (every earlier
+  release), which could drop a revocation or a freshly issued token. Fixed: every read and write
+  now runs through one queue, and every grant (code exchange, refresh rotation, consent approval)
+  is a single step, so two requests at once cannot undo each other.
 
 ## [0.9.0] — 2026-12-10
 
