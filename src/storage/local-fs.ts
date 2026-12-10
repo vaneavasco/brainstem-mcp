@@ -68,9 +68,9 @@ import {
 import { assertExpectedHash } from './write-gate.ts';
 
 const strictUtf8 = new TextDecoder('utf-8', { fatal: true });
-/** `fs.realpath.native` (not the JS-implemented `fs.promises.realpath`): on Windows and macOS it
- *  asks the OS for the true on-disk spelling of a path instead of relying on a cached lookup, so
- *  it is the one that can tell a caller-supplied case from the real one. */
+/** `fs.realpath.native`, kept as a separate value only so tests can fake it. Both this and
+ *  `fs.promises.realpath` are the native call (Node 24); on Windows and macOS it asks the OS for
+ *  the true on-disk spelling of a path, so it can tell a caller-supplied case from the real one. */
 const defaultRealpathNative = promisify(realpathCallback.native);
 
 export interface LocalFSOptions {
@@ -361,7 +361,10 @@ export class LocalFSAdapter implements StorageAdapter {
    * exploitable; revisit with real locking if this adapter is ever used multi-tenant on a shared
    * filesystem.
    */
-  protected async assertInsideRoot(absPath: string): Promise<void> {
+  protected async assertInsideRoot(
+    absPath: string,
+    opts: { allowTrash?: boolean } = {},
+  ): Promise<void> {
     let probe = absPath;
     // realpath OPENS what it resolves on macOS: on a FIFO it never returns (measured: the suite
     // hung there for hours, on the very test that guards reads against FIFOs — a guard that runs
@@ -383,6 +386,9 @@ export class LocalFSAdapter implements StorageAdapter {
         const resolved = leaf === null ? real : path.join(real, leaf);
         if (resolved !== this.root && !resolved.startsWith(this.root + path.sep)) {
           throw new VaultError('INVALID_PATH', 'Path resolves outside the vault root.');
+        }
+        if (isPolicyForbidden(this.rel(resolved), opts)) {
+          throw new VaultError('INVALID_PATH', 'Path leads to a location that is not accessible.');
         }
         return;
       } catch (error) {
@@ -897,7 +903,7 @@ export class LocalFSAdapter implements StorageAdapter {
       });
     }
     const toAbs = this.abs(target);
-    await this.assertInsideRoot(toAbs);
+    await this.assertInsideRoot(toAbs, { allowTrash: true });
     await fs.mkdir(path.dirname(toAbs), { recursive: true });
     try {
       await renameWithRetry(fromAbs, toAbs);

@@ -175,3 +175,132 @@ describe('the reserved folder named in another letter case on disk', () => {
     expect(paths).toEqual(['notes/a.md']);
   });
 });
+
+describe.each(ENGINES)('links into the reserved or a hidden folder ($name engine)', (engine) => {
+  let root: string;
+  let vault: LocalFSAdapter;
+  const link = async (target: string, at: string) =>
+    fs.symlink(path.join(root, target), path.join(root, at), 'junction');
+  const exists = (p: string) =>
+    fs.lstat(path.join(root, p)).then(
+      () => true,
+      () => false,
+    );
+
+  beforeEach(async () => {
+    root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-links-')));
+    await fs.mkdir(path.join(root, '_brainstem'));
+    await fs.writeFile(path.join(root, '_brainstem', 'instructions.md'), RESERVED_TEXT);
+    await fs.mkdir(path.join(root, '.obsidian'));
+    await fs.writeFile(path.join(root, '.obsidian', 'app.json'), '{"needle":true}\n');
+    vault = await LocalFSAdapter.create(root, { ripgrepPath: engine.ripgrepPath });
+    await vault.write('notes/a.md', 'ordinary needle\n');
+    await vault.write('plain/b.md', 'plain needle\n');
+    await link('_brainstem', 'notes/alias');
+    await link('.obsidian', 'notes/cfg');
+    await link('_brainstem', 'top-alias');
+    await link('plain', 'notes/ok');
+  });
+
+  afterEach(async () => {
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  const cases: [string, string, string][] = [
+    ['notes/alias', 'instructions.md', '_brainstem'],
+    ['notes/cfg', 'app.json', '.obsidian'],
+    ['top-alias', 'instructions.md', '_brainstem'],
+  ];
+
+  describe.each(cases)('through %s', (lnk, file, targetDir) => {
+    const target = () => path.join(root, targetDir);
+    let before: string[];
+    beforeEach(async () => {
+      before = await sortedNames(target());
+    });
+    afterEach(async () => {
+      expect(await sortedNames(target())).toEqual(before);
+    });
+
+    it('read, write, append, edit and the binary write are refused', async () => {
+      expect(await code(vault.read(`${lnk}/${file}`))).toBe('INVALID_PATH');
+      expect(await code(vault.write(`${lnk}/planted.md`, 'x\n'))).toBe('INVALID_PATH');
+      expect(await code(vault.append(`${lnk}/${file}`, 'more\n'))).toBe('INVALID_PATH');
+      expect(await code(vault.edit(`${lnk}/${file}`, [{ find: 'needle', replace: 'x' }]))).toBe(
+        'INVALID_PATH',
+      );
+      const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      expect(await code(vault.writeBinary(`${lnk}/p.png`, png, 'image/png'))).toBe('INVALID_PATH');
+    });
+
+    it('move out of and into it is refused', async () => {
+      expect(await code(vault.move(`${lnk}/${file}`, 'notes/out.md'))).toBe('INVALID_PATH');
+      expect(await code(vault.move('notes/a.md', `${lnk}/moved.md`))).toBe('INVALID_PATH');
+      expect(await exists('notes/a.md')).toBe(true);
+      expect(await exists('notes/out.md')).toBe(false);
+    });
+
+    it('delete of a file behind it is refused and nothing reaches .trash', async () => {
+      expect(await code(vault.softDelete(`${lnk}/${file}`, true))).toBe('INVALID_PATH');
+      expect(await exists('.trash')).toBe(false);
+    });
+
+    it('exists and hashOf do not report the file', async () => {
+      expect(await code(vault.exists(`${lnk}/${file}`))).toBe('INVALID_PATH');
+      expect(await code(vault.hashOf(`${lnk}/${file}`))).toBe('INVALID_PATH');
+    });
+
+    it('list with the link as base and search with it as pathPrefix are refused', async () => {
+      expect(await code(vault.list(lnk))).toBe('INVALID_PATH');
+      expect(await code(vault.search('needle', { pathPrefix: lnk }))).toBe('INVALID_PATH');
+    });
+  });
+
+  it('deleting the link itself is refused and the link stays', async () => {
+    expect(await code(vault.softDelete('notes/alias', true))).toBe('INVALID_PATH');
+    expect(await exists('notes/alias')).toBe(true);
+  });
+
+  // A file link needs a privilege on Windows; the folder-link cases above cover that platform.
+  it.skipIf(process.platform === 'win32')('a file link to a reserved file is refused', async () => {
+    await fs.symlink(
+      path.join(root, '_brainstem', 'instructions.md'),
+      path.join(root, 'notes', 't.md'),
+    );
+    expect(await code(vault.read('notes/t.md'))).toBe('INVALID_PATH');
+  });
+
+  describe('what still works', () => {
+    it('reads and writes through a link to an ordinary folder', async () => {
+      expect((await vault.read('notes/ok/b.md')).body).toContain('plain needle');
+      await vault.write('notes/ok/new.md', 'new\n');
+      expect(await exists('plain/new.md')).toBe(true);
+    });
+
+    it('deleting moves the note to .trash/notes/a.md', async () => {
+      await vault.softDelete('notes/a.md', true);
+      expect(await exists('.trash/notes/a.md')).toBe(true);
+      expect(await exists('notes/a.md')).toBe(false);
+    });
+
+    it('.trash as a link to an ordinary folder still receives the note', async () => {
+      await fs.mkdir(path.join(root, 'plain-trash'));
+      await link('plain-trash', '.trash');
+      await vault.softDelete('notes/a.md', true);
+      expect(await exists('plain-trash/notes/a.md')).toBe(true);
+    });
+
+    it('.trash as a link to the reserved folder refuses the delete', async () => {
+      await link('_brainstem', '.trash');
+      const before = await sortedNames(path.join(root, '_brainstem'));
+      expect(await code(vault.softDelete('notes/a.md', true))).toBe('INVALID_PATH');
+      expect(await exists('notes/a.md')).toBe(true);
+      expect(await sortedNames(path.join(root, '_brainstem'))).toEqual(before);
+    });
+
+    it('a search over the whole vault finds the two ordinary notes only', async () => {
+      const paths = (await vault.search('needle')).map((m) => m.path).sort();
+      expect(paths).toEqual(['notes/a.md', 'plain/b.md']);
+    });
+  });
+});
