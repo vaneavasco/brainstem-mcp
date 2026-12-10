@@ -150,12 +150,14 @@ Port name-for-name from https://github.com/jimprosser/obsidian-web-mcp:
 Requirements (2026):
 - **Annotations on every tool** — Claude requires `readOnlyHint` and `destructiveHint` and uses them for approval prompts. Also set `title`, `idempotentHint`, `openWorldHint: false`.
 
+  Every registered tool, once, with the hints it carries today (`src/tools/annotations.ts`; `tests/tools/surface.test.ts` pins them). `openWorldHint` is `false` on all of them.
+
   | Tools | readOnly | destructive | idempotent |
   |---|---|---|---|
-  | `vault_read`, `vault_batch_read`, `vault_search`, `vault_search_frontmatter`, `vault_list`, `vault_canvas_read`, `vault_daily_note_path`, `vault_daily_note_read`, `vault_analytics_*` | true | false | true |
-  | `vault_write`, `vault_write_binary`, `vault_batch_frontmatter_update`, `vault_canvas_add_node`, `vault_canvas_add_edge` | false | true (overwrites) | true |
-  | `vault_edit`, `vault_append`, `vault_daily_note_append` | false | false | false |
-  | `vault_move`, `vault_delete` | false | true | false |
+  | `brainstem_ping`, `brainstem_guide`, `vault_read`, `vault_batch_read`, `vault_search`, `vault_search_frontmatter`, `vault_list`, `vault_outline`, `vault_links`, `vault_tags`, `vault_query`, `vault_recent`, `vault_canvas_read`, `vault_daily_note_path`, `vault_daily_note_read`, `vault_analytics_summary`, `vault_analytics_findings` | true | false | true |
+  | `vault_write`, `vault_write_binary`, `vault_frontmatter_update`, `vault_batch_frontmatter_update`, `vault_canvas_update_node`, `vault_canvas_remove` | false | true (replaces content) | true |
+  | `vault_edit`, `vault_move`, `vault_delete`, `vault_transaction` | false | true | false |
+  | `vault_append`, `vault_create_from_template`, `vault_canvas_add_node`, `vault_canvas_add_edge`, `vault_daily_note_append` | false | false | false |
 - **`outputSchema` + `structuredContent`** for `vault_list`, `vault_search*`, `vault_batch_read`, `vault_analytics_*`, `vault_edit` dry-run (also serialize JSON into a text block for legacy clients).
 - **`tools/list` cache hints:** static list ⇒ `ttlMs: 3_600_000`, `cacheScope: "public"` via `ServerOptions.cacheHints`. Deterministic tool order.
 - Tool execution errors ⇒ `isError: true` with actionable text; protocol errors only for unknown tool / malformed request.
