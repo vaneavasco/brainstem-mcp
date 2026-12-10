@@ -11,17 +11,21 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 - `vault_read` and `vault_daily_note_read` declare `_meta["anthropic/maxResultSizeChars"]` (200,000) in
   `tools/list`: Claude Code saves a tool result longer than 50,000 characters to a file unless the
   tool declares it, and a whole-note read can be about 155,000 characters.
-- `brainstem_ping` reports the vault watcher as `index.watch` (`mode`: `events` or `polling`,
-  `folders` watched, `failed` folders the watcher could not watch). A watcher error is now logged
-  as one warning (its `code` only, at most once per reconcile gap) before the index reconciles.
+- `brainstem_ping` reports the vault watcher as `index.watch`: `mode` (`events` or `polling`),
+  `folders` tracked, and `failed`, the folders it cannot watch right now or whose last listing
+  failed or could not be confirmed. `failed` equal to `folders` means the vault folder itself is
+  unreachable, or no folder can be watched at all (for example at the system's watch limit). A
+  watcher error is now logged as one warning (its `code` only, at most once per reconcile gap)
+  before the index reconciles.
 
 ### Changed
 
 - **Affects everyone running the Docker stack:** the app's port is now published on `127.0.0.1`
   only (it was on every interface of the host). Through a tunnel nothing changes. If you reach the
   server from another machine without a tunnel, set `BIND_ADDRESS=0.0.0.0` in `.env` and run
-  `./brainstem up` again; an IPv6 address is written in brackets (`[::1]`). The CLI's local health
-  probes and the Docker smoke use `127.0.0.1`.
+  `./brainstem up` again; an IPv6 address is written in brackets (`[::1]`). `./brainstem up`,
+  `status`, `url` and `doctor` reach the app on that address (the health request goes to loopback
+  when it is `0.0.0.0` or `::`); the Docker smoke uses `127.0.0.1`.
 - **Breaking:** `vault_search` no longer returns the top-level `matches` list; every hit now comes
   once, grouped per file in `files` (`files[].matches[]` keeps `line` and `text`). The result budget
   measures what is sent, so about twice as many hits fit. A client holding the previous tool list
@@ -30,6 +34,18 @@ All notable changes to brainstem-mcp are recorded here. The format follows
   37,700 notes in 76 folders needed about 37,800 watches against a Linux per-user limit of 65,536,
   and macOS opened one file per note); chokidar is no longer a dependency. With `VAULT_WATCH_POLL_MS`
   set, polling is a timed scan of the folders.
+  - A vault folder that disappears for a moment (renamed away and back, a drive remounting) no
+    longer empties the index: the watcher keeps what it knows, reports the error once, and picks
+    the folder up again (with OS events it looks every 30 seconds; in polling mode at the next
+    pass). A link or a file left at the vault's path is treated the same way: the watcher never
+    follows it, and it picks up again when a real folder is back there.
+  - A folder it cannot watch (for example at the system's watch limit), or whose watch broke, is
+    tried again every 30 seconds and still listed meanwhile, so folders created inside it are
+    tracked. A watch that keeps failing is logged once when it fails and once when it works again
+    (code `WATCH_RESUMED`, with one index check), not on every retry, however often it breaks.
+  - With OS events, a folder replaced by another of the same name is noticed: the old content is
+    reported deleted, the new content created, and the new folder is watched.
+  - A folder moved into the vault is read at most 16 notes at a time instead of all at once.
 - A write no longer rebuilds the whole link graph: it updates only the notes that changed and the
   links that depend on them (on a 40,000-note vault a write used to cost a full rebuild, and moving
   a folder one per note). Backlinks, unresolved and ambiguous links come back in a stable order:
@@ -37,13 +53,17 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 
 ### Fixed
 
+- A note changed while the server was starting, after the index was filled and before the
+  watcher was ready, could stay stale until the first timed check five minutes later: the server
+  now checks the index once more as soon as the watcher has finished its first scan.
 - The OAuth state file is no longer rewritten when a step changes nothing: the ten-minute sweep
   of an idle server with nothing expired, a token request with an unknown authorization code, and
   revoking an already revoked family each rewrote it in the synced vault.
 - The HTTP server had no limit on the time to receive a request (`requestTimeout` was 0, with a
   comment claiming it protected long responses; it never did, it only limits receiving the
-  request). It is now Node's default of 5 minutes, so a client that sends a request very slowly is
-  disconnected; an open response stream (SSE) is not cut by it.
+  request). It is now Node's default of 5 minutes, so a client that sends a request very slowly
+  (a very large upload over a slow link, for example) is disconnected; an open response stream
+  (SSE) is not cut by it.
 
 ### Security
 
