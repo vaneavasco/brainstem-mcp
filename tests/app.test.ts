@@ -39,6 +39,9 @@ beforeAll(async () => {
     // own reconcile. A watcher that never reports ready keeps that pass from ever starting.
     createAdapter: async (...args) => {
       const adapter = await LocalFSAdapter.create(...args);
+      // a stub watcher too: a machine without free OS watches reports an error, and the
+      // runtime answers every watcher error with a pass
+      adapter.watch = () => () => {};
       adapter.watchReady = () => new Promise<void>(() => {});
       return adapter;
     },
