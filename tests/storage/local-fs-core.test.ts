@@ -647,6 +647,8 @@ describe('search: ripgrep argv construction (mocked spawn, no real rg binary nee
       expect(args).toContain('!.*');
       expect(args).toContain('!**/.*/**');
       expect(args).toContain(`!/${RESERVED_DIR}/**`);
+      // --iglob: the glob must also fold letter case, for a folder named `_Brainstem` on disk.
+      expect(args[args.indexOf(`!/${RESERVED_DIR}/**`) - 1]).toBe('--iglob');
       expect(args).not.toContain('--pcre2');
     }
   });

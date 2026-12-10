@@ -35,7 +35,8 @@ import {
 import {
   baseName,
   isMarkdownPath,
-  isReservedPath,
+  isPolicyForbidden,
+  isReservedName,
   normalizedOrRaw,
   normalizeVaultPath,
   parentDir,
@@ -266,13 +267,6 @@ async function copyThenRemoveDir(fromAbs: string, toAbs: string): Promise<void> 
     throw error;
   }
   await fs.rm(fromAbs, { recursive: true, force: true });
-}
-
-/** True when any path segment starts with '.' — mirrors the dot-entry skip in list()'s walk, so
- *  an explicit `search()` `paths` entry is held to exactly the same "never visible" rule as a
- *  path list() would ever produce. */
-function hasDotSegment(p: string): boolean {
-  return p.split('/').some((segment) => segment.startsWith('.'));
 }
 
 /**
@@ -814,7 +808,7 @@ export class LocalFSAdapter implements StorageAdapter {
       dirents.sort((a, b) => a.name.localeCompare(b.name, 'en'));
       for (const dirent of dirents) {
         if (dirent.name.startsWith('.')) continue;
-        if (dir === '' && dirent.name === RESERVED_DIR) continue;
+        if (dir === '' && isReservedName(dirent.name)) continue;
         const rel = dir === '' ? dirent.name : `${dir}/${dirent.name}`;
         const relToBase = base === '' ? rel : rel.slice(base.length + 1);
         const matches = matcher === null || matcher(relToBase);
@@ -990,7 +984,7 @@ export class LocalFSAdapter implements StorageAdapter {
     // `_brainstem/state.json`, which is valid `.json`). So an explicit `paths` list is filtered
     // here, once, before either backend ever sees it — using exactly the predicate list()'s own
     // directory walk uses — rather than relying on ripgrep's globs or the extension check alone.
-    const paths = opts.paths?.filter((p) => !isReservedPath(p) && !hasDotSegment(p));
+    const paths = opts.paths?.filter((p) => !isPolicyForbidden(p));
     if (paths?.length === 0) return [];
 
     // The ceiling is MAX_SEARCH_SCAN, not MAX_SEARCH_RESULTS: the tool layer's public `limit`
@@ -1117,7 +1111,7 @@ export class LocalFSAdapter implements StorageAdapter {
       // (paths === undefined) — ripgrep does NOT apply --glob filters to files named explicitly
       // on the command line, so when `paths` is given, these three are a no-op for it. The real
       // guarantee that no dot-path or `_brainstem` entry is ever searched via `paths` comes from
-      // the pre-filter in search() above (isReservedPath/hasDotSegment), not from these globs.
+      // the pre-filter in search() above (isPolicyForbidden), not from these globs.
       // They're left in either way since they're harmless (and still needed for the
       // paths === undefined, directory-walk case).
       '--glob',
@@ -1127,9 +1121,11 @@ export class LocalFSAdapter implements StorageAdapter {
       // A leading '/' anchors this glob to `cwd` (set below to the vault root) rather than to
       // wherever the server process happens to be running, and rather than matching the
       // `_brainstem` basename at any depth — so a legitimate nested look-alike such as
-      // `notes/_brainstem/x.md` is still searchable. (Only matters for the directory-walk case —
+      // `notes/_brainstem/x.md` is still searchable. `--iglob` (not `--glob`) so a folder named
+      // `_Brainstem` on a disk that folds letter case is excluded too; the glob folds ASCII only,
+      // so the result handler below also drops anything isPolicyForbidden (the backstop). (Only matters for the directory-walk case —
       // see the NOTE above for the `paths` case.)
-      '--glob',
+      '--iglob',
       `!/${RESERVED_DIR}/**`,
       ...(regex ? ['-e', query] : []),
       '--',
@@ -1179,8 +1175,10 @@ export class LocalFSAdapter implements StorageAdapter {
         if (event.type === 'summary') sawSummary = true;
         if (event.type !== 'match' || !event.data?.path?.text) return;
         const text = (event.data.lines?.text ?? '').replace(/\r?\n$/, '');
+        const matchPath = this.rel(event.data.path.text);
+        if (isPolicyForbidden(matchPath)) return;
         out.push({
-          path: this.rel(event.data.path.text),
+          path: matchPath,
           line: event.data.line_number ?? 0,
           text: clampMatchText(text),
         });
@@ -1259,7 +1257,7 @@ export class LocalFSAdapter implements StorageAdapter {
         // named like a note was never a note: no listing shows it). Measured: a FIFO in the vault
         // froze the whole suite on macOS, three runs in a row, while Linux never noticed.
         if (stats !== undefined && !stats.isFile() && !stats.isDirectory()) return true;
-        return path.relative(this.root, absPath).split(path.sep)[0] === RESERVED_DIR;
+        return isReservedName(path.relative(this.root, absPath).split(path.sep)[0] as string);
       },
       awaitWriteFinish: false,
       ...(this.watchPollMs

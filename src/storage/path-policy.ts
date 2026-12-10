@@ -4,8 +4,37 @@ export const TRASH_DIR = '.trash';
 /** Folder the server keeps its own state in. Never reachable through a tool. */
 export const RESERVED_DIR = '_brainstem';
 
+const IGNORABLE = /\p{Default_Ignorable_Code_Point}/gu;
+
+/** True when a path segment is the reserved folder's name in any spelling a filesystem may
+ *  fold onto it. Deliberately wider than any one filesystem's rule. */
+export function isReservedName(segment: string): boolean {
+  const folded = segment
+    .normalize('NFKC')
+    .replace(IGNORABLE, '')
+    .replace(/[. ]+$/, '');
+  // Both folds: the dotless i only folds onto I through upper case.
+  return (
+    folded.toLowerCase() === RESERVED_DIR || folded.toUpperCase() === RESERVED_DIR.toUpperCase()
+  );
+}
+
+/** True when a vault-relative path (forward slashes, '' = the vault root) names a place the
+ *  tools must not reach: its first segment is the reserved name, or any segment is hidden
+ *  (starts with a dot). `allowTrash` tolerates `.trash` as the FIRST segment, in any letter
+ *  case; every other hidden segment is still forbidden. */
+export function isPolicyForbidden(relPosix: string, opts: { allowTrash?: boolean } = {}): boolean {
+  if (relPosix === '') return false;
+  const segments = relPosix.split('/');
+  if (isReservedName(segments[0] as string)) return true;
+  return segments.some((segment, i) => {
+    if (!segment.startsWith('.')) return false;
+    return !(opts.allowTrash === true && i === 0 && segment.toLowerCase() === TRASH_DIR);
+  });
+}
+
 export function isReservedPath(p: string): boolean {
-  return p === RESERVED_DIR || p.startsWith(`${RESERVED_DIR}/`);
+  return isReservedName(p.split('/')[0] as string);
 }
 const MAX_PATH_CHARS = 1024;
 const CONTROL_CHARS = new RegExp(
@@ -53,7 +82,7 @@ export function normalizeVaultPath(input: unknown, opts: PathPolicyOptions = {})
       const internalOk = opts.allowInternal === true && segments.length === 0 && raw === TRASH_DIR;
       if (!internalOk) reject('hidden files and folders are not accessible', trimmed);
     }
-    if (segments.length === 0 && raw === RESERVED_DIR && opts.allowInternal !== true) {
+    if (segments.length === 0 && isReservedName(raw) && opts.allowInternal !== true) {
       reject(`${RESERVED_DIR}/ is reserved for the server`, trimmed);
     }
     segments.push(raw);

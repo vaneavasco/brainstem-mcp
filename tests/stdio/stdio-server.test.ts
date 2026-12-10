@@ -466,6 +466,25 @@ describe('stdio lifecycle (real child process)', () => {
     }
   });
 
+  it('a vault folder inside a folder named _brainstem, in any letter case, is refused', async () => {
+    const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-stdio-reserved-'));
+    const inside = path.join(parent, '_Brainstem', 'vault');
+    await fs.mkdir(inside, { recursive: true });
+    try {
+      const child = spawnRaw(['--vault', inside]);
+      const out = collect(child.stdout);
+      const err = collect(child.stderr);
+      const code = await new Promise<number | null>((resolve) =>
+        child.on('exit', (c) => resolve(c)),
+      );
+      expect(code).toBe(1);
+      expect(out.text()).toBe('');
+      expect(err.text()).toContain('inside a _brainstem folder');
+    } finally {
+      await fs.rm(parent, { recursive: true, force: true });
+    }
+  });
+
   it('refuses a relative path, the filesystem root and the home directory as a vault', async () => {
     for (const bad of ['relative/vault', path.parse(os.tmpdir()).root, os.homedir()]) {
       const child = spawn(process.execPath, [STDIO_MAIN, '--vault', bad], {

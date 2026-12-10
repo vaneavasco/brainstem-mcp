@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { LocalFSAdapter } from '../../src/storage/local-fs.ts';
 import { VaultError } from '../../src/storage/types.ts';
+import { FrontmatterIndex } from '../../src/vault/frontmatter-index.ts';
 import { TEST_RIPGREP } from '../helpers/ripgrep.ts';
 
 const RESERVED_TEXT = 'reserved text needle\n';
@@ -113,3 +114,64 @@ describe.skipIf(process.platform !== 'win32')(
     });
   },
 );
+
+/** Both search engines the way local-fs-core.test.ts runs them: builtin always, ripgrep when found. */
+const ENGINES: { name: string; ripgrepPath: string | null }[] = [
+  { name: 'builtin', ripgrepPath: null },
+  ...(TEST_RIPGREP !== null ? [{ name: 'ripgrep', ripgrepPath: TEST_RIPGREP }] : []),
+];
+
+async function sortedNames(dir: string): Promise<string[]> {
+  return (await fs.readdir(dir)).sort();
+}
+
+describe('the reserved folder named in another letter case on disk', () => {
+  let root: string;
+
+  beforeEach(async () => {
+    root = await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-case-'));
+    await fs.mkdir(path.join(root, '_Brainstem'));
+    await fs.writeFile(path.join(root, '_Brainstem', 'secret.md'), 'hidden needle\n');
+    await fs.writeFile(path.join(root, '_Brainstem', 'data.json'), '{"needle":1}\n');
+    await fs.mkdir(path.join(root, 'notes'));
+    await fs.writeFile(path.join(root, 'notes', 'a.md'), 'ordinary needle\n');
+  });
+
+  afterEach(async () => {
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('the listing, recursive or not, has neither the folder nor anything under it', async () => {
+    const vault = await LocalFSAdapter.create(root, { ripgrepPath: null });
+    for (const depth of [1, 10]) {
+      const paths = (await vault.list('', { depth })).map((e) => e.path.toLowerCase());
+      expect(paths.filter((p) => p.startsWith('_brainstem'))).toEqual([]);
+      expect(paths).toContain(depth === 1 ? 'notes' : 'notes/a.md');
+    }
+  });
+
+  it('read refuses it in either spelling', async () => {
+    const vault = await LocalFSAdapter.create(root, { ripgrepPath: null });
+    expect(await code(vault.read('_Brainstem/secret.md'))).toBe('INVALID_PATH');
+    expect(await code(vault.read('_brainstem/secret.md'))).toBe('INVALID_PATH');
+  });
+
+  it('write refuses it and the folder holds what it did', async () => {
+    const vault = await LocalFSAdapter.create(root, { ripgrepPath: null });
+    const before = await sortedNames(path.join(root, '_Brainstem'));
+    expect(await code(vault.write('_Brainstem/x.md', 'x\n'))).toBe('INVALID_PATH');
+    expect(await sortedNames(path.join(root, '_Brainstem'))).toEqual(before);
+  });
+
+  it.each(ENGINES)('search ($name) over the whole vault finds only notes/a.md', async (engine) => {
+    const vault = await LocalFSAdapter.create(root, { ripgrepPath: engine.ripgrepPath });
+    expect((await vault.search('needle')).map((m) => m.path)).toEqual(['notes/a.md']);
+  });
+
+  it('an index built over this vault has no entry under the folder', async () => {
+    const vault = await LocalFSAdapter.create(root, { ripgrepPath: null });
+    const index = await FrontmatterIndex.build(vault);
+    const paths = index.all().map((e) => e.path);
+    expect(paths).toEqual(['notes/a.md']);
+  });
+});

@@ -22,6 +22,7 @@ import {
   realpathOrClosestAncestor,
   resolveLocalStateDir,
 } from './storage/local-state.ts';
+import { isReservedName } from './storage/path-policy.ts';
 import {
   bundledRipgrepWarning,
   locateRipgrep,
@@ -215,7 +216,7 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
       : verdict.error;
     return fail(`Unusable vault folder: ${error}`);
   }
-  if (vaultConfig.vaultPath.split(/[\\/]/).includes('_brainstem')) {
+  if (vaultConfig.vaultPath.split(/[\\/]/).some(isReservedName)) {
     return fail(`Unusable vault folder: "${vaultConfig.vaultPath}" is inside a _brainstem folder`);
   }
 
