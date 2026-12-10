@@ -186,20 +186,30 @@ export async function runDoctorChecks(deps: DoctorDeps): Promise<Check[]> {
   // description), so this check never fails doctor on its own — `ok` is always true.
   const rg = await deps.locateRipgrep();
   const rgLocation = rg.location;
-  checks.push(
-    check(
-      'ripgrep',
-      true,
-      rgLocation
-        ? rgLocation.source === 'bundled'
-          ? `ripgrep ${rgLocation.version} found in vendor/ (used by the local stdio server; regex search uses the full syntax)`
-          : `ripgrep ${rgLocation.version} found on PATH (regex search uses the full syntax)`
-        : `ripgrep not found — recommended for faster, full-syntax regex search${
-            rg.bundledError ? ` — the one in vendor/ could not be run (${rg.bundledError})` : ''
-          }`,
-      rgLocation ? undefined : REMEDIES.ripgrep[platform],
-    ),
-  );
+  let rgDetail: string;
+  let rgRemedy: string | undefined;
+  if (rgLocation?.source === 'bundled') {
+    rgDetail = `ripgrep ${rgLocation.version} found in vendor/ (used by the local stdio server; regex search uses the full syntax)`;
+  } else if (rgLocation) {
+    rgDetail = `ripgrep ${rgLocation.version} found on PATH (regex search uses the full syntax)`;
+    if (rg.bundledError) rgDetail += ` — the one in vendor/ could not be run (${rg.bundledError})`;
+  } else if (rg.pathError) {
+    rgDetail = `an rg on PATH could not be run (${rg.pathError}) — regex search uses the built-in engine`;
+    if (rg.bundledError) {
+      rgDetail += `; the one in vendor/ could not be run either (${rg.bundledError})`;
+    }
+    rgRemedy = REMEDIES.ripgrep[platform];
+  } else if (rg.bundledError === 'timeout') {
+    rgDetail =
+      'the ripgrep in vendor/ did not answer in time, so PATH was not tried — regex search uses the built-in engine';
+    rgRemedy = 'Fetch it again with `npm run vendor:ripgrep -- --host`.';
+  } else {
+    rgDetail = `ripgrep not found — recommended for faster, full-syntax regex search${
+      rg.bundledError ? ` — the one in vendor/ could not be run (${rg.bundledError})` : ''
+    }`;
+    rgRemedy = REMEDIES.ripgrep[platform];
+  }
+  checks.push(check('ripgrep', true, rgDetail, rgRemedy));
 
   const dockerVersion = await probe.exec('docker', ['--version']);
   const dockerOk = dockerVersion.code === 0;
