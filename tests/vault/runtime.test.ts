@@ -139,9 +139,11 @@ describe('background reconcile', () => {
       onReconcile: (r) => calls.push(r),
     });
     try {
+      // The one pass that follows the watcher's first scan is not the timer's: wait for it, then
+      // see that nothing else follows.
+      await waitFor(() => calls.length >= 1);
       await new Promise((r) => setTimeout(r, 150));
-      expect(calls).toEqual([]);
-      expect(runtime.index.reconciledAt).toBeNull();
+      expect(calls).toHaveLength(1);
     } finally {
       await runtime.close();
     }
@@ -415,5 +417,61 @@ describe('background reconcile', () => {
     } finally {
       await runtime.close();
     }
+  });
+});
+
+describe('the pass that follows the watcher first scan (no deferred index)', () => {
+  function gated() {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const createAdapter: typeof LocalFSAdapter.create = async (...args) => {
+      const adapter = await LocalFSAdapter.create(...args);
+      adapter.watchReady = () => gate;
+      return adapter;
+    };
+    return { createAdapter, release };
+  }
+  const settle = () => new Promise((r) => setTimeout(r, 100));
+
+  it('runs exactly one pass once watchReady resolves, and none before', async () => {
+    const g = gated();
+    const passes: unknown[] = [];
+    const runtime = await createLocalRuntime({
+      vaultPath: root,
+      ripgrepPath: null,
+      reconcileMs: 0,
+      createAdapter: g.createAdapter,
+      onReconcile: (r) => passes.push(r),
+    });
+    try {
+      await settle();
+      expect(passes).toHaveLength(0);
+      g.release();
+      const deadline = Date.now() + 3000;
+      while (passes.length === 0 && Date.now() < deadline) await settle();
+      await settle();
+      expect(passes).toHaveLength(1);
+    } finally {
+      g.release();
+      await runtime.close();
+    }
+  });
+
+  it('close() before watchReady resolves means no pass', async () => {
+    const g = gated();
+    const passes: unknown[] = [];
+    const runtime = await createLocalRuntime({
+      vaultPath: root,
+      ripgrepPath: null,
+      reconcileMs: 0,
+      createAdapter: g.createAdapter,
+      onReconcile: (r) => passes.push(r),
+    });
+    await runtime.close();
+    g.release();
+    await settle();
+    expect(passes).toHaveLength(0);
   });
 });

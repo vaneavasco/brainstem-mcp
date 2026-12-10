@@ -182,6 +182,9 @@ export interface StorageAdapter {
    *  watch or whose last listing failed or could not be confirmed); null once that one is stopped,
    *  even if an earlier one still runs. */
   watchStats?(): WatchStats | null;
+  /** Resolves when the watcher started by the most recent `watch()` has finished its first scan;
+   *  resolves at once when there is none. Never rejects. */
+  watchReady?(): Promise<void>;
   capabilities(): Caps;
   /** True when the adapter detected (or was told) that the filesystem holding the vault folds
    *  letter case — a vault path is exact on every platform, so an adapter that sets this refuses

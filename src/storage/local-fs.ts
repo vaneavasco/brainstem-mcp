@@ -1409,6 +1409,15 @@ export class LocalFSAdapter implements StorageAdapter {
     };
   }
 
+  /** Resolves when the most recent `watch()`'s first scan is done; at once when there is none. */
+  async watchReady(): Promise<void> {
+    try {
+      await this.watcher?.ready;
+    } catch {
+      /* a failed first scan is the watcher's own error event's business, not a reason to wait */
+    }
+  }
+
   /**
    * Stats of the watcher the most recent `watch()` started, and of that one only. Once it is
    * stopped this returns `null`, even if an earlier watcher is still running.

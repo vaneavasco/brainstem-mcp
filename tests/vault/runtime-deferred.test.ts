@@ -409,3 +409,76 @@ describe('the unreadable set under a move and under a race', () => {
     },
   );
 });
+
+/** A real adapter whose `watchReady` the test releases itself; `watching` resolves once the
+ *  runtime has started its watcher. */
+function gatedWatchAdapter() {
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let started: () => void = () => {};
+  const watching = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  const createAdapter: typeof LocalFSAdapter.create = async (...args) => {
+    const adapter = await LocalFSAdapter.create(...args);
+    const watch = adapter.watch.bind(adapter);
+    adapter.watch = (onChange, onError) => {
+      const unsubscribe = watch(onChange, onError);
+      started();
+      return unsubscribe;
+    };
+    adapter.watchReady = () => gate;
+    return adapter;
+  };
+  return { createAdapter, release, watching };
+}
+
+describe('the settling pass waits for the watcher first scan', () => {
+  it('does not start before watchReady resolves, and starts after', async () => {
+    const events: string[] = [];
+    const g = gatedWatchAdapter();
+    const runtime = await createLocalRuntime({
+      vaultPath: root,
+      ripgrepPath: null,
+      reconcileMs: 0,
+      deferIndex: true,
+      createAdapter: g.createAdapter,
+      onReconcile: () => events.push('pass'),
+    });
+    try {
+      await g.watching;
+      await new Promise((r) => setTimeout(r, 100)); // time for an early pass to show itself
+      expect(events).toEqual([]);
+      expect(runtime.indexState().ready).toBe(false);
+      events.push('released');
+      g.release();
+      await runtime.indexReady;
+      expect(events[0]).toBe('released');
+      expect(events).toContain('pass');
+      expect(runtime.indexState().ready).toBe(true);
+    } finally {
+      g.release();
+      await runtime.close();
+    }
+  });
+
+  it('close() while it waits ends the wait without a pass', async () => {
+    const passes: unknown[] = [];
+    const g = gatedWatchAdapter();
+    const runtime = await createLocalRuntime({
+      vaultPath: root,
+      ripgrepPath: null,
+      reconcileMs: 0,
+      deferIndex: true,
+      createAdapter: g.createAdapter,
+      onReconcile: (r) => passes.push(r),
+    });
+    await g.watching;
+    await runtime.close();
+    g.release();
+    await runtime.indexReady;
+    expect(passes).toEqual([]);
+  });
+});

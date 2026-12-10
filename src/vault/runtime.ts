@@ -307,6 +307,11 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
   let inFlight: Promise<void> | null = null;
   let pending = false;
   let closed = false;
+  let signalClosed: () => void = () => {};
+  /** Resolves when close() runs, so a wait on the watcher's first scan never holds it up. */
+  const closeSignal = new Promise<void>((resolve) => {
+    signalClosed = resolve;
+  });
   let lastPass = 0; // when the last pass started, then when it ended: the gap counts from its end
   let trailing: ReturnType<typeof setTimeout> | null = null;
   const minGapMs = opts.reconcileMinGapMs ?? DEFAULT_RECONCILE_MIN_GAP_MS;
@@ -438,6 +443,11 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
         // watcher is never started behind a closed runtime's back.
         if (closed || filled.stopped) return;
         startWatching();
+        // The watcher is still attaching its watches: a note changed between this pass listing
+        // its folder and the watcher reaching it would be seen by neither. Start after its first
+        // scan.
+        if (adapter.watchReady) await Promise.race([adapter.watchReady(), closeSignal]);
+        if (closed) return;
         // The index is READY only once a pass over the disk has SUCCEEDED: that pass is what
         // catches a note created, changed or removed while the fill ran. A pass that failed
         // (proved: a folder unreadable for a moment) used to flip `ready` all the same, and a
@@ -489,6 +499,13 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
     })();
   } else {
     startWatching();
+    // Nothing covers the time between the index build and the watcher's first scan but the
+    // timer: one pass once that scan is done. Boot does not wait for it.
+    if (adapter.watchReady) {
+      void Promise.race([adapter.watchReady(), closeSignal])
+        .catch(() => {})
+        .then(() => requestPass()); // a closed runtime starts nothing (requestPass checks)
+    }
     fillPromise = Promise.resolve();
   }
 
@@ -539,6 +556,7 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
     },
     async close(closeOpts) {
       closed = true;
+      signalClosed();
       await fillPromise; // a fill in flight finishes (and, per its own check above, never starts
       // the watcher afterwards) before tearing anything down
       if (reconcileTimer) clearInterval(reconcileTimer);
