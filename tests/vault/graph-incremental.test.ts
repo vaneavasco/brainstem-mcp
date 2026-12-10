@@ -7,7 +7,7 @@ import { sha256hex } from '../../src/auth/hash.ts';
 import { splitFrontmatter } from '../../src/storage/frontmatter.ts';
 import { LocalFSAdapter } from '../../src/storage/local-fs.ts';
 import { FrontmatterIndex, type IndexEntry } from '../../src/vault/frontmatter-index.ts';
-import { MAX_INCREMENTAL_CHANGES, VaultGraph } from '../../src/vault/graph.ts';
+import { INTERN_FLOOR, MAX_INCREMENTAL_CHANGES, VaultGraph } from '../../src/vault/graph.ts';
 import { parseNote } from '../../src/vault/note-parse.ts';
 
 function entry(p: string, content: string): IndexEntry {
@@ -204,6 +204,68 @@ function compare(inc: VaultGraph, label: string): void {
   same(inc.ambiguous(), ref.ambiguous(), say('ambiguous'));
 }
 
+/** One random operation on the index (and the test's own spec table); returns its name. */
+function randomOp(
+  r: () => number,
+  specs: Map<string, Spec>,
+  put: (p: string, spec: Spec) => void,
+): string {
+  const paths = [...specs.keys()].sort();
+  const existing = pick(r, paths);
+  const kind = r();
+  let name: string;
+  if (kind < 0.25) {
+    const spec = structuredClone(specs.get(existing) as Spec);
+    const field = pick(r, ['links', 'headings', 'blocks', 'fmTags', 'inlineTags'] as const);
+    spec[field] = randomSpec(r)[field];
+    put(existing, spec);
+    name = `replace ${field} of ${existing}`;
+  } else if (kind < 0.35) {
+    const spec = specs.get(existing) as Spec;
+    index.upsert(entry(existing, render(spec))); // same content, new entry object
+    name = `re-upsert ${existing}`;
+  } else if (kind < 0.47) {
+    const p = randomNotePath(r);
+    put(p, randomSpec(r));
+    name = `add ${p}`;
+  } else if (kind < 0.57 && specs.size > 20) {
+    index.remove(existing);
+    specs.delete(existing);
+    name = `remove ${existing}`;
+  } else if (kind < 0.72) {
+    const mode = r();
+    let to: string;
+    if (mode < 0.4) to = `${pick(r, FOLDERS)}moved${Math.floor(r() * 5)}.md`;
+    else if (mode < 0.7) to = randomNotePath(r);
+    else {
+      const base = existing.replace(/[^/]*$/, '');
+      const file = existing.slice(base.length);
+      to = `${base}${file === file.toLowerCase() ? file.toUpperCase().replace('.MD', '.md') : file.toLowerCase()}`;
+    }
+    if (to !== existing) {
+      const spec = specs.get(existing) as Spec;
+      index.rename(existing, to);
+      specs.delete(existing);
+      specs.set(to, spec);
+    }
+    name = `rename ${existing} -> ${to}`;
+  } else if (kind < 0.8) {
+    const p = randomAssetPath(r);
+    index.addAsset(p);
+    name = `addAsset ${p}`;
+  } else if (kind < 0.9) {
+    const p = randomAssetPath(r);
+    index.removeAsset(p);
+    name = `removeAsset ${p}`;
+  } else {
+    const from = randomAssetPath(r);
+    const to = randomAssetPath(r);
+    index.renameAsset(from, to);
+    name = `renameAsset ${from} -> ${to}`;
+  }
+  return name;
+}
+
 describe('incremental graph equals a full rebuild', () => {
   for (const seed of [1, 7, 20260101]) {
     it(`seed ${seed}: 600 random operations`, () => {
@@ -221,59 +283,7 @@ describe('incremental graph equals a full rebuild', () => {
 
       const OPS = 600;
       for (let op = 1; op <= OPS; op += 1) {
-        const paths = [...specs.keys()].sort();
-        const existing = pick(r, paths);
-        const kind = r();
-        let name: string;
-        if (kind < 0.25) {
-          const spec = structuredClone(specs.get(existing) as Spec);
-          const field = pick(r, ['links', 'headings', 'blocks', 'fmTags', 'inlineTags'] as const);
-          spec[field] = randomSpec(r)[field];
-          put(existing, spec);
-          name = `replace ${field} of ${existing}`;
-        } else if (kind < 0.35) {
-          const spec = specs.get(existing) as Spec;
-          index.upsert(entry(existing, render(spec))); // same content, new entry object
-          name = `re-upsert ${existing}`;
-        } else if (kind < 0.47) {
-          const p = randomNotePath(r);
-          put(p, randomSpec(r));
-          name = `add ${p}`;
-        } else if (kind < 0.57 && specs.size > 20) {
-          index.remove(existing);
-          specs.delete(existing);
-          name = `remove ${existing}`;
-        } else if (kind < 0.72) {
-          const mode = r();
-          let to: string;
-          if (mode < 0.4) to = `${pick(r, FOLDERS)}moved${Math.floor(r() * 5)}.md`;
-          else if (mode < 0.7) to = randomNotePath(r);
-          else {
-            const base = existing.replace(/[^/]*$/, '');
-            const file = existing.slice(base.length);
-            to = `${base}${file === file.toLowerCase() ? file.toUpperCase().replace('.MD', '.md') : file.toLowerCase()}`;
-          }
-          if (to !== existing) {
-            const spec = specs.get(existing) as Spec;
-            index.rename(existing, to);
-            specs.delete(existing);
-            specs.set(to, spec);
-          }
-          name = `rename ${existing} -> ${to}`;
-        } else if (kind < 0.8) {
-          const p = randomAssetPath(r);
-          index.addAsset(p);
-          name = `addAsset ${p}`;
-        } else if (kind < 0.9) {
-          const p = randomAssetPath(r);
-          index.removeAsset(p);
-          name = `removeAsset ${p}`;
-        } else {
-          const from = randomAssetPath(r);
-          const to = randomAssetPath(r);
-          index.renameAsset(from, to);
-          name = `renameAsset ${from} -> ${to}`;
-        }
+        const name = randomOp(r, specs, put);
         compare(inc, `seed ${seed} op ${op} (${name})`);
       }
       const stats = inc.stats();
@@ -281,6 +291,52 @@ describe('incremental graph equals a full rebuild', () => {
       expect(stats.updates).toBeGreaterThanOrEqual(450);
     });
   }
+
+  for (const seed of [3, 11, 424242]) {
+    it(`seed ${seed}: 600 random operations applied in batches of 1 to 6`, () => {
+      const r = prng(seed);
+      const specs = new Map<string, Spec>();
+      const put = (p: string, spec: Spec) => {
+        specs.set(p, spec);
+        index.upsert(entry(p, render(spec)));
+      };
+      while (specs.size < 60) put(randomNotePath(r), randomSpec(r));
+      for (let i = 0; i < 8; i += 1) index.addAsset(randomAssetPath(r));
+
+      const inc = new VaultGraph(index);
+      compare(inc, `seed ${seed} initial`);
+
+      let done = 0;
+      let batch = 0;
+      while (done < 600) {
+        batch += 1;
+        const size = 1 + Math.floor(r() * 6);
+        const names: string[] = [];
+        for (let i = 0; i < size; i += 1) names.push(randomOp(r, specs, put));
+        done += size;
+        compare(inc, `seed ${seed} batch ${batch} (${names.join('; ')})`);
+      }
+      expect(inc.stats().rebuilds).toBe(1);
+      expect(inc.stats().updates).toBeGreaterThanOrEqual(100);
+    });
+  }
+
+  it('bounds the token intern map when many distinct link targets pass through', () => {
+    index.upsert(entry('hub.md', '[[x]]'));
+    index.upsert(entry('x.md', 'x'));
+    const inc = new VaultGraph(index);
+    inc.orphans();
+    for (let i = 0; i < INTERN_FLOOR + 2000; i += 1) {
+      index.upsert(entry('hub.md', `[[short-lived-${i}]] [[x]]`));
+      inc.orphans();
+    }
+    compare(inc, 'after churn');
+    const stats = inc.stats();
+    expect(stats.rebuilds).toBe(1);
+    // The table is private; its size is the one thing this test needs from it.
+    const interned = (inc as unknown as { interned: Map<string, string> }).interned;
+    expect(interned.size).toBeLessThanOrEqual(INTERN_FLOOR);
+  });
 
   it('batches several changes between two queries into one update', () => {
     const r = prng(5);

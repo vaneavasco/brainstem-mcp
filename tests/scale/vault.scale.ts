@@ -18,7 +18,7 @@ import { type Harness, startHarness } from '../tools/harness.ts';
  * It asserts what this seed measures, with about 1.4x of headroom on memory (time bounds are loose:
  * a CI runner is several times slower than a workstation):
  *   index    ~2.0 KB serialized per note                          → under 2.8 KB
- *   memory   ~3.4 KB of heap per note, ~5.8 KB with the graph     → under 4.8 KB and 8 KB
+ *   memory   ~3.4 KB of heap per note, ~6.9 KB with the graph     → under 4.8 KB and 8 KB
  *   heap / serialized ~1.7                                        → under 2.5
  *   build    17–28 s                                              → under 240 s
  *   idle reconcile pass 2–5 s, re-reads nothing                   → under 30 s, 0 changes
@@ -122,6 +122,22 @@ const afterIndex = heap();
 runtime.graph.backlinks('hub.md');
 const afterGraph = heap();
 const pass = await runtime.index.reconcile(runtime.adapter);
+const reconciledAt = runtime.index.reconciledAt?.getTime();
+const { FolderWatcher } = await import(${JSON.stringify(path.resolve('src/storage/folder-watch.ts'))});
+const tw = performance.now();
+const watcher = new FolderWatcher({ root: process.argv[1], onChange: () => {} });
+await watcher.ready;
+const watch = { readyMs: performance.now() - tw, folders: watcher.stats().folders };
+watcher.close();
+const out = {
+  watch, notes: runtime.index.size(), buildMs, indexBytes: runtime.index.byteSize(),
+  indexHeap: afterIndex - before, withGraphHeap: afterGraph - before, pass,
+};
+// The graph measurements come last and run in one synchronous stretch (no await between an
+// upsert, its query and the stats read): a background reconcile pass (the runtime answers a
+// watcher error with one) cannot remove the synthetic note in between, and nothing above
+// describes a vault that holds it. A pass during the watcher's startup is reported, not hidden.
+const passDuringWatch = runtime.index.reconciledAt?.getTime() !== reconciledAt;
 const sample = runtime.index.all()[1234];
 const t1 = performance.now();
 runtime.index.upsert({ ...sample, links: [...sample.links], hash: 'changed' });
@@ -132,16 +148,7 @@ runtime.index.upsert({ ...sample, path: 'zz-new-note.md', links: [...sample.link
 runtime.graph.backlinks('hub.md');
 const backlinksAfterAddMs = performance.now() - t2;
 const graphStats = runtime.graph.stats();
-const { FolderWatcher } = await import(${JSON.stringify(path.resolve('src/storage/folder-watch.ts'))});
-const tw = performance.now();
-const watcher = new FolderWatcher({ root: process.argv[1], onChange: () => {} });
-await watcher.ready;
-const watch = { readyMs: performance.now() - tw, folders: watcher.stats().folders };
-watcher.close();
-const out = {
-  watch, resolveAfterWriteMs, backlinksAfterAddMs, graphStats, notes: runtime.index.size(), buildMs, indexBytes: runtime.index.byteSize(),
-  indexHeap: afterIndex - before, withGraphHeap: afterGraph - before, pass,
-};
+Object.assign(out, { resolveAfterWriteMs, backlinksAfterAddMs, graphStats, passDuringWatch });
 await runtime.close();
 console.log(JSON.stringify(out));
 `;
@@ -246,6 +253,7 @@ describe(`a vault of ${NOTES} notes`, () => {
       resolveAfterWriteMs: number;
       backlinksAfterAddMs: number;
       graphStats: { rebuilds: number; updates: number };
+      passDuringWatch: boolean;
       pass: { refreshed: number; removed: number; added: number; durationMs: number };
     };
     const perNote = (n: number): number => Math.round(n / m.notes);
@@ -255,7 +263,8 @@ describe(`a vault of ${NOTES} notes`, () => {
         `idle reconcile ${Math.round(m.pass.durationMs)} ms · ` +
         `watcher ready in ${Math.round(m.watch.readyMs)} ms over ${m.watch.folders} folders · ` +
         `graph: resolve after a write ${Math.round(m.resolveAfterWriteMs)} ms, ` +
-        `backlinks after an added note ${Math.round(m.backlinksAfterAddMs)} ms`,
+        `backlinks after an added note ${Math.round(m.backlinksAfterAddMs)} ms · ` +
+        `reconcile pass during the watcher start: ${m.passDuringWatch}`,
     );
     // After the first build a write is an update, never a rebuild.
     expect(m.graphStats).toEqual({ rebuilds: 1, updates: 2 });
@@ -266,8 +275,8 @@ describe(`a vault of ${NOTES} notes`, () => {
     expect(m.watch.readyMs).toBeLessThan(10_000);
     expect(m.notes).toBe(NOTES + 1);
     expect(m.buildMs).toBeLessThan(240_000);
-    // Bounds sit about 1.4x above what this seed measures (2.0 KB serialized, 3.4 KB and 5.8 KB
-    // of heap). With the copy in FrontmatterIndex.fromNote disabled the same seed measures
+    // Bounds sit about 1.4x above what this seed measures (2.0 KB serialized, 3.4 KB of heap),
+    // except the graph's: 6.9 KB with the incremental graph, so 8 KB leaves only about 1.17x. With the copy in FrontmatterIndex.fromNote disabled the same seed measures
     // 11.4 KB and 13.9 KB, so the retention bug fails all three heap assertions.
     expect(perNote(m.indexBytes)).toBeLessThan(2_800);
     expect(perNote(m.indexHeap)).toBeLessThan(4_800);

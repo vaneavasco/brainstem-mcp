@@ -30,6 +30,11 @@ export interface Backlink {
 /** More changed paths than this between two queries: the graph rebuilds instead of updating. */
 export const MAX_INCREMENTAL_CHANGES = 2_000;
 
+/** The intern table is rebuilt from the dependency records once it holds more than this many
+ *  times the tokens they reference (and more than `INTERN_FLOOR`). */
+export const INTERN_SLACK = 2;
+export const INTERN_FLOOR = 10_000;
+
 export interface GraphStats {
   /** Full rebuilds so far. */
   rebuilds: number;
@@ -88,6 +93,8 @@ export class VaultGraph {
   private knownAssets = new Set<string>();
   /** Per source note, the distinct (interned) lookup tokens its links depend on. */
   private deps = new Map<string, string[]>();
+  /** Shares one string per distinct token across the dependency records. Pruned in
+   *  `pruneInterned`: tokens of links that no longer exist would otherwise accumulate. */
   private interned = new Map<string, string>();
   /** target -> source -> that source's links resolving to the target, in link order. */
   private backlinksBySource = new Map<string, Map<string, Backlink[]>>();
@@ -102,13 +109,19 @@ export class VaultGraph {
   private assetsByPath = new Map<string, string>();
   private assetsByBase = new Map<string, string[]>();
   private outgoingByPath = new Map<string, ResolvedLink[]>();
+  /** Non-incremental: the authoritative backlink lists, built by each full rebuild. Incremental:
+   *  only a lazily filled cache of the ordered list per target, built from `backlinksBySource` on
+   *  first read and deleted whenever a source's contributions to that target change (or on a
+   *  full rebuild, which starts it empty). */
   private backlinksByPath = new Map<string, Backlink[]>();
   /** Exact-tag contributions only, keyed by lowercase tag; never includes rolled-up children. */
   private directTagBuckets = new Map<string, TagBucket>();
   /** Every tag key that can be reported by tags()/notesWithTag(): direct tags plus every ancestor
    *  prefix a nested tag implies (so a parent with no literal occurrence of its own still shows up). */
   private tagKeyRegistry = new Map<string, TagKeyInfo>();
-  /** entry paths in index.all() order, cached per rebuild so orphans()/hubs() don't re-copy. */
+  /** Entry paths in code-unit order (index.all() order), so orphans()/hubs() don't re-copy.
+   *  Set by each full rebuild; in incremental mode recomputed lazily (`sortedEntryPaths`) once a
+   *  note was added or removed (`entryPathsStale`). */
   private entryPaths: string[] = [];
   /** notesForKey(includeNested=true) precomputed per registry key — O(T·depth) built once per
    *  rebuild instead of an O(T²) scan of every direct bucket on every tags() call. */
@@ -434,6 +447,19 @@ export class VaultGraph {
     }
   }
 
+  /**
+   * Rebuilds the intern table from the tokens the dependency records hold once it has grown to
+   * more than `INTERN_SLACK` times that many (and past `INTERN_FLOOR`). Safe at any time:
+   * interning only saves memory, tokens are always compared by value, and the records keep the
+   * very strings the new table is made of, so sharing is preserved.
+   */
+  private pruneInterned(): void {
+    if (this.interned.size <= INTERN_FLOOR) return;
+    const live = new Map<string, string>();
+    for (const record of this.deps.values()) for (const t of record) live.set(t, t);
+    if (this.interned.size > INTERN_SLACK * live.size) this.interned = live;
+  }
+
   private intern(token: string): string {
     const known = this.interned.get(token);
     if (known !== undefined) return known;
@@ -557,6 +583,7 @@ export class VaultGraph {
       this.seen.set(source, entry);
       this.resolveSource(entry);
     }
+    this.pruneInterned();
   }
 
   private addNoteName(path: string): void {
