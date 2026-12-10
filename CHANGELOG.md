@@ -56,6 +56,7 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 - On Windows a `PATH` entry without a drive (`\tools`) is no longer searched for ripgrep: only a drive letter or a UNC root qualifies.
 - The bundle is assembled from the pinned ripgrep files only, and a packed bundle without the three licence files is refused.
 - A folder that cannot be read no longer fails or empties a search or a listing: below the folder asked for it is skipped (ripgrep and the builtin engine alike; a listing still shows it as a folder), and when it is the folder asked for itself the error is `Could not read folder <path>.`, on both engines, without the vault's location on the disk.
+- With ripgrep, `$` and `^` in a regex search now match on notes with Windows (`\r\n`) line ends, and the returned line has no `\r`; before, `$` silently never matched there.
 
 ### Changed
 

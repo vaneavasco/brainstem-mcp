@@ -861,6 +861,28 @@ describe.skipIf(process.platform === 'win32' || process.getuid?.() === 0).each(r
   },
 );
 
+describe.skipIf(TEST_RIPGREP === null)('search: ripgrep on a note with CRLF line ends', () => {
+  async function crlfVault(): Promise<LocalFSAdapter> {
+    await fs.writeFile(path.join(root, 'crlf.md'), 'start here\r\nthe end\r\n');
+    return await LocalFSAdapter.create(root, { ripgrepPath: TEST_RIPGREP });
+  }
+
+  it('matches $ at the line end and returns the line without the \\r', async () => {
+    const hits = await (await crlfVault()).search('end$', { regex: true });
+    expect(hits.map((h) => [h.line, h.text])).toEqual([[2, 'the end']]);
+  });
+
+  it('matches ^ at the line start', async () => {
+    const hits = await (await crlfVault()).search('^start', { regex: true });
+    expect(hits.map((h) => [h.line, h.text])).toEqual([[1, 'start here']]);
+  });
+
+  it('leaves a literal search unchanged', async () => {
+    const hits = await (await crlfVault()).search('the end', {});
+    expect(hits.map((h) => [h.line, h.text])).toEqual([[2, 'the end']]);
+  });
+});
+
 describe('search: regex — INVALID_INPUT when ripgrep is absent', () => {
   it('names the unsupported construct and says the reduced syntax is why', async () => {
     const builtinVault = await LocalFSAdapter.create(root, { ripgrepPath: null });

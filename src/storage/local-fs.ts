@@ -1086,6 +1086,9 @@ export class LocalFSAdapter implements StorageAdapter {
       // applies; --pcre2 is never enabled (Global Constraint — no backtracking engine on
       // user-supplied patterns). Literal mode is byte-for-byte the existing behaviour.
       ...(regex ? [] : ['--fixed-strings']),
+      // Regex mode only: treat \r\n as the line end, so `$` (and `^`) work on a note with Windows
+      // line ends instead of silently never matching. Not for a literal search: nothing to anchor.
+      ...(regex ? ['--crlf'] : []),
       // Per-extension include globs only make sense while ripgrep is walking a directory itself.
       // An explicit `paths` list is already the exact candidate set (drawn from the index), so
       // the includes are dropped for it.
