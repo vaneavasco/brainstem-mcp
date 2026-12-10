@@ -15,6 +15,16 @@ All notable changes to brainstem-mcp are recorded here. The format follows
   `folders` watched, `failed` folders the watcher could not watch). A watcher error is now logged
   as one warning (its `code` only, at most once per reconcile gap) before the index reconciles.
 
+### Security
+
+- A reused authorization code now revokes the tokens issued from it (OAuth 2.1): when a code that
+  was already exchanged is presented again with the right client, redirect URI, PKCE verifier and
+  resource, every token of the first exchange is revoked and the request gets `invalid_grant`. A
+  second request without the right verifier (or client, redirect URI, resource) only gets
+  `invalid_grant` and ends nothing, so seeing a code is not enough to close the owner's session.
+  A used code is now kept until it expires (60 s) so the second presentation can be recognised; a
+  state file written by 0.9.0 loads unchanged.
+
 ### Changed
 
 - **Breaking:** `vault_search` no longer returns the top-level `matches` list; every hit now comes

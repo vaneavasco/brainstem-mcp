@@ -68,13 +68,72 @@ describe('FileTokenStore', () => {
     expect(await fs.readdir(path.dirname(file))).toEqual(['state.json']); // no leftover .tmp
   });
 
-  it('consumeCode is single-use and expiry-aware', async () => {
+  it('consumeCode answers ok, reused or invalid', async () => {
     const store = await FileTokenStore.open(file);
     await store.putCode('h', codeRec({ expiresAt: 1_000 }));
-    expect(await store.consumeCode('h', 1_500)).toBeUndefined(); // expired
+    expect(await store.consumeCode('h', 1_500, 'f')).toEqual({ status: 'invalid' }); // expired
+    expect(await store.consumeCode('nope', 1_000, 'f')).toEqual({ status: 'invalid' });
     await store.putCode('h2', codeRec({ expiresAt: 5_000 }));
-    expect(await store.consumeCode('h2', 1_000)).toMatchObject({ pendingId: 'p' });
-    expect(await store.consumeCode('h2', 1_001)).toBeUndefined(); // used
+    const first = await store.consumeCode('h2', 1_000, 'fam-a');
+    expect(first).toMatchObject({ status: 'ok', record: { pendingId: 'p', familyId: 'fam-a' } });
+    const second = await store.consumeCode('h2', 1_001, 'fam-b');
+    expect(second).toMatchObject({
+      status: 'reused',
+      record: { familyId: 'fam-a', usedAt: 1_000 },
+    });
+    // a reused answer changes nothing
+    expect(await store.consumeCode('h2', 1_002, 'fam-c')).toMatchObject({
+      status: 'reused',
+      record: { familyId: 'fam-a', usedAt: 1_000 },
+    });
+    // once expired it is invalid again
+    expect(await store.consumeCode('h2', 5_000, 'fam-d')).toEqual({ status: 'invalid' });
+  });
+
+  it('a used code survives sweepExpired until it expires', async () => {
+    const store = await FileTokenStore.open(file);
+    await store.putCode('h', codeRec({ expiresAt: 5_000 }));
+    await store.consumeCode('h', 1_000, 'fam');
+    await store.sweepExpired(4_999);
+    expect((await store.consumeCode('h', 4_999, 'x')).status).toBe('reused');
+    await store.sweepExpired(5_000);
+    expect(await store.consumeCode('h', 5_000, 'x')).toEqual({ status: 'invalid' });
+  });
+
+  it('flagCodeReuse revokes the family, counts it, and returns 0 the second time', async () => {
+    const store = await FileTokenStore.open(file);
+    await store.putCode('h', codeRec({ expiresAt: 5_000 }));
+    await store.consumeCode('h', 1_000, 'fam-a');
+    await store.putToken('a', tok({ familyId: 'fam-a', expiresAt: 9_000 }));
+    await store.putToken('r', tok({ familyId: 'fam-a', kind: 'refresh', expiresAt: 9_000 }));
+    await store.putToken('o', tok({ familyId: 'fam-other', expiresAt: 9_000 }));
+    expect(await store.isCodeReuseFlagged('h')).toBe(false);
+    expect(await store.flagCodeReuse('h', 2_000)).toBe(2);
+    expect(await store.isCodeReuseFlagged('h')).toBe(true);
+    expect((await store.getToken('a'))?.revokedAt).toBe(2_000);
+    expect((await store.getToken('o'))?.revokedAt).toBeUndefined();
+    expect(await store.flagCodeReuse('h', 3_000)).toBe(0);
+    expect((await store.consumeCode('h', 3_001, 'x')).status).toBe('reused');
+    expect(await store.flagCodeReuse('unknown', 3_000)).toBe(0);
+    expect(await store.isCodeReuseFlagged('unknown')).toBe(false);
+  });
+
+  it('a store file written without familyId / reusedAt loads', async () => {
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(
+      file,
+      JSON.stringify({
+        version: 1,
+        clients: {},
+        pending: {},
+        codes: { old: codeRec({ usedAt: 900 }), fresh: codeRec() },
+        tokens: {},
+      }),
+    );
+    const store = await FileTokenStore.open(file);
+    expect((await store.consumeCode('old', 1_000, 'f')).status).toBe('reused');
+    expect(await store.flagCodeReuse('old', 1_000)).toBe(0); // no family recorded
+    expect((await store.consumeCode('fresh', 1_000, 'f')).status).toBe('ok');
   });
 
   it('revokeFamily and revokeAll stamp revokedAt; sweepExpired drops dead rows', async () => {

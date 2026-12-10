@@ -37,7 +37,16 @@ export interface CodeRecord {
   scope: string;
   expiresAt: number;
   usedAt?: number;
+  /** Family of the tokens issued from this code; written when the code is consumed. */
+  familyId?: string;
+  /** Set when the code was presented again, validly, after it was used. */
+  reusedAt?: number;
 }
+
+export type CodeConsumeResult =
+  | { status: 'ok'; record: CodeRecord }
+  | { status: 'reused'; record: CodeRecord }
+  | { status: 'invalid' };
 
 export interface TokenRecord {
   kind: 'access' | 'refresh';
@@ -59,7 +68,14 @@ export interface TokenStore {
   getPending(id: string): Promise<PendingRecord | undefined>;
   deletePending(id: string): Promise<void>;
   putCode(hash: string, rec: CodeRecord): Promise<void>;
-  consumeCode(hash: string, now: number): Promise<CodeRecord | undefined>; // undefined if missing/used/expired; marks usedAt
+  /** Unknown or expired: `invalid`. Already used: `reused` (nothing changes). Otherwise marks
+   *  `usedAt` and `familyId` and answers `ok`. */
+  consumeCode(hash: string, now: number, familyId: string): Promise<CodeConsumeResult>;
+  /** One write: sets `reusedAt` on the code (kept if already set) and revokes every token of
+   *  its family. Returns how many tokens it newly revoked; 0 for an unknown code or one
+   *  without a family. */
+  flagCodeReuse(hash: string, now: number): Promise<number>;
+  isCodeReuseFlagged(hash: string): Promise<boolean>;
   putToken(hash: string, rec: TokenRecord): Promise<void>;
   getToken(hash: string): Promise<TokenRecord | undefined>;
   updateToken(hash: string, patch: Partial<TokenRecord>): Promise<void>;

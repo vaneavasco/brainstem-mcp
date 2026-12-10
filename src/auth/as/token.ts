@@ -110,19 +110,42 @@ async function handleAuthorizationCode(
   }
 
   const now = auth.now();
-  const rec = await auth.store.consumeCode(sha256hex(code), now);
-  if (
-    !rec ||
-    rec.clientId !== clientId ||
-    rec.redirectUri !== redirectUri ||
-    !verifyPkceS256(codeVerifier, rec.codeChallenge) ||
-    (resource && resource !== rec.resource)
-  ) {
+  const codeHash = sha256hex(code);
+  const familyId = randomToken(16);
+  const consumed = await auth.store.consumeCode(codeHash, now, familyId);
+  if (consumed.status === 'invalid') {
+    invalidGrant(res);
+    return;
+  }
+  const rec = consumed.record;
+  // Every comparison runs (no short-circuit), so the response time does not tell which
+  // of the four failed.
+  const checks = [
+    rec.clientId === clientId,
+    rec.redirectUri === redirectUri,
+    verifyPkceS256(codeVerifier, rec.codeChallenge),
+    !resource || resource === rec.resource,
+  ];
+  const bound = checks.filter(Boolean).length === checks.length;
+
+  if (consumed.status === 'reused') {
+    // Only a complete, valid second request ends the session: someone who merely saw
+    // the code cannot close the owner's tokens.
+    if (bound) {
+      const revoked = await auth.store.flagCodeReuse(codeHash, now);
+      logger.warn(
+        { familyId: rec.familyId, revoked },
+        'oauth authorization code reused; family revoked',
+      );
+    }
+    invalidGrant(res);
+    return;
+  }
+  if (!bound) {
     invalidGrant(res);
     return;
   }
 
-  const familyId = randomToken(16);
   const pair = await issuePair(auth.store, now, config, {
     familyId,
     clientId: rec.clientId,
@@ -130,6 +153,14 @@ async function handleAuthorizationCode(
     resource: rec.resource,
     scope: rec.scope,
   });
+  // A second valid request that arrived while the pair was being written has already
+  // flagged the code; it could not see tokens that did not exist yet, so revoke them now.
+  if (await auth.store.isCodeReuseFlagged(codeHash)) {
+    const revoked = await auth.store.revokeFamily(familyId, auth.now());
+    logger.warn({ familyId, revoked }, 'oauth authorization code reused; family revoked');
+    invalidGrant(res);
+    return;
+  }
   logger.info({ clientName: rec.clientName, familyId }, 'oauth token issued');
   res.status(200).json(pair);
 }

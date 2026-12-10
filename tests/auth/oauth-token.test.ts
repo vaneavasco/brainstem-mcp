@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../../src/app.ts';
 import { sha256hex } from '../../src/auth/hash.ts';
 import type { FileTokenStore } from '../../src/auth/store/file-store.ts';
+import type { TokenRecord, TokenStore } from '../../src/auth/store/types.ts';
 import { loadConfig } from '../../src/config.ts';
 import { createLogger } from '../../src/logger.ts';
 import { createLocalRuntime, type VaultRuntime } from '../../src/vault/runtime.ts';
@@ -36,7 +37,10 @@ interface AppCtx {
   store: FileTokenStore;
 }
 
-async function startApp(nowFn: () => number): Promise<AppCtx> {
+async function startApp(
+  nowFn: () => number,
+  wrapStore?: (s: FileTokenStore) => TokenStore,
+): Promise<AppCtx> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-token-'));
   const runtime = await createLocalRuntime({ vaultPath: root, ripgrepPath: null });
   const { auth, store } = await createTestAuth(config, root, {
@@ -54,6 +58,7 @@ async function startApp(nowFn: () => number): Promise<AppCtx> {
           : Promise.reject(new OAuthError(OAuthErrorCode.InvalidClient, 'nope')),
     },
   });
+  if (wrapStore) auth.store = wrapStore(store);
   const { app } = createApp(config, createLogger('fatal'), async () => runtime, auth);
   const server = await new Promise<Server>((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
@@ -286,6 +291,129 @@ describe('POST /oauth/token', () => {
     const unsupported = await post({ grant_type: 'client_credentials' });
     expect(unsupported.status).toBe(400);
     expect(((await unsupported.json()) as { error: string }).error).toBe('unsupported_grant_type');
+  });
+});
+
+describe('a reused authorization code', () => {
+  // The SDK's bearer gate compares token expiry with the real clock, so these tests run
+  // the injected clock from the real time (still advanced by hand where a test needs it).
+  beforeEach(async () => {
+    await stopApp(ctx);
+    now = Date.now();
+    ctx = await startApp(() => now);
+    base = ctx.base;
+    store = ctx.store;
+  });
+
+  const exchangeBody = (code: string, over: Record<string, string> = {}) => ({
+    grant_type: 'authorization_code',
+    code,
+    client_id: CLIENT,
+    redirect_uri: REDIRECT,
+    code_verifier: VERIFIER,
+    ...over,
+  });
+  const mcpStatus = async (token: string) =>
+    (
+      await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+      })
+    ).status;
+  const refreshStatus = async (t: Tokens) =>
+    (await post({ grant_type: 'refresh_token', refresh_token: t.refresh_token, client_id: CLIENT }))
+      .status;
+
+  it('a second valid exchange revokes the tokens of the first', async () => {
+    const code = await getCode();
+    const first = await exchange(code);
+    expect(await mcpStatus(first.access_token)).not.toBe(401);
+    const again = await post(exchangeBody(code));
+    expect(again.status).toBe(400);
+    expect(((await again.json()) as { error: string }).error).toBe('invalid_grant');
+    expect(await mcpStatus(first.access_token)).toBe(401);
+    expect(await refreshStatus(first)).toBe(400);
+  });
+
+  it('a second exchange that is not fully valid ends nothing', async () => {
+    const overrides: Record<string, string>[] = [
+      { code_verifier: 'x'.repeat(43) },
+      { client_id: 'https://claude.ai/oauth/other' },
+      { redirect_uri: 'http://localhost:1/other' },
+      { resource: 'https://other/mcp' },
+    ];
+    const code = await getCode();
+    const first = await exchange(code);
+    for (const over of overrides) {
+      const res = await post(exchangeBody(code, over));
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toBe('invalid_grant');
+    }
+    expect(await mcpStatus(first.access_token)).not.toBe(401);
+    expect(await refreshStatus(first)).toBe(200);
+  });
+
+  it('a valid second exchange after the code expired ends nothing', async () => {
+    const code = await getCode();
+    const first = await exchange(code);
+    now += 61_000;
+    const res = await post(exchangeBody(code));
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toBe('invalid_grant');
+    expect(await refreshStatus(first)).toBe(200);
+  });
+
+  it('a first exchange with a wrong verifier spends the code and revokes nothing', async () => {
+    const code = await getCode();
+    const bad = await post(exchangeBody(code, { code_verifier: 'x'.repeat(43) }));
+    expect(bad.status).toBe(400);
+    const later = await post(exchangeBody(code));
+    expect(later.status).toBe(400);
+    expect(((await later.json()) as { error: string }).error).toBe('invalid_grant');
+    // an unrelated session is untouched
+    const other = await exchange(await getCode());
+    expect(await refreshStatus(other)).toBe(200);
+  });
+
+  it('two valid exchanges at once leave no accepted token', async () => {
+    await stopApp(ctx);
+    const delaying = (s: FileTokenStore): TokenStore => {
+      const wrapper = Object.create(s) as TokenStore;
+      for (const key of Object.getOwnPropertyNames(Object.getPrototypeOf(s))) {
+        const fn = (s as unknown as Record<string, unknown>)[key];
+        if (key !== 'constructor' && typeof fn === 'function') {
+          (wrapper as unknown as Record<string, unknown>)[key] = fn.bind(s);
+        }
+      }
+      wrapper.putToken = async (hash: string, rec: TokenRecord) => {
+        await new Promise((r) => setTimeout(r, 40));
+        await s.putToken(hash, rec);
+      };
+      return wrapper;
+    };
+    ctx = await startApp(() => now, delaying);
+    base = ctx.base;
+    store = ctx.store;
+    const code = await getCode();
+    const results = await Promise.all([post(exchangeBody(code)), post(exchangeBody(code))]);
+    const ok: Tokens[] = [];
+    for (const r of results) if (r.status === 200) ok.push((await r.json()) as Tokens);
+    expect(ok.length).toBeLessThanOrEqual(1);
+    for (const t of ok) {
+      expect(await mcpStatus(t.access_token)).toBe(401);
+      expect(await refreshStatus(t)).toBe(400);
+    }
+    const doc = JSON.parse(
+      await fs.readFile(path.join(ctx.root, '_brainstem', 'state.json'), 'utf8'),
+    ) as {
+      tokens: Record<string, TokenRecord>;
+    };
+    for (const rec of Object.values(doc.tokens)) expect(rec.revokedAt).toBeTypeOf('number');
   });
 });
 

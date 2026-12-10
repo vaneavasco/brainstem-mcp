@@ -48,6 +48,15 @@ a security issue means a new brainstem-mcp release: the bundled copy does not
 update itself. The binaries statically include PCRE2; the server never enables it
 (it does not pass `-P`).
 
+## Authorization codes
+
+A code is single-use and lives 60 seconds. If a code that was already exchanged is presented again
+with the right client, redirect URI, PKCE verifier and resource, the server revokes every token of
+the first exchange (also when the two requests arrive at the same moment) and answers
+`invalid_grant`; the warning in the log carries the token family id and the count, never a code or
+token. A second request without the right verifier, client, redirect URI or resource gets
+`invalid_grant` and ends nothing, so someone who only saw the code cannot close the owner's session.
+
 ## Design notes for reviewers
 
 `README.md` → *Security model* summarises the guarantees; the binding design is

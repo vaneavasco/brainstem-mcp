@@ -4,6 +4,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import {
   type ClientRecord,
+  type CodeConsumeResult,
   type CodeRecord,
   type PendingRecord,
   StoreCorruptError,
@@ -49,6 +50,8 @@ const Code = z
     scope: z.string(),
     expiresAt: z.number(),
     usedAt: z.number().optional(),
+    familyId: z.string().optional(),
+    reusedAt: z.number().optional(),
   })
   .strict();
 
@@ -224,13 +227,37 @@ export class FileTokenStore implements TokenStore {
     });
   }
 
-  consumeCode(hash: string, now: number): Promise<CodeRecord | undefined> {
+  consumeCode(hash: string, now: number, familyId: string): Promise<CodeConsumeResult> {
+    return this.mutate((doc): CodeConsumeResult => {
+      const rec = doc.codes[hash];
+      if (!rec || rec.expiresAt <= now) return { status: 'invalid' };
+      if (rec.usedAt !== undefined) return { status: 'reused', record: { ...rec } };
+      rec.usedAt = now;
+      rec.familyId = familyId;
+      return { status: 'ok', record: { ...rec } };
+    });
+  }
+
+  flagCodeReuse(hash: string, now: number): Promise<number> {
     return this.mutate((doc) => {
       const rec = doc.codes[hash];
-      if (!rec || rec.usedAt !== undefined || rec.expiresAt <= now) return undefined;
-      rec.usedAt = now;
-      return { ...rec };
+      if (!rec) return 0;
+      rec.reusedAt ??= now;
+      if (rec.familyId === undefined) return 0;
+      let count = 0;
+      for (const tok of Object.values(doc.tokens)) {
+        if (tok.familyId === rec.familyId && tok.revokedAt === undefined) {
+          tok.revokedAt = now;
+          count++;
+        }
+      }
+      return count;
     });
+  }
+
+  async isCodeReuseFlagged(hash: string): Promise<boolean> {
+    await this.reloadIfChanged();
+    return this.doc.codes[hash]?.reusedAt !== undefined;
   }
 
   putToken(hash: string, rec: TokenRecord): Promise<void> {
@@ -289,7 +316,7 @@ export class FileTokenStore implements TokenStore {
         if (v.expiresAt <= now) delete doc.pending[k];
       }
       for (const [k, v] of Object.entries(doc.codes)) {
-        if (v.expiresAt <= now || v.usedAt !== undefined) delete doc.codes[k];
+        if (v.expiresAt <= now) delete doc.codes[k];
       }
       for (const [k, v] of Object.entries(doc.tokens)) {
         if (v.expiresAt <= now) delete doc.tokens[k];
