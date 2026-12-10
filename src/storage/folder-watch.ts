@@ -195,8 +195,12 @@ type Confirmation = 'real' | 'handled' | 'unconfirmed';
  * |                           | its first listing, or when its watch breaks; every tick, the  |
  * |                           | one that opens the watch again included, reports an `update`  |
  * |                           | for a changed stamp; dropped once it is watched again). So an |
- * |                           | edit is reported within one retry period, except one made in  |
- * |                           | the instant between the watch's last event and its break.     |
+ * |                           | edit is reported within one retry period, except one made     |
+ * |                           | between the watch's last delivered event and the moment the   |
+ * |                           | job that handles its break has taken the stamps: that job     |
+ * |                           | waits behind a running flush or tick, so the window lasts as  |
+ * |                           | long as they take. Within an open episode nothing else        |
+ * |                           | reports such an edit; the caller's timed reconcile covers it. |
  * |                           | One episode per failure: reported once                        |
  * |                           | (`reported.watch`), its resume reported once (the first tick  |
  * |                           | that finds the watch opened again alive: `reported.resumed`); |
