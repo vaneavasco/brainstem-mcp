@@ -122,6 +122,16 @@ const afterIndex = heap();
 runtime.graph.backlinks('hub.md');
 const afterGraph = heap();
 const pass = await runtime.index.reconcile(runtime.adapter);
+const sample = runtime.index.all()[1234];
+const t1 = performance.now();
+runtime.index.upsert({ ...sample, links: [...sample.links], hash: 'changed' });
+runtime.graph.resolve('hub', sample.path);
+const resolveAfterWriteMs = performance.now() - t1;
+const t2 = performance.now();
+runtime.index.upsert({ ...sample, path: 'zz-new-note.md', links: [...sample.links] });
+runtime.graph.backlinks('hub.md');
+const backlinksAfterAddMs = performance.now() - t2;
+const graphStats = runtime.graph.stats();
 const { FolderWatcher } = await import(${JSON.stringify(path.resolve('src/storage/folder-watch.ts'))});
 const tw = performance.now();
 const watcher = new FolderWatcher({ root: process.argv[1], onChange: () => {} });
@@ -129,7 +139,7 @@ await watcher.ready;
 const watch = { readyMs: performance.now() - tw, folders: watcher.stats().folders };
 watcher.close();
 const out = {
-  watch, notes: runtime.index.size(), buildMs, indexBytes: runtime.index.byteSize(),
+  watch, resolveAfterWriteMs, backlinksAfterAddMs, graphStats, notes: runtime.index.size(), buildMs, indexBytes: runtime.index.byteSize(),
   indexHeap: afterIndex - before, withGraphHeap: afterGraph - before, pass,
 };
 await runtime.close();
@@ -233,6 +243,9 @@ describe(`a vault of ${NOTES} notes`, () => {
       indexHeap: number;
       withGraphHeap: number;
       watch: { readyMs: number; folders: number };
+      resolveAfterWriteMs: number;
+      backlinksAfterAddMs: number;
+      graphStats: { rebuilds: number; updates: number };
       pass: { refreshed: number; removed: number; added: number; durationMs: number };
     };
     const perNote = (n: number): number => Math.round(n / m.notes);
@@ -240,8 +253,14 @@ describe(`a vault of ${NOTES} notes`, () => {
       `[scale] build ${Math.round(m.buildMs)} ms · index ${perNote(m.indexBytes)} B/note serialized, ` +
         `${perNote(m.indexHeap)} B/note heap, ${perNote(m.withGraphHeap)} B/note with the graph · ` +
         `idle reconcile ${Math.round(m.pass.durationMs)} ms · ` +
-        `watcher ready in ${Math.round(m.watch.readyMs)} ms over ${m.watch.folders} folders`,
+        `watcher ready in ${Math.round(m.watch.readyMs)} ms over ${m.watch.folders} folders · ` +
+        `graph: resolve after a write ${Math.round(m.resolveAfterWriteMs)} ms, ` +
+        `backlinks after an added note ${Math.round(m.backlinksAfterAddMs)} ms`,
     );
+    // After the first build a write is an update, never a rebuild.
+    expect(m.graphStats).toEqual({ rebuilds: 1, updates: 2 });
+    expect(m.resolveAfterWriteMs).toBeLessThan(50);
+    expect(m.backlinksAfterAddMs).toBeLessThan(200);
     // the generator's folders plus the vault root
     expect(m.watch.folders).toBe(FOLDERS + 1);
     expect(m.watch.readyMs).toBeLessThan(10_000);

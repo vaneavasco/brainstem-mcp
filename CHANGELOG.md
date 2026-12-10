@@ -18,6 +18,10 @@ All notable changes to brainstem-mcp are recorded here. The format follows
   37,700 notes in 76 folders needed about 37,800 watches against a Linux per-user limit of 65,536,
   and macOS opened one file per note); chokidar is no longer a dependency. With `VAULT_WATCH_POLL_MS`
   set, polling is a timed scan of the folders.
+- A write no longer rebuilds the whole link graph: it updates only the notes that changed and the
+  links that depend on them (on a 40,000-note vault a write used to cost a full rebuild, and moving
+  a folder one per note). Backlinks, unresolved and ambiguous links come back in a stable order:
+  by source path, then position in the note.
 
 ## [0.9.0] — 2026-12-10
 

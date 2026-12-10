@@ -64,6 +64,9 @@ export async function planMove(
   // is written back at its own new path once applyLinkRewrites remaps it.
   const rewritesBySource = new Map<string, { link: LinkRef; newPath: string }[]>();
   if (effectiveUpdateLinks) {
+    // Link rewriting starts from a full rebuild, not from whatever the incremental updates
+    // accumulated: a stale backlink here would leave a link pointing at nothing (ADR 0010).
+    graph.refresh();
     for (const m of moved) {
       for (const bl of graph.backlinks(m.oldPath)) {
         if (bl.link.target === '') continue;
@@ -128,18 +131,17 @@ export async function applyLinkRewrites(
   const failed: { path: string; error: string }[] = [];
 
   if (rewritesBySource.size > 0) {
-    // Memoized per new path: is the moved note/asset's bare basename still the only one in the
-    // vault after the move? (Reuses VaultGraph's own resolution rules instead of
-    // re-implementing them.)
-    const basenameUniqueCache = new Map<string, boolean>();
-    const isBasenameUnique = (newPath: string): boolean => {
-      const cached = basenameUniqueCache.get(newPath);
-      if (cached !== undefined) return cached;
-      const bare = isMarkdownPath(newPath) ? baseName(newPath.slice(0, -3)) : baseName(newPath);
-      const unique = graph.resolve(bare, newPath).status === 'resolved';
-      basenameUniqueCache.set(newPath, unique);
-      return unique;
-    };
+    // Is the moved note/asset's bare basename still the only one in the vault after the move?
+    // (Reuses VaultGraph's own resolution rules instead of re-implementing them.) Computed once
+    // per distinct new path before the loop: the loop's own writes never change which names exist.
+    const basenameUnique = new Map<string, boolean>();
+    for (const rewrites of rewritesBySource.values()) {
+      for (const { newPath } of rewrites) {
+        if (basenameUnique.has(newPath)) continue;
+        const bare = isMarkdownPath(newPath) ? baseName(newPath.slice(0, -3)) : baseName(newPath);
+        basenameUnique.set(newPath, graph.resolve(bare, newPath).status === 'resolved');
+      }
+    }
 
     for (const [source, rewrites] of rewritesBySource) {
       // A moved note that itself links to another moved note is written at its *new* path — by
@@ -151,7 +153,7 @@ export async function applyLinkRewrites(
           link,
           newTarget: newTargetText(link, newPath, {
             fromPath: actualPath,
-            basenameUnique: isBasenameUnique(newPath),
+            basenameUnique: basenameUnique.get(newPath) === true,
           }),
         }));
         const note = await adapter.read(actualPath);

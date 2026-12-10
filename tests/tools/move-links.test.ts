@@ -73,6 +73,33 @@ describe('vault_move — link rewriting', () => {
     expect(text(await h.call('vault_read', { path: 'a.md' }))).toBe('[[other/b2]] link.\n');
   });
 
+  it('moves a folder of 12 notes that 12 notes link to without a rebuild per note', async () => {
+    for (let i = 0; i < 12; i += 1) {
+      await h.call('vault_write', { path: `old/n${i}.md`, content: `Note ${i}.\n` });
+      await h.call('vault_write', { path: `refs/r${i}.md`, content: `See [[old/n${i}]] now.\n` });
+    }
+    const before = h.runtime.graph.stats().rebuilds;
+
+    const mv = await h.call('vault_move', { from: 'old', to: 'fresh' });
+    expect(mv.isError).toBeFalsy();
+    const body = mv.structuredContent as MoveResult;
+    expect(body.failed).toEqual([]);
+    expect(body.linksUpdated).toHaveLength(12);
+    for (let i = 0; i < 12; i += 1) {
+      expect(text(await h.call('vault_read', { path: `refs/r${i}.md` }))).toBe(
+        `See [[fresh/n${i}]] now.\n`,
+      );
+      const links = await h.call('vault_links', {
+        path: `fresh/n${i}.md`,
+        include: ['backlinks'],
+      });
+      expect((links.structuredContent as LinksResult).backlinks.map((b) => b.path)).toEqual([
+        `refs/r${i}.md`,
+      ]);
+    }
+    expect(h.runtime.graph.stats().rebuilds - before).toBeLessThanOrEqual(2);
+  });
+
   it('updateLinks:false leaves every link untouched', async () => {
     await h.call('vault_write', { path: 'b.md', content: 'Note B body.\n' });
     await h.call('vault_write', { path: 'a.md', content: '[[b]] link one.\n' });

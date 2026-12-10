@@ -34,6 +34,12 @@ export interface IndexEntry {
   wordCount: number;
 }
 
+/** The paths one version bump touched. */
+export interface IndexChange {
+  notes: readonly string[];
+  assets: readonly string[];
+}
+
 export interface FrontmatterQuery {
   field: string;
   equals?: unknown;
@@ -139,7 +145,10 @@ export class FrontmatterIndex {
   private _version = 0;
   private onOverBudget: ((state: IndexBudgetState) => void) | undefined;
   private _budgetBytes = MAX_INDEX_BYTES;
+  /** An `IndexEntry` object is never mutated once stored here (`upsert` stores a new object,
+   *  `rename` a copy), so a holder of an old entry can compare it with the current one. */
   private readonly entries = new Map<string, IndexEntry>();
+  private readonly listeners = new Set<(change: IndexChange) => void>();
   private readonly assetPaths = new Set<string>();
   private bytes = 0;
   private overBudgetLogged = false;
@@ -169,8 +178,18 @@ export class FrontmatterIndex {
     return this._version;
   }
 
-  private bumpVersion(): void {
+  /** The listener runs synchronously inside the mutation, once per version bump, after the
+   *  index's own state is consistent. Returns the unsubscribe function. */
+  subscribe(listener: (change: IndexChange) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private bumpVersion(change: IndexChange): void {
     this._version += 1;
+    for (const listener of [...this.listeners]) listener(change);
   }
 
   private entrySize(entry: IndexEntry): number {
@@ -331,7 +350,7 @@ export class FrontmatterIndex {
     this.entries.set(entry.path, entry);
     this.unreadablePaths.delete(entry.path); // it was just read
     this.bytes += this.entrySize(entry);
-    this.bumpVersion();
+    this.bumpVersion({ notes: [entry.path], assets: [] });
     this.checkByteBudget();
   }
 
@@ -342,7 +361,7 @@ export class FrontmatterIndex {
     if (!existing) return;
     this.bytes -= this.entrySize(existing);
     this.entries.delete(path);
-    this.bumpVersion();
+    this.bumpVersion({ notes: [path], assets: [] });
     this.checkByteBudget();
   }
 
@@ -360,7 +379,7 @@ export class FrontmatterIndex {
     const renamed = { ...existing, path: to };
     this.entries.set(to, renamed);
     this.bytes += this.entrySize(renamed);
-    this.bumpVersion();
+    this.bumpVersion({ notes: [from, to], assets: [] });
     this.checkByteBudget();
   }
 
@@ -400,17 +419,22 @@ export class FrontmatterIndex {
     return new Set(this.assetPaths);
   }
 
+  /** Membership test without copying the asset set. */
+  hasAsset(path: string): boolean {
+    return this.assetPaths.has(path);
+  }
+
   addAsset(path: string): void {
     if (isDotOrReservedPath(path)) return;
     if (this.assetPaths.has(path)) return;
     this.assetPaths.add(path);
-    this.bumpVersion();
+    this.bumpVersion({ notes: [], assets: [path] });
   }
 
   removeAsset(path: string): void {
     if (!this.assetPaths.has(path)) return;
     this.assetPaths.delete(path);
-    this.bumpVersion();
+    this.bumpVersion({ notes: [], assets: [path] });
   }
 
   renameAsset(from: string, to: string): void {
@@ -418,7 +442,7 @@ export class FrontmatterIndex {
     if (isDotOrReservedPath(to)) return;
     this.assetPaths.delete(from);
     this.assetPaths.add(to);
-    this.bumpVersion();
+    this.bumpVersion({ notes: [], assets: [from, to] });
   }
 
   query(q: FrontmatterQuery): FrontmatterHit[] {

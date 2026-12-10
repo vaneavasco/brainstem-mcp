@@ -1,0 +1,331 @@
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { sha256hex } from '../../src/auth/hash.ts';
+import { splitFrontmatter } from '../../src/storage/frontmatter.ts';
+import { LocalFSAdapter } from '../../src/storage/local-fs.ts';
+import { FrontmatterIndex, type IndexEntry } from '../../src/vault/frontmatter-index.ts';
+import { MAX_INCREMENTAL_CHANGES, VaultGraph } from '../../src/vault/graph.ts';
+import { parseNote } from '../../src/vault/note-parse.ts';
+
+function entry(p: string, content: string): IndexEntry {
+  const { frontmatter, body, hasFrontmatter } = splitFrontmatter(content);
+  return {
+    path: p,
+    frontmatter,
+    hasFrontmatter,
+    size: content.length,
+    modifiedAt: '2026-01-01T00:00:00.000Z',
+    hash: sha256hex(content),
+    ...parseNote(content, frontmatter, body),
+  };
+}
+
+/** Small deterministic PRNG (mulberry32). */
+function prng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+interface Spec {
+  links: string[];
+  headings: string[];
+  blocks: string[];
+  fmTags: string[];
+  inlineTags: string[];
+}
+
+function render(spec: Spec): string {
+  const fm =
+    spec.fmTags.length > 0
+      ? `---\ntags:\n${spec.fmTags.map((t) => `  - ${t}`).join('\n')}\n---\n`
+      : '';
+  const heads = spec.headings.map((h) => `## ${h}\n`).join('');
+  const blocks = spec.blocks.map((b) => `text ^${b}\n`).join('');
+  const inline = spec.inlineTags.map((t) => `#${t}`).join(' ');
+  return `${fm}${heads}${blocks}${inline}\n${spec.links.join('\n')}\n`;
+}
+
+const FOLDERS = ['', 'a/', 'b/', 'c/d/', 'A/'];
+const NAMES = [
+  'alpha',
+  'Alpha',
+  'beta',
+  'gamma',
+  'delta',
+  'note',
+  'Note',
+  'index',
+  'x',
+  'y',
+  'eta',
+  'zeta',
+  'Zeta',
+  'theta',
+];
+const ASSET_NAMES = ['pic.png', 'Pic.png', 'doc.pdf', 'a.canvas', 'alpha.canvas', 'img.JPG'];
+const ASSET_FOLDERS = ['', 'img/', 'files/', 'Img/'];
+const HEADINGS = ['Intro', 'intro', 'Setup', 'Deep', 'Sec'];
+const BLOCKS = ['b1', 'B1', 'b2', 'zz'];
+const TAGS = [
+  'proj',
+  'Proj',
+  'proj/x',
+  'proj/x/y',
+  'Proj/X',
+  'misc',
+  'area/one',
+  'area/Two',
+  'solo',
+];
+const ANCHORS = ['', '', '', '#Intro', '#setup', '#Sec', '#^b1', '#^b2', '#^nope', '#Nope'];
+
+function pick<T>(r: () => number, xs: readonly T[]): T {
+  return xs[Math.floor(r() * xs.length)] as T;
+}
+
+function randomNotePath(r: () => number): string {
+  return `${pick(r, FOLDERS)}${pick(r, NAMES)}.md`;
+}
+
+function randomAssetPath(r: () => number): string {
+  return `${pick(r, ASSET_FOLDERS)}${pick(r, ASSET_NAMES)}`;
+}
+
+function randomLink(r: () => number): string {
+  const embed = r() < 0.2 ? '!' : '';
+  const kind = r();
+  let target: string;
+  if (kind < 0.35) target = pick(r, NAMES);
+  else if (kind < 0.5) target = `${pick(r, FOLDERS)}${pick(r, NAMES)}`;
+  else if (kind < 0.58) target = `./${pick(r, FOLDERS)}${pick(r, NAMES)}`;
+  else if (kind < 0.7) target = pick(r, ASSET_NAMES);
+  else if (kind < 0.78) target = randomAssetPath(r);
+  else if (kind < 0.84) target = '';
+  else if (kind < 0.9) target = `${pick(r, NAMES)}.md`;
+  else target = `missing${Math.floor(r() * 4)}`;
+  const anchor = pick(r, ANCHORS);
+  if (r() < 0.2)
+    return `${embed}[text](${target.includes(' ') ? `<${target}>` : target}.md${anchor})`;
+  return `${embed}[[${target}${anchor}${r() < 0.2 ? '|alias' : ''}]]`;
+}
+
+function randomSpec(r: () => number): Spec {
+  const n = Math.floor(r() * 6);
+  const some = <T>(xs: readonly T[], max: number): T[] =>
+    Array.from({ length: Math.floor(r() * (max + 1)) }, () => pick(r, xs));
+  return {
+    links: Array.from({ length: n }, () => randomLink(r)),
+    headings: some(HEADINGS, 3),
+    blocks: some(BLOCKS, 2),
+    fmTags: some(TAGS, 2),
+    inlineTags: some(TAGS, 3),
+  };
+}
+
+const PROBES = [
+  'alpha',
+  'Alpha',
+  'a/alpha',
+  './a/alpha',
+  'b/beta.md',
+  'note',
+  'index',
+  'pic.png',
+  'img/pic.png',
+  'Img/Pic.png',
+  'doc.pdf',
+  'alpha.canvas',
+  'missing0',
+  'c/d/x',
+  '',
+];
+const PROBE_ANCHORS = [undefined, { heading: 'Intro' }, { block: 'b1' }, { heading: 'Nope' }];
+
+let root: string;
+let index: FrontmatterIndex;
+
+beforeEach(async () => {
+  root = await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-graph-inc-'));
+  const vault = await LocalFSAdapter.create(root, { ripgrepPath: null });
+  index = await FrontmatterIndex.build(vault);
+});
+
+afterEach(async () => {
+  await fs.rm(root, { recursive: true, force: true });
+});
+
+/** `toEqual`, but only paid for on a mismatch (a 600-operation run makes ~10^6 comparisons). */
+function same(actual: unknown, expected: unknown, message: string): void {
+  if (!isDeepStrictEqual(actual, expected)) expect(actual, message).toEqual(expected);
+}
+
+function compare(inc: VaultGraph, label: string): void {
+  const ref = new VaultGraph(index, { incremental: false });
+  const paths = new Set<string>([...index.all().map((e) => e.path), ...index.assets()]);
+  for (const f of FOLDERS) for (const n of NAMES) paths.add(`${f}${n}.md`);
+  const say = (what: string) => `${label}: ${what}`;
+  for (const p of [...paths].sort()) {
+    same(inc.outgoing(p), ref.outgoing(p), say(`outgoing ${p}`));
+    same(inc.backlinks(p), ref.backlinks(p), say(`backlinks ${p}`));
+    same(inc.embedsOf(p), ref.embedsOf(p), say(`embedsOf ${p}`));
+  }
+  for (const from of ['alpha.md', 'a/beta.md']) {
+    for (const t of PROBES) {
+      for (const a of PROBE_ANCHORS) {
+        same(inc.resolve(t, from, a), ref.resolve(t, from, a), say(`resolve ${t} from ${from}`));
+      }
+    }
+  }
+  const tags = ref.tags();
+  same(inc.tags(), tags, say('tags'));
+  const keys = new Set<string>(['nothere', 'PROJ', 'Area']);
+  for (const t of tags) keys.add(t.tag);
+  for (const k of keys) {
+    for (const nested of [true, false]) {
+      same(
+        inc.notesWithTag(k, nested),
+        ref.notesWithTag(k, nested),
+        say(`notesWithTag ${k} ${nested}`),
+      );
+    }
+  }
+  same(inc.orphans(), ref.orphans(), say('orphans'));
+  same(inc.hubs(), ref.hubs(), say('hubs'));
+  same(inc.unresolved(), ref.unresolved(), say('unresolved'));
+  same(inc.ambiguous(), ref.ambiguous(), say('ambiguous'));
+}
+
+describe('incremental graph equals a full rebuild', () => {
+  for (const seed of [1, 7, 20260101]) {
+    it(`seed ${seed}: 600 random operations`, () => {
+      const r = prng(seed);
+      const specs = new Map<string, Spec>();
+      const put = (p: string, spec: Spec) => {
+        specs.set(p, spec);
+        index.upsert(entry(p, render(spec)));
+      };
+      while (specs.size < 60) put(randomNotePath(r), randomSpec(r));
+      for (let i = 0; i < 8; i += 1) index.addAsset(randomAssetPath(r));
+
+      const inc = new VaultGraph(index);
+      compare(inc, `seed ${seed} initial`);
+
+      const OPS = 600;
+      for (let op = 1; op <= OPS; op += 1) {
+        const paths = [...specs.keys()].sort();
+        const existing = pick(r, paths);
+        const kind = r();
+        let name: string;
+        if (kind < 0.25) {
+          const spec = structuredClone(specs.get(existing) as Spec);
+          const field = pick(r, ['links', 'headings', 'blocks', 'fmTags', 'inlineTags'] as const);
+          spec[field] = randomSpec(r)[field];
+          put(existing, spec);
+          name = `replace ${field} of ${existing}`;
+        } else if (kind < 0.35) {
+          const spec = specs.get(existing) as Spec;
+          index.upsert(entry(existing, render(spec))); // same content, new entry object
+          name = `re-upsert ${existing}`;
+        } else if (kind < 0.47) {
+          const p = randomNotePath(r);
+          put(p, randomSpec(r));
+          name = `add ${p}`;
+        } else if (kind < 0.57 && specs.size > 20) {
+          index.remove(existing);
+          specs.delete(existing);
+          name = `remove ${existing}`;
+        } else if (kind < 0.72) {
+          const mode = r();
+          let to: string;
+          if (mode < 0.4) to = `${pick(r, FOLDERS)}moved${Math.floor(r() * 5)}.md`;
+          else if (mode < 0.7) to = randomNotePath(r);
+          else {
+            const base = existing.replace(/[^/]*$/, '');
+            const file = existing.slice(base.length);
+            to = `${base}${file === file.toLowerCase() ? file.toUpperCase().replace('.MD', '.md') : file.toLowerCase()}`;
+          }
+          if (to !== existing) {
+            const spec = specs.get(existing) as Spec;
+            index.rename(existing, to);
+            specs.delete(existing);
+            specs.set(to, spec);
+          }
+          name = `rename ${existing} -> ${to}`;
+        } else if (kind < 0.8) {
+          const p = randomAssetPath(r);
+          index.addAsset(p);
+          name = `addAsset ${p}`;
+        } else if (kind < 0.9) {
+          const p = randomAssetPath(r);
+          index.removeAsset(p);
+          name = `removeAsset ${p}`;
+        } else {
+          const from = randomAssetPath(r);
+          const to = randomAssetPath(r);
+          index.renameAsset(from, to);
+          name = `renameAsset ${from} -> ${to}`;
+        }
+        compare(inc, `seed ${seed} op ${op} (${name})`);
+      }
+      const stats = inc.stats();
+      expect(stats.rebuilds).toBe(1);
+      expect(stats.updates).toBeGreaterThanOrEqual(450);
+    });
+  }
+
+  it('batches several changes between two queries into one update', () => {
+    const r = prng(5);
+    for (let i = 0; i < 20; i += 1) index.upsert(entry(randomNotePath(r), render(randomSpec(r))));
+    const inc = new VaultGraph(index);
+    compare(inc, 'initial');
+    for (let i = 0; i < 25; i += 1) {
+      index.upsert(entry(randomNotePath(r), render(randomSpec(r))));
+      index.addAsset(randomAssetPath(r));
+      index.remove(randomNotePath(r));
+    }
+    compare(inc, 'after batch');
+    expect(inc.stats()).toEqual({ rebuilds: 1, updates: 1 });
+  });
+
+  it('rebuilds once, and stays correct, when more than MAX_INCREMENTAL_CHANGES changed', () => {
+    index.upsert(entry('a.md', '[[b]]'));
+    index.upsert(entry('b.md', 'x'));
+    const inc = new VaultGraph(index);
+    expect(inc.backlinks('b.md')).toHaveLength(1);
+    expect(inc.stats()).toEqual({ rebuilds: 1, updates: 0 });
+    for (let i = 0; i <= MAX_INCREMENTAL_CHANGES; i += 1) index.upsert(entry(`n/${i}.md`, '[[a]]'));
+    expect(inc.backlinks('a.md')).toHaveLength(MAX_INCREMENTAL_CHANGES + 1);
+    expect(inc.stats()).toEqual({ rebuilds: 2, updates: 0 });
+    compare(inc, 'after overflow');
+  });
+
+  it('a graph created with incremental: false rebuilds on every version change', () => {
+    index.upsert(entry('a.md', '[[b]]'));
+    const g = new VaultGraph(index, { incremental: false });
+    g.orphans();
+    index.upsert(entry('b.md', 'x'));
+    g.orphans();
+    index.upsert(entry('c.md', 'x'));
+    g.orphans();
+    expect(g.stats()).toEqual({ rebuilds: 3, updates: 0 });
+  });
+
+  it('refresh() discards the derived state and rebuilds now', () => {
+    index.upsert(entry('a.md', '[[b]]'));
+    const g = new VaultGraph(index);
+    g.orphans();
+    g.refresh();
+    expect(g.stats().rebuilds).toBe(2);
+    g.orphans();
+    expect(g.stats().rebuilds).toBe(2);
+  });
+});
