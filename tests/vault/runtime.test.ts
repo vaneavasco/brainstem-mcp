@@ -4,7 +4,11 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { LocalFSAdapter } from '../../src/storage/local-fs.ts';
 import type { ReconcileResult } from '../../src/vault/frontmatter-index.ts';
-import { createLocalRuntime, DEFAULT_VAULT_SETTINGS } from '../../src/vault/runtime.ts';
+import {
+  createLocalRuntime,
+  DEFAULT_VAULT_SETTINGS,
+  watchErrorCode,
+} from '../../src/vault/runtime.ts';
 import { proveWatching } from '../helpers/watch-ready.ts';
 
 let root: string;
@@ -281,6 +285,51 @@ describe('background reconcile', () => {
       }, 3000);
       expect(reported.length).toBe(2);
       expect(reported[0]).toBe(first);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it('the report throttle is per code: a failure and then WATCH_RESUMED inside the gap are both delivered, once each', async () => {
+    const watcher = adapterWithWatcherErrors();
+    const reported: string[] = [];
+    const coded = (code: string) => Object.assign(new Error(code), { code });
+    const runtime = await createLocalRuntime({
+      vaultPath: root,
+      ripgrepPath: null,
+      reconcileMs: 0,
+      reconcileMinGapMs: 60_000, // everything below is inside one gap
+      createAdapter: watcher.createAdapter,
+      onWatchError: (e) => reported.push(watchErrorCode(e)),
+    });
+    try {
+      watcher.fail(coded('ENOSPC'));
+      watcher.fail(coded('ENOSPC'));
+      watcher.fail(coded('WATCH_RESUMED'));
+      watcher.fail(coded('WATCH_RESUMED'));
+      watcher.fail(new Error('no code'));
+      watcher.fail(new Error('no code either'));
+      expect(reported).toEqual(['ENOSPC', 'WATCH_RESUMED', 'unknown']);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it('an onWatchError that throws still leaves the pass requested', async () => {
+    const watcher = adapterWithWatcherErrors();
+    const runtime = await createLocalRuntime({
+      vaultPath: root,
+      ripgrepPath: null,
+      reconcileMs: 0,
+      createAdapter: watcher.createAdapter,
+      onWatchError: () => {
+        throw new Error('logger down');
+      },
+    });
+    try {
+      watcher.fail(new Error('overflow'));
+      await waitFor(() => runtime.index.reconciledAt !== null);
+      expect(runtime.index.reconciledAt).toBeInstanceOf(Date);
     } finally {
       await runtime.close();
     }

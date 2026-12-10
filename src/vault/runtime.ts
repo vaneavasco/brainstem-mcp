@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type { McpRequestContext } from '@modelcontextprotocol/server';
+import { WATCH_RESUMED_CODE } from '../storage/folder-watch.ts';
 import {
   DEFAULT_RECONCILE_MIN_GAP_MS,
   DEFAULT_RECONCILE_MS,
@@ -223,6 +224,27 @@ export function watchErrorCode(error: unknown): string {
   return typeof code === 'string' ? code : 'unknown';
 }
 
+/** What to log for a watcher report: code only (the rest of a file-system error carries an
+ *  absolute path). WATCH_RESUMED is good news, so it is an info line, not a warning. */
+export function watchReportOf(error: unknown): {
+  level: 'info' | 'warn';
+  fields: { code: string };
+  message: string;
+} {
+  const code = watchErrorCode(error);
+  return code === WATCH_RESUMED_CODE
+    ? {
+        level: 'info',
+        fields: { code },
+        message: 'vault watcher is watching again; the index reconciles to catch up',
+      }
+    : {
+        level: 'warn',
+        fields: { code },
+        message: 'vault watcher error; the index reconciles instead',
+      };
+}
+
 export function mergeSettings(overrides: LocalRuntimeOptions['settings']): VaultSettings {
   return {
     dailyNotes: { ...DEFAULT_DAILY_NOTE_SETTINGS, ...(overrides?.dailyNotes ?? {}) },
@@ -387,11 +409,14 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
    *  event handled mid-fill can never be overwritten by the fill's own, older read of that file. */
   const startWatching = (): void => {
     index.watchBudget(opts.indexBudgetBytes ?? MAX_INDEX_BYTES, opts.onIndexOverBudget);
-    let lastWatchReport = Number.NEGATIVE_INFINITY;
+    // Throttled per code: a failure followed by the watcher's WATCH_RESUMED within one gap must
+    // deliver both (an error without a code counts as one code, 'unknown').
+    const lastWatchReport = new Map<string, number>();
     detach = index.attach(adapter, (error) => {
       const now = Date.now();
-      if (now - lastWatchReport >= minGapMs) {
-        lastWatchReport = now;
+      const code = watchErrorCode(error);
+      if (now - (lastWatchReport.get(code) ?? Number.NEGATIVE_INFINITY) >= minGapMs) {
+        lastWatchReport.set(code, now);
         try {
           opts.onWatchError?.(error);
         } catch {

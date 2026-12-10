@@ -34,7 +34,7 @@ import {
   ripgrepAbsentInstructionsNote,
   writeInstructionsTemplateIfMissing,
 } from './vault/instructions.ts';
-import { createLocalRuntime, type VaultRuntime, watchErrorCode } from './vault/runtime.ts';
+import { createLocalRuntime, type VaultRuntime, watchReportOf } from './vault/runtime.ts';
 import { SERVER_INFO } from './version.ts';
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
@@ -343,11 +343,10 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
       onIndexCacheSaveError: (reason) => logger.warn({ reason }, 'index cache save failed'),
       onIndexError: (error) => logger.error({ err: error }, 'background index build failed'),
       onReconcileError: () => logger.warn('index reconcile failed; the next pass will retry'),
-      onWatchError: (error) =>
-        logger.warn(
-          { code: watchErrorCode(error) },
-          'vault watcher error; the index reconciles instead',
-        ),
+      onWatchError: (error) => {
+        const report = watchReportOf(error);
+        logger[report.level](report.fields, report.message);
+      },
       onIndexOverBudget: (state) =>
         logger.warn(state, 'the vault index is over its size budget: nothing is dropped'),
     });
