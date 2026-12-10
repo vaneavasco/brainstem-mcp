@@ -86,9 +86,26 @@ export async function collectThirdPartyLicenses(
       files,
     });
   }
-  return [...byId.values()].sort((a, b) =>
-    a.name === b.name ? a.version.localeCompare(b.version) : a.name.localeCompare(b.name),
+  // Plain code-unit order, never localeCompare: that follows the machine's locale, and the file
+  // must be byte-identical wherever it is built.
+  return [...byId.values()].sort(
+    (a, b) => compareCodeUnits(a.name, b.name) || compareCodeUnits(a.version, b.version),
   );
+}
+
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * The names from `expected` that `packages` does not contain: if one is missing, the detection of
+ * the bundle's packages broke and the licence file would be silently incomplete.
+ */
+export function missingExpectedPackages(
+  packages: readonly { name: string }[],
+  expected: readonly string[],
+): string[] {
+  return expected.filter((name) => !packages.some((p) => p.name === name));
 }
 
 const HEAVY = '='.repeat(80);

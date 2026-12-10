@@ -47,6 +47,9 @@ export async function bundleBuild(): Promise<{
   const outfile = path.join(repoRoot, 'bundle', 'dist', 'stdio-main.js');
 
   const result = await build({
+    // The metafile's keys are relative to this folder, which `packageDirs` are resolved against,
+    // whatever the caller's working directory is.
+    absWorkingDir: repoRoot,
     entryPoints: [path.join(repoRoot, 'src', 'stdio-main.ts')],
     outfile,
     bundle: true,

@@ -12,7 +12,11 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { unzipSync } from 'fflate';
 import { bundleBuild } from './bundle-build.ts';
-import { collectThirdPartyLicenses, renderThirdPartyLicenses } from './bundle-licenses.ts';
+import {
+  collectThirdPartyLicenses,
+  missingExpectedPackages,
+  renderThirdPartyLicenses,
+} from './bundle-licenses.ts';
 import { writeIcon, writeManifest } from './bundle-manifest.ts';
 import {
   RIPGREP_ASSETS,
@@ -63,12 +67,10 @@ const EXPECTED_PACKAGES = ['@modelcontextprotocol/server', 'zod'];
 
 async function writeThirdPartyLicenses(packageDirs: string[]): Promise<void> {
   const packages = await collectThirdPartyLicenses(packageDirs);
-  for (const name of EXPECTED_PACKAGES) {
-    if (!packages.some((p) => p.name === name)) {
-      throw new Error(
-        `THIRD-PARTY-LICENSES.txt would have no entry for ${name}: the build's package list is wrong`,
-      );
-    }
+  for (const name of missingExpectedPackages(packages, EXPECTED_PACKAGES)) {
+    throw new Error(
+      `THIRD-PARTY-LICENSES.txt would have no entry for ${name}: the build's package list is wrong`,
+    );
   }
   const pcre2LicenceText = await fs.readFile(
     path.join(repoRoot, 'scripts', 'licenses', 'PCRE2-LICENCE.md'),

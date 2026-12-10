@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { packageRootOf } from '../../scripts/bundle-build.ts';
 import {
   collectThirdPartyLicenses,
+  missingExpectedPackages,
   renderThirdPartyLicenses,
 } from '../../scripts/bundle-licenses.ts';
 import { RIPGREP_PCRE2_VERSION } from '../../scripts/ripgrep-vendor.ts';
@@ -51,6 +52,26 @@ describe('collectThirdPartyLicenses', () => {
     for (const [name, text] of Object.entries(files)) await writeFile(path.join(root, name), text);
     return root;
   }
+
+  it('orders packages by code unit, not by the machine locale', async () => {
+    // A locale collation puts "alpha" before "Beta" and "2.0.0" before "10.0.0"; code units put
+    // "@" (0x40) first, then upper case (0x41-0x5a), then lower case, and "10" before "2".
+    const dirs = [
+      await pkg('a', { name: 'alpha', version: '1.0.0', license: 'MIT' }),
+      await pkg('b', { name: 'Beta', version: '1.0.0', license: 'MIT' }),
+      await pkg('c', { name: '@scope/gamma', version: '1.0.0', license: 'MIT' }),
+      await pkg('d', { name: 'alpha', version: '10.0.0', license: 'MIT' }),
+      await pkg('e', { name: 'alpha', version: '2.0.0', license: 'MIT' }),
+    ];
+    const found = await collectThirdPartyLicenses(dirs);
+    expect(found.map((p) => `${p.name}@${p.version}`)).toEqual([
+      '@scope/gamma@1.0.0',
+      'Beta@1.0.0',
+      'alpha@1.0.0',
+      'alpha@10.0.0',
+      'alpha@2.0.0',
+    ]);
+  });
 
   it('collects licence and notice files verbatim, with LF line ends, and only those', async () => {
     const root = await pkg(
@@ -169,5 +190,19 @@ describe.skipIf(TEST_RIPGREP === null)('the pinned PCRE2 version', () => {
   it('is what the vendored ripgrep reports', () => {
     const out = execFileSync(TEST_RIPGREP as string, ['--pcre2-version'], { encoding: 'utf8' });
     expect(out).toContain(`PCRE2 ${RIPGREP_PCRE2_VERSION}`);
+  });
+});
+
+describe('missingExpectedPackages', () => {
+  it('is empty when every expected package is present', () => {
+    expect(
+      missingExpectedPackages([{ name: 'a' }, { name: 'b' }, { name: 'c' }], ['a', 'c']),
+    ).toEqual([]);
+  });
+  it('names each expected package that is absent', () => {
+    expect(missingExpectedPackages([{ name: 'a' }], ['a', 'zod', '@x/server'])).toEqual([
+      'zod',
+      '@x/server',
+    ]);
   });
 });
