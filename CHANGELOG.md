@@ -88,6 +88,7 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 - The start-up log is truthful about ripgrep: after a bundled binary times out it says the built-in engine is used (PATH is not tried), and an `rg` on `PATH` that exists but cannot be run is now logged once, as a warning with a short reason code.
 - `./brainstem doctor` looks for ripgrep the way the server does (the copy in `vendor/` first, then `PATH`) and says which it found.
 - `npm run vendor:ripgrep` restores a missing licence or NOTICE file on a re-run, even when the binary is already in place.
+- Four tools carried the wrong annotations. `vault_edit` (hints: not destructive, not idempotent) replaces and removes existing text, and `vault_transaction` (hints: destructive, idempotent) can append, move and delete: both are now destructive and not idempotent. `vault_canvas_add_node` and `vault_canvas_add_edge` (hints: destructive, idempotent) only add, and without an `id` every call adds another: both are now not destructive and not idempotent. A client that repeats idempotent calls after a dropped connection could have applied an append inside a transaction, or added a canvas node, twice.
 
 ### Changed
 

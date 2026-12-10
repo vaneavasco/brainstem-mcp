@@ -7,7 +7,7 @@ import {
   type TxOp,
   type TxResult,
 } from '../storage/transaction.ts';
-import { OVERWRITE } from './annotations.ts';
+import { EDIT_IN_PLACE } from './annotations.ts';
 import { ExpectedHashArg, FrontmatterSetArg, PathArg } from './args.ts';
 import { type ToolContext, touch } from './register.ts';
 import { guarded, okJson } from './results.ts';
@@ -146,7 +146,7 @@ export function registerTxTools(server: McpServer, tc: ToolContext): void {
         touched: z.array(z.string()),
         journal: z.string().optional(),
       }),
-      annotations: OVERWRITE,
+      annotations: EDIT_IN_PLACE,
     },
     ({ ops, dryRun }) =>
       guarded(tc.log, async (): Promise<CallToolResult> => {

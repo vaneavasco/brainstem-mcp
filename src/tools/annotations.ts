@@ -7,7 +7,7 @@ export const READ_ONLY: ToolAnnotations = {
   openWorldHint: false,
 };
 
-/** Replaces content (write, frontmatter update, canvas mutation): destructive but idempotent. */
+/** Replaces content (write, frontmatter update, canvas update and remove): destructive but idempotent. */
 export const OVERWRITE: ToolAnnotations = {
   readOnlyHint: false,
   destructiveHint: true,
@@ -19,6 +19,14 @@ export const OVERWRITE: ToolAnnotations = {
 export const APPEND_ONLY: ToolAnnotations = {
   readOnlyHint: false,
   destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: false,
+};
+
+/** Changes or removes existing content, and a repeat is not the same as one call. */
+export const EDIT_IN_PLACE: ToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: true,
   idempotentHint: false,
   openWorldHint: false,
 };

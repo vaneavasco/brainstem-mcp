@@ -35,6 +35,43 @@ const EXPECTED = [
   'vault_create_from_template',
 ];
 
+// [readOnlyHint, destructiveHint, idempotentHint] of every tool the server lists. A client may
+// repeat an idempotent call after a dropped connection, so a wrong hint here means a doubled write.
+const HINTS: Record<string, [boolean, boolean, boolean]> = {
+  brainstem_ping: [true, false, true],
+  brainstem_guide: [true, false, true],
+  vault_read: [true, false, true],
+  vault_batch_read: [true, false, true],
+  vault_write: [false, true, true],
+  vault_write_binary: [false, true, true],
+  vault_edit: [false, true, false],
+  vault_append: [false, false, false],
+  vault_frontmatter_update: [false, true, true],
+  vault_batch_frontmatter_update: [false, true, true],
+  vault_search: [true, false, true],
+  vault_search_frontmatter: [true, false, true],
+  vault_list: [true, false, true],
+  vault_move: [false, true, false],
+  vault_delete: [false, true, false],
+  vault_canvas_read: [true, false, true],
+  vault_canvas_add_node: [false, false, false],
+  vault_canvas_add_edge: [false, false, false],
+  vault_canvas_update_node: [false, true, true],
+  vault_canvas_remove: [false, true, true],
+  vault_daily_note_path: [true, false, true],
+  vault_daily_note_read: [true, false, true],
+  vault_daily_note_append: [false, false, false],
+  vault_analytics_summary: [true, false, true],
+  vault_analytics_findings: [true, false, true],
+  vault_links: [true, false, true],
+  vault_tags: [true, false, true],
+  vault_outline: [true, false, true],
+  vault_query: [true, false, true],
+  vault_recent: [true, false, true],
+  vault_transaction: [false, true, false],
+  vault_create_from_template: [false, false, false],
+};
+
 let h: Harness;
 beforeAll(async () => {
   h = await startHarness();
@@ -44,6 +81,21 @@ afterAll(async () => {
 });
 
 describe('tool surface parity', () => {
+  it('every listed tool carries exactly the annotations its behaviour calls for', async () => {
+    const { tools } = await h.client.listTools();
+    const listed = Object.fromEntries(
+      tools.map((t) => [
+        t.name,
+        [
+          t.annotations?.readOnlyHint,
+          t.annotations?.destructiveHint,
+          t.annotations?.idempotentHint,
+        ],
+      ]),
+    );
+    expect(listed).toEqual(HINTS);
+  });
+
   it('points a model that never saw the connection instructions at brainstem_guide from the entry tools', async () => {
     const { tools } = await h.client.listTools();
     for (const name of ['vault_list', 'vault_search', 'vault_query', 'vault_read']) {
