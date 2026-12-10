@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { promises as fs } from 'node:fs';
@@ -19,6 +19,7 @@ import { LocalFSAdapter } from '../../src/storage/local-fs.ts';
 import { RESERVED_DIR, TRASH_DIR } from '../../src/storage/path-policy.ts';
 import type { SearchOpts } from '../../src/storage/types.ts';
 import { VaultError } from '../../src/storage/types.ts';
+import { TEST_RIPGREP } from '../helpers/ripgrep.ts';
 
 // Real `spawn` stays the default implementation (so the real-ripgrep-binary suite below is
 // unaffected); individual tests override it for exactly one call via `mockImplementationOnce`
@@ -28,15 +29,6 @@ vi.mock('node:child_process', async (importOriginal) => {
   return { ...actual, spawn: vi.fn(actual.spawn) };
 });
 const spawnMock = vi.mocked(spawn);
-
-function hasRipgrep(): boolean {
-  try {
-    execFileSync('rg', ['--version'], { stdio: 'ignore' });
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 /** A fake ChildProcess good enough for LocalFSAdapter's ripgrep code path: readline reads
  *  `stdout` to EOF, then `close` fires with the given exit code (1 == "ripgrep found nothing",
@@ -529,9 +521,59 @@ describe('search: the limit ceiling (what vault_links unlinked mentions relies o
   });
 });
 
+describe.skipIf(TEST_RIPGREP === null)('search: how ripgrep is started', () => {
+  /** Runs `body` with PATH led by the folder of the real test binary, so the bare name `rg`
+   *  resolves to it; PATH is restored afterwards. */
+  async function withRgOnPath(body: () => Promise<void>): Promise<void> {
+    const savedPath = process.env.PATH;
+    process.env.PATH = [path.dirname(TEST_RIPGREP as string), savedPath ?? ''].join(path.delimiter);
+    try {
+      await body();
+    } finally {
+      if (savedPath === undefined) delete process.env.PATH;
+      else process.env.PATH = savedPath;
+    }
+  }
+
+  it('spawns it by absolute path with no console window, even when configured by bare name', async () => {
+    await withRgOnPath(async () => {
+      const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: 'rg' });
+      await rgVault.write('a.md', 'needle-42\n');
+      await expect(rgVault.search('needle-42')).resolves.toHaveLength(1);
+      const [command, , options] = spawnMock.mock.calls.at(-1) ?? [];
+      expect(path.isAbsolute(String(command))).toBe(true);
+      expect(options).toMatchObject({ windowsHide: true });
+    });
+  });
+
+  // Windows looks in the current directory before PATH; the vault root is the spawn cwd, so a bare
+  // `rg` would run an rg.exe a vault (or a synced folder) can contain. Linux/macOS cannot show it.
+  it.runIf(process.platform === 'win32')(
+    'never runs an rg.exe that sits in the vault root',
+    async () => {
+      // node.exe exits non-zero on ripgrep's flags: a run of the decoy would reject 'Search failed.'
+      await fs.copyFile(process.execPath, path.join(root, 'rg.exe'));
+      await withRgOnPath(async () => {
+        const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: 'rg' });
+        await rgVault.write('a.md', 'needle-42\n');
+        await expect(rgVault.search('needle-42')).resolves.toHaveLength(1);
+      });
+    },
+  );
+});
+
+describe('search: configuring ripgrep by name', () => {
+  it('resolves an unknown bare name to the builtin engine instead of failing later', async () => {
+    const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: 'no-such-ripgrep-binary' });
+    expect(rgVault.capabilities().nativeSearch).toBe(false);
+  });
+});
+
 describe('search: ripgrep argv construction (mocked spawn, no real rg binary needed)', () => {
   async function capturedArgs(query: string, opts: SearchOpts): Promise<string[]> {
-    const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: 'rg' });
+    const rgVault = await LocalFSAdapter.create(root, {
+      ripgrepPath: path.join(root, 'fake-rg'),
+    });
     let args: string[] = [];
     spawnMock.mockImplementationOnce(((...spawnArgs: unknown[]) => {
       args = spawnArgs[1] as string[];
@@ -587,6 +629,13 @@ describe('search: ripgrep argv construction (mocked spawn, no real rg binary nee
     expect(args.slice(dashdash + 1)).toEqual([path.join(vault.root, 'a.md')]);
   });
 
+  it('starts every search with --no-config, so a ripgrep config file cannot change it', async () => {
+    for (const opts of [{}, { regex: true }, { paths: ['a.md'] }]) {
+      const args = await capturedArgs('x', opts);
+      expect(args[0]).toBe('--no-config');
+    }
+  });
+
   it('always excludes dot-paths and the reserved _brainstem folder, in every mode', async () => {
     for (const opts of [
       {},
@@ -598,6 +647,8 @@ describe('search: ripgrep argv construction (mocked spawn, no real rg binary nee
       expect(args).toContain('!.*');
       expect(args).toContain('!**/.*/**');
       expect(args).toContain(`!/${RESERVED_DIR}/**`);
+      // --iglob: the glob must also fold letter case, for a folder named `_Brainstem` on disk.
+      expect(args[args.indexOf(`!/${RESERVED_DIR}/**`) - 1]).toBe('--iglob');
       expect(args).not.toContain('--pcre2');
     }
   });
@@ -611,7 +662,7 @@ describe('search: ripgrep argv construction (mocked spawn, no real rg binary nee
 // available to spawn.
 const regexBackends: { name: string; ripgrepPath: string | null | undefined }[] = [
   { name: 'builtin (JS fallback, ripgrepPath: null)', ripgrepPath: null },
-  ...(hasRipgrep() ? [{ name: 'ripgrep (real binary)', ripgrepPath: undefined }] : []),
+  ...(TEST_RIPGREP !== null ? [{ name: 'ripgrep (real binary)', ripgrepPath: TEST_RIPGREP }] : []),
 ];
 
 describe.each(regexBackends)('search: regex ($name)', ({ ripgrepPath }) => {
@@ -695,6 +746,208 @@ describe.each(regexBackends)('search: regex ($name)', ({ ripgrepPath }) => {
   });
 });
 
+describe.skipIf(TEST_RIPGREP === null)('search: real ripgrep, hostile surroundings', () => {
+  // Symlinks need privileges on Windows, so the config-file test is POSIX only.
+  it.skipIf(process.platform === 'win32')(
+    'ignores RIPGREP_CONFIG_PATH, so a configured --follow cannot leave the vault',
+    async () => {
+      await fs.writeFile(path.join(outside, 'secret.md'), 'needle-outside\n');
+      await fs.symlink(outside, path.join(root, 'link'), 'dir');
+      await fs.writeFile(path.join(root, 'inside.md'), 'needle-inside\n');
+      const config = path.join(outside, 'rg.conf');
+      await fs.writeFile(config, '--follow\n');
+      const saved = process.env.RIPGREP_CONFIG_PATH;
+      process.env.RIPGREP_CONFIG_PATH = config;
+      try {
+        const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: TEST_RIPGREP });
+        const hits = await rgVault.search('needle', {});
+        expect(hits.map((h) => h.text)).toEqual(['needle-inside']);
+      } finally {
+        if (saved === undefined) delete process.env.RIPGREP_CONFIG_PATH;
+        else process.env.RIPGREP_CONFIG_PATH = saved;
+      }
+    },
+  );
+
+  // Root reads anything, and Windows has no mode bits to take away.
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'skips a file it cannot read, as the builtin engine does',
+    async () => {
+      await fs.writeFile(path.join(root, 'good.md'), 'needle-good\n');
+      const locked = path.join(root, 'locked.md');
+      await fs.writeFile(locked, 'needle-locked\n');
+      await fs.chmod(locked, 0o000);
+      try {
+        const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: TEST_RIPGREP });
+        const builtin = await LocalFSAdapter.create(root, { ripgrepPath: null });
+        const viaRg = (await rgVault.search('needle', {})).map((h) => h.path);
+        const viaBuiltin = (await builtin.search('needle', {})).map((h) => h.path);
+        expect(viaBuiltin).toEqual(['good.md']);
+        expect(viaRg).toEqual(viaBuiltin);
+      } finally {
+        await fs.chmod(locked, 0o644);
+      }
+    },
+  );
+
+  it('reports a malformed regex as INVALID_INPUT with ripgrep own explanation', async () => {
+    await fs.writeFile(path.join(root, 'a.md'), 'foo(bar)\n');
+    const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: TEST_RIPGREP });
+    const err = await rgVault
+      .search('foo(', { regex: true })
+      .then(() => null)
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(VaultError);
+    expect((err as VaultError).code).toBe('INVALID_INPUT');
+    expect((err as VaultError).message).toContain('unclosed group');
+    expect((err as VaultError).message).not.toContain(root);
+  });
+});
+
+// A folder that cannot be read: POSIX only (Windows has no mode bits to take away) and not as
+// root (root reads anything). The mode is restored in `finally`.
+describe.skipIf(process.platform === 'win32' || process.getuid?.() === 0).each(regexBackends)(
+  'a folder that cannot be read ($name)',
+  ({ ripgrepPath }) => {
+    async function withLockedFolder(run: (v: LocalFSAdapter) => Promise<void>): Promise<void> {
+      await fs.mkdir(path.join(root, 'open'));
+      await fs.mkdir(path.join(root, 'locked'));
+      await fs.writeFile(path.join(root, 'open', 'a.md'), 'needle-open\n');
+      await fs.writeFile(path.join(root, 'locked', 'b.md'), 'needle-locked\n');
+      await fs.chmod(path.join(root, 'locked'), 0o000);
+      try {
+        await run(await LocalFSAdapter.create(root, { ripgrepPath }));
+      } finally {
+        await fs.chmod(path.join(root, 'locked'), 0o755);
+      }
+    }
+    async function failure(promise: Promise<unknown>): Promise<VaultError> {
+      const err = await promise.then(() => null).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(VaultError);
+      return err as VaultError;
+    }
+
+    it('is skipped by a search of the folder above it', async () => {
+      await withLockedFolder(async (v) => {
+        expect((await v.search('needle', {})).map((h) => h.path)).toEqual(['open/a.md']);
+      });
+    });
+
+    it('is skipped by a listing of the folder above it, and still appears as a folder', async () => {
+      await withLockedFolder(async (v) => {
+        const entries = await v.list('', { depth: Number.POSITIVE_INFINITY });
+        const paths = entries.map((e) => e.path);
+        expect(paths).toContain('open/a.md');
+        expect(paths).toContain('locked');
+        expect(paths).not.toContain('locked/b.md');
+      });
+    });
+
+    it('is one clear error when it is the folder searched', async () => {
+      await withLockedFolder(async (v) => {
+        const err = await failure(v.search('needle', { pathPrefix: 'locked' }));
+        expect(err.code).toBe('IO');
+        expect(err.message).toBe('Could not read folder locked.');
+        expect(err.message).not.toContain(root);
+      });
+    });
+
+    it('does not stop a search whose files are named: it can be entered, not listed', async () => {
+      await fs.mkdir(path.join(root, 'enter'));
+      await fs.writeFile(path.join(root, 'enter', 'c.md'), 'needle-named\n');
+      await fs.chmod(path.join(root, 'enter'), 0o311);
+      try {
+        const v = await LocalFSAdapter.create(root, { ripgrepPath });
+        const hits = await v.search('needle', { pathPrefix: 'enter', paths: ['enter/c.md'] });
+        expect(hits.map((h) => h.path)).toEqual(['enter/c.md']);
+      } finally {
+        await fs.chmod(path.join(root, 'enter'), 0o755);
+      }
+    });
+
+    it('is one clear error when it is the folder listed', async () => {
+      await withLockedFolder(async (v) => {
+        const err = await failure(v.list('locked'));
+        expect(err.code).toBe('IO');
+        expect(err.message).toBe('Could not read folder locked.');
+        expect(err.message).not.toContain(root);
+      });
+    });
+
+    it('is one clear error when it is the vault root, without the root path in it', async () => {
+      await fs.writeFile(path.join(root, 'a.md'), 'needle\n');
+      const v = await LocalFSAdapter.create(root, { ripgrepPath });
+      await fs.chmod(root, 0o000);
+      try {
+        for (const run of [
+          () => v.search('needle'),
+          () => v.search('needle', {}),
+          () => v.list(''),
+        ]) {
+          const err = await failure(run());
+          expect(err.code).toBe('IO');
+          expect(err.message).toBe('Could not read folder /.');
+          expect(err.message).not.toContain(root);
+        }
+      } finally {
+        await fs.chmod(root, 0o755);
+      }
+    });
+  },
+);
+
+describe.skipIf(TEST_RIPGREP === null)('search: ripgrep on a note with CRLF line ends', () => {
+  async function crlfVault(): Promise<LocalFSAdapter> {
+    await fs.writeFile(path.join(root, 'crlf.md'), 'start here\r\nthe end\r\n');
+    return await LocalFSAdapter.create(root, { ripgrepPath: TEST_RIPGREP });
+  }
+
+  it('matches $ at the line end and returns the line without the \\r', async () => {
+    const hits = await (await crlfVault()).search('end$', { regex: true });
+    expect(hits.map((h) => [h.line, h.text])).toEqual([[2, 'the end']]);
+  });
+
+  it('matches ^ at the line start', async () => {
+    const hits = await (await crlfVault()).search('^start', { regex: true });
+    expect(hits.map((h) => [h.line, h.text])).toEqual([[1, 'start here']]);
+  });
+
+  it('leaves a literal search unchanged', async () => {
+    const hits = await (await crlfVault()).search('the end', {});
+    expect(hits.map((h) => [h.line, h.text])).toEqual([[2, 'the end']]);
+  });
+
+  it('still searches a pattern that names \\r itself, as before the --crlf change', async () => {
+    const vault = await crlfVault();
+    for (const pattern of ['end\\r?$', '[\\r]', 'end$']) {
+      const hits = await vault.search(pattern, { regex: true });
+      expect(
+        hits.map((h) => h.line),
+        pattern,
+      ).toContain(2);
+    }
+  });
+
+  it('matches end\\r?$ on an LF note too', async () => {
+    await fs.writeFile(path.join(root, 'lf.md'), 'the end\n');
+    const vault = await LocalFSAdapter.create(root, { ripgrepPath: TEST_RIPGREP });
+    const hits = await vault.search('end\\r?$', { regex: true });
+    expect(hits.map((h) => [h.path, h.text])).toEqual([['lf.md', 'the end']]);
+  });
+
+  it('reports a pattern that names \\n as INVALID_INPUT', async () => {
+    const err = await (await crlfVault())
+      .search('start\\nthe', { regex: true })
+      .then(() => null)
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(VaultError);
+    expect((err as VaultError).code).toBe('INVALID_INPUT');
+    expect((err as VaultError).message).toBe(
+      'Invalid regular expression: the literal "\\n" is not allowed in a regex.',
+    );
+  });
+});
+
 describe('search: regex — INVALID_INPUT when ripgrep is absent', () => {
   it('names the unsupported construct and says the reduced syntax is why', async () => {
     const builtinVault = await LocalFSAdapter.create(root, { ripgrepPath: null });
@@ -705,12 +958,12 @@ describe('search: regex — INVALID_INPUT when ripgrep is absent', () => {
     expect(err).toBeInstanceOf(VaultError);
     expect((err as VaultError).code).toBe('INVALID_INPUT');
     expect((err as VaultError).message).toContain('not supported');
-    expect((err as VaultError).message).toContain('ripgrep is not installed');
+    expect((err as VaultError).message).toContain('found no usable ripgrep at startup');
   });
 
   it('does not reject the same pattern when ripgrep IS available', async () => {
-    if (!hasRipgrep()) return;
-    const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: undefined });
+    if (TEST_RIPGREP === null) return;
+    const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: TEST_RIPGREP });
     await rgVault.write('anchored.md', 'abc\n');
     await expect(rgVault.search('^abc', { regex: true })).resolves.not.toEqual([]);
   });

@@ -5,6 +5,11 @@ on:
     tags: ['v*']
   pull_request:
 
+# Read-only unless a job below says otherwise (a job-level block replaces this one entirely, so
+# each job that needs more lists everything it needs).
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -15,7 +20,9 @@ jobs:
           node-version-file: .node-version
           cache: npm
       - run: npm ci
-      - run: sudo apt-get update && sudo apt-get install -y ripgrep
+      # the ripgrep that ships in the bundle, not a distro package: the binary tested is the binary
+      # shipped
+      - run: npm run vendor:ripgrep -- --host
       # A release tag must name the version the code reports: otherwise images tagged vX.Y.Z would
       # hold a server that calls itself something else.
       - name: tag matches package.json
@@ -28,6 +35,8 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test
+        env:
+          BRAINSTEM_REQUIRE_RIPGREP: '1'
       - run: npm run test:scale
       - run: npm audit --omit=dev --audit-level=moderate
       - run: npm run build
@@ -38,10 +47,12 @@ jobs:
       - run: node -e "import('./src/tools/register.ts').then(()=>console.log('tools boot ok'))"
 
   # The stdio server is what a colleague installs on their own machine (Claude Desktop bundle,
-  # Claude Code): macOS and Windows 11, and no ripgrep there. The whole suite runs on each, as the
-  # machine comes — nothing is installed beside Node — so a test that only passes on the Linux
-  # runner, or only with ripgrep, shows up here. Phase 6 of the Claude Desktop integration plan:
-  # this job gates the published bundle.
+  # Claude Code): macOS and Windows 11. It tests both halves. First the whole suite on each system
+  # as it comes — nothing is installed beside Node, so no ripgrep and the fallback search path —
+  # so a test that only passes on the Linux runner shows up here. Then the vendored ripgrep for
+  # this system is fetched and the ripgrep-dependent suites run again with
+  # BRAINSTEM_REQUIRE_RIPGREP=1, so they cannot skip silently. Phase 6 of the Claude Desktop
+  # integration plan: this job gates the published bundle.
   platforms:
     strategy:
       fail-fast: false
@@ -62,6 +73,10 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - run: npm run vendor:ripgrep -- --host
+      - run: npm run test:ripgrep
+        env:
+          BRAINSTEM_REQUIRE_RIPGREP: '1'
       - run: npm run build
       - run: node -e "import('./src/tools/register.ts').then(()=>console.log('tools boot ok'))"
 
@@ -107,15 +122,16 @@ jobs:
   # the manifest, packs it into release/, then proves the PACKED file (not just the sources) with
   # the same tests/stdio/** suite the `verify`/`platforms` jobs already ran against the source —
   # see vitest.bundle.config.ts. Runs on every push and PR (the artifact is useful for review even
-  # without a tag); a v* tag additionally attaches the bundle to that tag's GitHub release (created
-  # as a draft if the human hasn't made one yet — they publish it) and attests its build
-  # provenance, so `gh attestation verify` can tie a downloaded .mcpb back to this exact commit
-  # and workflow run.
+  # without a tag). Its build provenance is attested here, in this job, on every push (a fork's
+  # pull request has no write token); only ATTACHING the bundle to a tag's GitHub release waits for
+  # `bundle-platforms`: `bundle-release` creates the release as a draft if the human hasn't made
+  # one yet, and they publish it. So `gh attestation verify` can tie a downloaded .mcpb back to this
+  # exact commit and workflow run.
   bundle:
     needs: [verify, platforms]
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
     steps:
@@ -127,6 +143,8 @@ jobs:
       - run: npm ci
       - run: npm run bundle
       - run: npm run test:bundle
+        env:
+          BRAINSTEM_EXPECT_BUNDLED_RIPGREP: '1'
       - uses: actions/upload-artifact@v4
         with:
           name: brainstem-mcp-bundle
@@ -140,8 +158,65 @@ jobs:
         uses: actions/attest-build-provenance@v3
         with:
           subject-path: release/*.mcpb
+
+  # Proves the packed file's own ripgrep runs after an unpack on each system: the artifact built
+  # by `bundle` is unpacked and the tests/stdio/** suite runs against it. (Not `npm run
+  # test:bundle`: that rebuilds the JavaScript and would test something other than the artifact.)
+  # It does not prove Claude Desktop's own unpack or macOS quarantine handling, nor that the Intel
+  # macOS binary runs on Intel hardware (it is run once through Rosetta instead).
+  bundle-platforms:
+    needs: [bundle]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: brainstem-mcp-bundle
+          path: release
+      - run: npx mcpb unpack release/brainstem-mcp.mcpb bundle
+      # GitHub has no Intel macOS runner in this matrix: the x64 binary is run through Rosetta,
+      # which proves it is a valid x86_64 program that starts and searches. On an x64 macOS runner
+      # this step is skipped: the stdio suite right below then runs that binary natively.
+      - name: The Intel macOS ripgrep runs (through Rosetta)
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
+        run: |
+          set -euo pipefail
+          rg=bundle/vendor/ripgrep/darwin-x64/rg
+          [[ "$(file "$rg")" == *x86_64* ]]
+          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+          arch -x86_64 "$rg" --version
+          printf 'one\nneedle here\n' > "$RUNNER_TEMP/hay.txt"
+          test "$(arch -x86_64 "$rg" --no-config -c needle "$RUNNER_TEMP/hay.txt")" = "1"
+      - run: npx vitest run --config vitest.bundle.config.ts
+        env:
+          BRAINSTEM_EXPECT_BUNDLED_RIPGREP: '1'
+
+  # Attaches the bundle to the tag's GitHub release, once it has passed on every system.
+  bundle-release:
+    needs: [bundle, bundle-platforms]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: brainstem-mcp-bundle
+          path: release
       - name: attach to the GitHub release for this tag
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

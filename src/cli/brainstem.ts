@@ -3,11 +3,12 @@ import { randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { confirm, input, select } from '@inquirer/prompts';
 import { Command, Option } from 'commander';
+import { isMainModule } from '../is-main.ts';
 import { runStdioServer } from '../stdio-main.ts';
 import { RESERVED_DIR } from '../storage/path-policy.ts';
+import { locateRipgrep } from '../storage/ripgrep-locate.ts';
 import { SERVER_INFO } from '../version.ts';
 import { COMMANDS, renderHelpText } from './catalog.ts';
 import { runDoctor } from './commands/doctor.ts';
@@ -29,6 +30,10 @@ import { stdioEnv } from './stdio-env.ts';
 import { createSystemProbe } from './system.ts';
 import { tunnelUrlReader } from './tunnel-url.ts';
 import type { VaultPathContext } from './vault-path.ts';
+
+/** Where the local stdio server, run from this checkout, looks for a vendored ripgrep. */
+const doctorRipgrep = () =>
+  locateRipgrep({ vendorDir: path.join(import.meta.dirname, '..', '..', 'vendor', 'ripgrep') });
 
 const NON_INTERACTIVE_MESSAGE =
   'pass --vault (and --tunnel-token/--public-url or the answers cannot be prompted)';
@@ -239,6 +244,7 @@ export function buildProgram(
                 env: prerequisitesOnly ? null : await loadEnvMapOrNull(repoDir),
                 vaultCtx: createVaultCtx(repoDir),
                 print,
+                locateRipgrep: doctorRipgrep,
                 prerequisitesOnly,
               }),
             hasEnv: async () => (await loadEnvMapOrNull(repoDir)) !== null,
@@ -327,6 +333,7 @@ export function buildProgram(
           env,
           vaultCtx: createVaultCtx(repoDir),
           print: (line) => console.log(line),
+          locateRipgrep: doctorRipgrep,
         });
       });
     });
@@ -559,7 +566,7 @@ export function buildProgram(
   return program;
 }
 
-const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+const isMain = isMainModule(import.meta.url);
 if (isMain) {
   const program = buildProgram();
   if (process.argv.length <= 2) {

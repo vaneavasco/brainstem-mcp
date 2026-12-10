@@ -6,6 +6,15 @@ export const MAX_FILE_BYTES = 1_048_576;
  *  Text writes always stay at `MAX_FILE_BYTES` regardless of this value. */
 export const MAX_BINARY_BYTES = 8 * 1024 * 1024;
 export const MAX_BATCH = 20;
+/** Most array elements and object members one `tools/call`'s `arguments` may hold in total (the
+ *  MCP SDK's `maxToolInputElements`). Nested values count: an array inside a frontmatter value
+ *  counts element by element. The largest legitimate inputs are a batch read of 20 paths, a
+ *  `vault_transaction` of 20 operations and a batched frontmatter update of 20 notes: a few
+ *  hundred elements at the very most, so 10,000 leaves them all alone and bounds the work
+ *  schema validation can be made to do by a small body of a million tiny elements. The one
+ *  legitimate input it does refuse is a single frontmatter value that is a list of more than
+ *  about ten thousand items. */
+export const MAX_TOOL_INPUT_ELEMENTS = 10_000;
 /** Heading paths one `vault_read` may ask for in `sections`. */
 export const MAX_READ_SECTIONS = 10;
 export const MAX_SEARCH_RESULTS = 50;

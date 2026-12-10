@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LocalFSAdapter } from '../../src/storage/local-fs.ts';
 import {
   classifyJournal,
+  describeError,
   runTransaction,
   scanLeftoverJournals,
   type TxDeps,
@@ -70,6 +71,63 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+});
+
+describe('runTransaction through a link into the reserved folder', () => {
+  const sortedReserved = async () => (await fs.readdir(abs('_brainstem'))).sort();
+
+  beforeEach(async () => {
+    await seed('_brainstem/instructions.md', 'reserved text\n');
+    await seed('notes/a.md', 'ordinary\n');
+    await fs.symlink(abs('_brainstem'), abs('notes/alias'), 'junction');
+  });
+
+  it('refuses a write with INVALID_PATH before anything is journalled', async () => {
+    const before = await sortedReserved();
+    const result = await runTransaction(
+      deps,
+      [{ op: 'write', path: 'notes/alias/planted.md', content: 'x\n' }],
+      {},
+    );
+    expect(result.applied).toBe(false);
+    expect(result.results[0]?.error).toMatch(/^INVALID_PATH: /);
+    expect(await sortedReserved()).toEqual(before);
+    expect(await txDirs()).toEqual([]);
+  });
+
+  it('a dry run answers the same whether or not the name exists behind the link', async () => {
+    const run = async (name: string) => {
+      const r = await runTransaction(
+        deps,
+        [{ op: 'write', path: `notes/alias/${name}`, content: 'x\n' }],
+        { dryRun: true },
+      );
+      return JSON.stringify(r, (k, v) =>
+        k === 'id' ? undefined : typeof v === 'string' ? v.split(name).join('N') : v,
+      );
+    };
+    const present = await run('instructions.md');
+    expect(present).toContain('INVALID_PATH');
+    expect(await run('nothing-here.md')).toEqual(present);
+  });
+
+  it('applies nothing when the second of two ops leads through the link', async () => {
+    const before = await snapshot(['notes/a.md']);
+    const result = await runTransaction(
+      deps,
+      [
+        { op: 'write', path: 'notes/b.md', content: 'new\n' },
+        { op: 'write', path: 'notes/alias/planted.md', content: 'x\n' },
+      ],
+      {},
+    );
+    expect(result.applied).toBe(false);
+    expect(result.results[1]?.error).toMatch(/^INVALID_PATH: /);
+    expect(await fs.readdir(abs('notes'))).toEqual(expect.not.arrayContaining(['b.md']));
+    expect(await snapshot(['notes/a.md'])).toEqual(before);
+    expect(await txDirs()).toEqual([]);
+    expect(await sortedReserved()).not.toContain('planted.md');
+  });
 });
 
 describe('runTransaction pre-flight', () => {
@@ -305,7 +363,9 @@ describe('runTransaction apply', () => {
     expect(result.rolledBack).toBe(true);
     expect(result.journal).toBeUndefined();
     expect(result.results.map((r) => r.ok)).toEqual([true, true, true, true, false]);
-    expect(result.results[4]?.error).toMatch(/disk on fire/);
+    // An unexpected (non-VaultError) failure is described generically: its message may name paths.
+    expect(result.results[4]?.error).toMatch(/^INTERNAL: /);
+    expect(result.results[4]?.error).not.toMatch(/disk on fire/);
 
     expect(await snapshot(paths)).toEqual(before);
     expect(await exists('archive/moved.md')).toBe(false);
@@ -669,4 +729,52 @@ describe('runTransaction with the journal on a different filesystem than the vau
       }
     },
   );
+});
+
+describe('a folder that cannot be created', () => {
+  it('is reported without the vault location or the raw system message', async () => {
+    await seed('notes/a.md', 'ordinary\n');
+    // A dangling link: mkdir of the link's own path fails, naming the absolute path.
+    await fs.symlink(abs('_brainstem/newdir'), abs('notes/dangdir'), 'junction');
+    const result = await runTransaction(
+      deps,
+      [{ op: 'write', path: 'notes/dangdir/t.md', content: 'x\n' }],
+      {},
+    );
+    expect(result.applied).toBe(false);
+    const text = JSON.stringify(result);
+    expect(text).not.toContain(root);
+    expect(text).not.toContain(path.basename(root));
+    expect(text).not.toContain('mkdir');
+    expect(result.results[0]?.error).toContain('IO: Could not create folder notes/dangdir.');
+    expect(await exists('_brainstem/newdir')).toBe(false);
+  });
+});
+
+describe('describeError', () => {
+  it('names a VaultError by its code and message', () => {
+    expect(describeError(new VaultError('CONFLICT', 'changed'))).toBe('CONFLICT: changed');
+  });
+
+  it('does not pass a plain error message through', () => {
+    const text = describeError(new Error(`ENOENT: no such file, mkdir '${root}'`));
+    expect(text).not.toContain(root);
+    expect(text).toMatch(/^INTERNAL: /);
+  });
+
+  it('keeps the error code of an unexpected error, never its message or path', () => {
+    const error = Object.assign(new Error(`ENOSPC: no space left, write '${root}/x.md'`), {
+      code: 'ENOSPC',
+    });
+    const text = describeError(error);
+    expect(text).toMatch(/^INTERNAL \(ENOSPC\): unexpected error/);
+    expect(text).not.toContain(root);
+    expect(text).not.toContain('no space left');
+  });
+
+  it.each(['/tmp/x', 42, 'enoent', 'E NOENT'])('does not echo a code of %j', (value) => {
+    const text = describeError(Object.assign(new Error('boom'), { code: value }));
+    expect(text).toMatch(/^INTERNAL: unexpected error/);
+    expect(text).not.toContain(String(value));
+  });
 });

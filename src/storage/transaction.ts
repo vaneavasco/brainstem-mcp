@@ -340,9 +340,15 @@ function splitLenient(
   }
 }
 
-function describeError(error: unknown): string {
+export function describeError(error: unknown): string {
   if (error instanceof VaultError) return `${error.code}: ${error.message}`;
-  return error instanceof Error ? error.message : String(error);
+  // Anything else is an unexpected failure whose message may carry the vault's location on disk;
+  // it is reported the way the plain tools report it (see `src/tools/results.ts`).
+  // Only a system-style code (ENOSPC, EACCES, EXDEV) is kept, so "disk full" and "permission
+  // denied" can be told apart; it never carries a path, and the message is still dropped.
+  const code = (error as { code?: unknown } | null)?.code;
+  const kept = typeof code === 'string' && /^[A-Z0-9_]+$/.test(code) ? ` (${code})` : '';
+  return `INTERNAL${kept}: unexpected error; try again or report it.`;
 }
 
 /** `<ISO compact>-<6 hex>`, e.g. `20260830T121314123Z-9f2ab1`. */
@@ -419,6 +425,9 @@ export async function runTransaction(
     async function load(p: string): Promise<FileState> {
       const cached = states.get(p);
       if (cached) return cached;
+      // The adapter refuses a path that leads into the reserved or a hidden folder (INVALID_PATH);
+      // ask it first, before the raw stat below, and ignore the answer.
+      if (adapter.exists) await adapter.exists(p);
       let stat: Stats | null = null;
       try {
         stat = await fs.stat(absOf(vaultRoot, p));

@@ -9,9 +9,9 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/client';
 import { InMemoryTransport, McpServer } from '@modelcontextprotocol/server';
+import { isMainModule } from '../src/is-main.ts';
 import { VAULT_PROMPTS, type VaultPrompt } from '../src/mcp/prompts.ts';
 import { registerVaultTools } from '../src/tools/register.ts';
 import { createLocalRuntime, type VaultRuntime } from '../src/vault/runtime.ts';
@@ -112,7 +112,7 @@ export function buildManifest(
       'Read and write an Obsidian vault on this machine from Claude Desktop: search, query, edit — ' +
       'no server, no account, no network.',
     long_description:
-      'Read and write your Obsidian vault from Claude Desktop: search, query by frontmatter, edit notes, canvases and bases, keep links intact on rename, and stay safe with optimistic-concurrency writes. Runs entirely on your machine — no server, no account, no network port. Regex search works either way; installing ripgrep (recommended, not required) gives it the full regular-expression syntax and makes it faster.',
+      'Read and write your Obsidian vault from Claude Desktop: search, query by frontmatter, edit notes, canvases and bases, keep links intact on rename, and stay safe with optimistic-concurrency writes. Runs entirely on your machine — no server, no account, no network port. Fast full-text and regex search with the bundled ripgrep: nothing else to install.',
     author: { name: pkg.author, url: pkg.homepage },
     repository: pkg.repository,
     homepage: pkg.homepage,
@@ -203,8 +203,7 @@ export async function writeIcon(outPath: string): Promise<void> {
   await fs.writeFile(outPath, renderIconPng(512));
 }
 
-const isMain =
-  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+const isMain = isMainModule(import.meta.url);
 
 if (isMain) {
   const manifestPath = path.join(repoRoot, 'bundle', 'manifest.json');

@@ -9,3 +9,6 @@ docs
 tests
 coverage
 *.log
+vendor
+bundle
+release

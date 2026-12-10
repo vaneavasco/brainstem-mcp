@@ -8,6 +8,7 @@ import { StoreCorruptError } from './auth/store/types.ts';
 import { ConfigError, loadConfig } from './config.ts';
 import { createLogger } from './logger.ts';
 import { startServer } from './server.ts';
+import { locateRipgrep, pathRipgrepWarning } from './storage/ripgrep-locate.ts';
 import { scanLeftoverJournals } from './storage/transaction.ts';
 import { waitForPublicUrl, watchPublicUrl } from './tunnel/public-url-file.ts';
 import { writeConnectionNote, writeInstanceFile } from './vault/connection-note.ts';
@@ -98,8 +99,14 @@ async function main(): Promise<void> {
 
   const stateDir = config.stateDir ?? path.join(config.storage.vaultPath, '_brainstem');
 
+  // Once, at boot: PATH only (the HTTP server runs in Docker, which ships its own ripgrep).
+  const probeStarted = Date.now();
+  const ripgrep = await locateRipgrep();
+  const ripgrepMs = Date.now() - probeStarted;
+
   const runtime = await createLocalRuntime({
     vaultPath: config.storage.vaultPath,
+    ripgrepPath: ripgrep.location?.path ?? null,
     settings: config.vaultSettings,
     watchPollMs: config.watchPollMs,
     stateDir,
@@ -125,12 +132,21 @@ async function main(): Promise<void> {
     'vault runtime ready',
   );
 
-  // Detected once at adapter creation; ripgrep is recommended, not required — regex search
-  // still works either way through the builtin engine (src/vault/safe-regex.ts) — so this is one
-  // info line, not a warning. The same fact reaches the model via ripgrepAbsentInstructionsNote
-  // below and `brainstem_ping`'s `search.regexEngine`.
+  // Located once at boot by locateRipgrep and handed to the adapter; ripgrep is recommended, not
+  // required — regex search still works either way through the builtin engine
+  // (src/vault/safe-regex.ts) — so this is one info line, not a warning. The same fact reaches
+  // the model via ripgrepAbsentInstructionsNote below and `brainstem_ping`'s
+  // `search.regexEngine`.
   const nativeSearch = runtime.adapter.capabilities().nativeSearch;
-  if (!nativeSearch) {
+  if (ripgrep.pathError) {
+    logger.warn({ reason: ripgrep.pathError }, pathRipgrepWarning());
+  }
+  if (ripgrep.location) {
+    logger.info(
+      { source: ripgrep.location.source, version: ripgrep.location.version, ms: ripgrepMs },
+      'ripgrep ready',
+    );
+  } else if (!nativeSearch) {
     logger.info(
       'ripgrep not found on PATH: regex search uses the built-in engine (a subset of the ' +
         'syntax); installing ripgrep is recommended',
@@ -219,6 +235,7 @@ async function main(): Promise<void> {
         reconciledAt: () => runtime.index.reconciledAt,
         indexOverBudget: () => runtime.index.byteSize() > runtime.index.budgetBytes,
         instructions: () => instructions.get().then((text) => `${text}${regexNote}`),
+        ripgrep,
       },
     },
   );

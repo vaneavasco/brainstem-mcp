@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   baseName,
   isMarkdownPath,
+  isPolicyForbidden,
+  isReservedName,
   isReservedPath,
   normalizeVaultPath,
   parentDir,
@@ -124,5 +126,58 @@ describe('reserved _brainstem prefix', () => {
     expect(isReservedPath(RESERVED_DIR)).toBe(true);
     expect(isReservedPath('_brainstem/a')).toBe(true);
     expect(isReservedPath('a/_brainstem')).toBe(false);
+  });
+});
+
+describe('isReservedName', () => {
+  it.each([
+    '_brainstem',
+    '_Brainstem',
+    '_BRAINSTEM',
+    '_brain\u017Ftem', // long s
+    '_bra\u0131nstem', // dotless i
+    '\uFF3F\uFF42\uFF52\uFF41\uFF49\uFF4E\uFF53\uFF54\uFF45\uFF4D', // full-width
+    '_brain\u200Cstem', // zero-width non-joiner
+    '_brainstem.',
+    '_brainstem ',
+    '_brainstem. .',
+  ])('treats %j as the reserved name', (name) => {
+    expect(isReservedName(name)).toBe(true);
+  });
+
+  it.each(['brainstem', '_brainstem2', 'x_brainstem', '_brain-stem', ''])(
+    'treats %j as an ordinary name',
+    (name) => {
+      expect(isReservedName(name)).toBe(false);
+    },
+  );
+});
+
+describe('isPolicyForbidden', () => {
+  it('judges a vault-relative path by its first and its hidden segments', () => {
+    expect(isPolicyForbidden('')).toBe(false);
+    expect(isPolicyForbidden('notes/a.md')).toBe(false);
+    expect(isPolicyForbidden('_Brainstem/x.md')).toBe(true);
+    expect(isPolicyForbidden('notes/_brainstem/x.md')).toBe(false);
+    expect(isPolicyForbidden('notes/.hidden/x.md')).toBe(true);
+    expect(isPolicyForbidden('.trash/notes/a.md')).toBe(true);
+    expect(isPolicyForbidden('.obsidian/app.json')).toBe(true);
+  });
+
+  it('allowTrash tolerates .trash as the first segment only, in any letter case', () => {
+    const o = { allowTrash: true };
+    expect(isPolicyForbidden('.trash/notes/a.md', o)).toBe(false);
+    expect(isPolicyForbidden('.Trash/notes/a.md', o)).toBe(false);
+    expect(isPolicyForbidden('.trash/.x/a.md', o)).toBe(true);
+    expect(isPolicyForbidden('.obsidian/app.json', o)).toBe(true);
+    expect(isPolicyForbidden('notes/.trash/a.md', o)).toBe(true);
+  });
+});
+
+describe('normalizeVaultPath: the reserved name in other spellings', () => {
+  it('rejects the first segment in any letter case, keeps a nested one', () => {
+    rejects('_Brainstem/x.md');
+    rejects('_BRAINSTEM');
+    expect(normalizeVaultPath('notes/_Brainstem/x.md')).toBe('notes/_Brainstem/x.md');
   });
 });

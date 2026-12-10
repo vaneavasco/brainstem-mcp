@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   createReadStream,
@@ -35,13 +35,15 @@ import {
 import {
   baseName,
   isMarkdownPath,
-  isReservedPath,
+  isPolicyForbidden,
+  isReservedName,
   normalizedOrRaw,
   normalizeVaultPath,
   parentDir,
   RESERVED_DIR,
   TRASH_DIR,
 } from './path-policy.ts';
+import { locateRipgrep, resolveOnPath } from './ripgrep-locate.ts';
 import { applyTextPatches, unifiedDiff } from './text-diff.ts';
 import {
   type BatchReadResult,
@@ -65,11 +67,10 @@ import {
 } from './types.ts';
 import { assertExpectedHash } from './write-gate.ts';
 
-const execFileAsync = promisify(execFile);
 const strictUtf8 = new TextDecoder('utf-8', { fatal: true });
-/** `fs.realpath.native` (not the JS-implemented `fs.promises.realpath`): on Windows and macOS it
- *  asks the OS for the true on-disk spelling of a path instead of relying on a cached lookup, so
- *  it is the one that can tell a caller-supplied case from the real one. */
+/** `fs.realpath.native`, kept as a separate value only so tests can fake it. Both this and
+ *  `fs.promises.realpath` are the native call (Node 24); on Windows and macOS it asks the OS for
+ *  the true on-disk spelling of a path, so it can tell a caller-supplied case from the real one. */
 const defaultRealpathNative = promisify(realpathCallback.native);
 
 export interface LocalFSOptions {
@@ -84,15 +85,41 @@ export interface LocalFSOptions {
   /** Replaces the `fs.realpath.native` call the case-mismatch check makes to learn a path's true
    *  on-disk spelling. For tests only, together with `caseInsensitive: true`. */
   realpathNative?: (absPath: string) => Promise<string>;
+  /** Replaces the stat that learns a folder's identity (device + file number) for the check that
+   *  recognises the reserved folder under another name. `null` means no identity. For tests only. */
+  identityOf?: (absPath: string) => Promise<FileIdentity | null>;
+  /** Replaces the folder listing (`fs.readdir`) the short-name check compares a typed component
+   *  against. For tests only: it lets a disk that hides short names from its listings be faked. */
+  listNames?: (absDir: string) => Promise<string[]>;
 }
 
-async function detectRipgrep(): Promise<string | null> {
+/** What makes two paths the same folder on disk. */
+export interface FileIdentity {
+  dev: bigint;
+  ino: bigint;
+}
+
+/** Device + file number from a stat; `null` when the stat fails. */
+async function defaultIdentityOf(absPath: string): Promise<FileIdentity | null> {
   try {
-    await execFileAsync('rg', ['--version']);
-    return 'rg';
+    const st = await fs.stat(absPath, { bigint: true });
+    return { dev: st.dev, ino: st.ino };
   } catch {
     return null;
   }
+}
+
+/** ripgrep is only ever started by absolute path: on Windows a bare name is looked up in the
+ *  current directory (the vault root) before PATH, so a vault could carry its own `rg.exe`.
+ *  `undefined` looks for one on PATH, a bare name is resolved against PATH here, and an
+ *  absolute path or `null` stands as given. */
+async function resolveRipgrepOption(option: string | null | undefined): Promise<string | null> {
+  if (option === undefined) return (await locateRipgrep()).location?.path ?? null;
+  if (option === null) return option;
+  // `path.resolve` is a no-op for a fully qualified path; it pins a drive-less rooted one
+  // (`\tools\rg.exe` on Windows) to the server's own drive instead of the child's.
+  if (path.isAbsolute(option)) return path.resolve(option);
+  return resolveOnPath(option, process.env, process.platform);
 }
 
 /** Flips every letter's case; `null` when `name` has no letter to flip (nothing to compare). */
@@ -170,6 +197,19 @@ function isEnoent(error: unknown): boolean {
   return (
     typeof error === 'object' && error !== null && (error as { code?: string }).code === 'ENOENT'
   );
+}
+
+function isEnotdir(error: unknown): boolean {
+  return (
+    typeof error === 'object' && error !== null && (error as { code?: string }).code === 'ENOTDIR'
+  );
+}
+
+/** A folder that exists but may not be read (permissions, a locked or offline placeholder). */
+function isUnreadableFolderError(error: unknown): boolean {
+  const code =
+    typeof error === 'object' && error !== null ? (error as { code?: string }).code : undefined;
+  return code === 'EACCES' || code === 'EPERM';
 }
 
 /** Windows can report any of these for a rename into (or over) a directory another process — the
@@ -251,13 +291,6 @@ async function copyThenRemoveDir(fromAbs: string, toAbs: string): Promise<void> 
   await fs.rm(fromAbs, { recursive: true, force: true });
 }
 
-/** True when any path segment starts with '.' — mirrors the dot-entry skip in list()'s walk, so
- *  an explicit `search()` `paths` entry is held to exactly the same "never visible" rule as a
- *  path list() would ever produce. */
-function hasDotSegment(p: string): boolean {
-  return p.split('/').some((segment) => segment.startsWith('.'));
-}
-
 /**
  * A note whose leading `---` block failed to parse must not be "updated": `read()` exposes it
  * body-only, so writing `joinFrontmatter(newKeys, body)` would prepend a second block and bury
@@ -294,6 +327,8 @@ export class LocalFSAdapter implements StorageAdapter {
   private readonly watchPollMs: number | null;
   private readonly maxBinaryBytes: number;
   private readonly realpathNative: (absPath: string) => Promise<string>;
+  private readonly identityOf: (absPath: string) => Promise<FileIdentity | null>;
+  private readonly listNames: (absDir: string) => Promise<string[]>;
 
   private constructor(
     root: string,
@@ -302,6 +337,8 @@ export class LocalFSAdapter implements StorageAdapter {
     maxBinaryBytes: number,
     caseInsensitive: boolean,
     realpathNative: (absPath: string) => Promise<string>,
+    identityOf: (absPath: string) => Promise<FileIdentity | null>,
+    listNames: (absDir: string) => Promise<string[]>,
   ) {
     this.root = root;
     this.rg = rg;
@@ -309,12 +346,14 @@ export class LocalFSAdapter implements StorageAdapter {
     this.maxBinaryBytes = maxBinaryBytes;
     this.caseInsensitive = caseInsensitive;
     this.realpathNative = realpathNative;
+    this.identityOf = identityOf;
+    this.listNames = listNames;
   }
 
   static async create(rootDir: string, opts: LocalFSOptions = {}): Promise<LocalFSAdapter> {
     await fs.mkdir(rootDir, { recursive: true });
     const root = await fs.realpath(rootDir);
-    const rg = opts.ripgrepPath === undefined ? await detectRipgrep() : opts.ripgrepPath;
+    const rg = await resolveRipgrepOption(opts.ripgrepPath);
     const caseInsensitive = opts.caseInsensitive ?? (await detectCaseInsensitive(root));
     return new LocalFSAdapter(
       root,
@@ -323,6 +362,8 @@ export class LocalFSAdapter implements StorageAdapter {
       opts.maxBinaryBytes ?? MAX_BINARY_BYTES,
       caseInsensitive,
       opts.realpathNative ?? defaultRealpathNative,
+      opts.identityOf ?? defaultIdentityOf,
+      opts.listNames ?? ((absDir) => fs.readdir(absDir)),
     );
   }
 
@@ -350,17 +391,24 @@ export class LocalFSAdapter implements StorageAdapter {
    * exploitable; revisit with real locking if this adapter is ever used multi-tenant on a shared
    * filesystem.
    */
-  protected async assertInsideRoot(absPath: string): Promise<void> {
+  protected async assertInsideRoot(
+    absPath: string,
+    opts: { allowTrash?: boolean } = {},
+  ): Promise<void> {
+    await this.assertNoUnlistedAlias(absPath);
     let probe = absPath;
     // realpath OPENS what it resolves on macOS: on a FIFO it never returns (measured: the suite
     // hung there for hours, on the very test that guards reads against FIFOs — a guard that runs
     // after this check). A leaf that is neither a folder nor a symlink cannot change where the
     // path leads, so only its parent is resolved; the leaf's own name is appended unchanged.
-    let leaf: string | null = null;
+    // `tail` holds the components below `probe` that are not resolved: the unresolved leaf, then
+    // (as the loop climbs past a missing folder) each component that does not exist yet. They are
+    // joined back onto the real prefix, so the checks judge the WHOLE path, not just what exists.
+    const tail: string[] = [];
     try {
       const probed = await fs.lstat(absPath);
       if (!probed.isDirectory() && !probed.isSymbolicLink()) {
-        leaf = path.basename(absPath);
+        tail.push(path.basename(absPath));
         probe = path.dirname(absPath);
       }
     } catch {
@@ -369,19 +417,105 @@ export class LocalFSAdapter implements StorageAdapter {
     for (;;) {
       try {
         const real = await fs.realpath(probe);
-        const resolved = leaf === null ? real : path.join(real, leaf);
+        const resolved = tail.length === 0 ? real : path.join(real, ...tail);
         if (resolved !== this.root && !resolved.startsWith(this.root + path.sep)) {
           throw new VaultError('INVALID_PATH', 'Path resolves outside the vault root.');
         }
+        // A link that leads to the vault root cannot be a path: the walkers and the search glob
+        // judge names relative to the typed base, and would show the root's reserved folder.
+        if (resolved === this.root && absPath !== this.root) {
+          throw new VaultError('INVALID_PATH', 'Path leads to a location that is not accessible.');
+        }
+        if (isPolicyForbidden(this.rel(resolved), opts)) {
+          throw new VaultError('INVALID_PATH', 'Path leads to a location that is not accessible.');
+        }
+        await this.assertNotReservedByIdentity(resolved);
+        // The same rule on where the path really leads: a link whose target is a short name.
+        if (resolved !== absPath) await this.assertNoUnlistedAlias(resolved);
         return;
       } catch (error) {
         if (error instanceof VaultError) throw error;
         if (!isEnoent(error)) throw new VaultError('IO', 'Could not resolve path.');
-        leaf = null;
         const parent = path.dirname(probe);
         if (parent === probe) throw new VaultError('IO', 'Could not resolve vault root.');
+        tail.unshift(path.basename(probe));
         probe = parent;
       }
+    }
+  }
+
+  /** A short name (Windows 8.3, `NAME~1`) opens an entry but is not in its folder's listing, which
+   *  shows only the long name. A component of the typed path that has the shape, exists, and is
+   *  not listed is such an alias and is refused, the last component included. Only `lstat` is
+   *  used on the entry (no open: a FIFO or an online-only file is not touched). A listing that
+   *  fails is not a pass: the entry exists, so what it is called cannot be verified, and the
+   *  safe reading is "not listed". Paths without a `~digit` component cost nothing.
+   *
+   *  The folder is read on every call, on purpose: a remembered listing was tried and let a short
+   *  name that took over a previously listed name through for as long as the folder's time did
+   *  not move. The cost is one folder listing per short-name-shaped component per call (measured:
+   *  3.7 ms in a folder of 10,002 files; an index build over 10,000 such notes in one folder
+   *  41.9 s instead of 2.6 s), and nothing for any other path. */
+  private async assertNoUnlistedAlias(absPath: string): Promise<void> {
+    const parts = this.rel(absPath).split('/');
+    for (let i = 0; i < parts.length; i++) {
+      // A host that strips trailing dots and spaces opens `NAME~1.....` as `NAME~1`, so the
+      // shape is judged without them.
+      const name = (parts[i] as string).replace(/[. ]+$/, '');
+      if (name.length > 12 || !/~\d/.test(name)) continue;
+      const dir = path.join(this.root, ...parts.slice(0, i));
+      try {
+        await fs.lstat(path.join(dir, parts[i] as string));
+      } catch (error) {
+        // Only "there is nothing of that name" means "not an alias". An entry that cannot be
+        // examined (no permission, I/O error) is not a pass.
+        if (isEnoent(error) || (error as NodeJS.ErrnoException).code === 'ENOTDIR') continue;
+        throw new VaultError('IO', 'Could not resolve path.');
+      }
+      const fold = (n: string) => n.normalize('NFC').toLowerCase();
+      let listed = false;
+      try {
+        const wanted = fold(parts[i] as string); // as typed: stricter than the stripped form
+        listed = (await this.listNames(dir)).some((n) => fold(n) === wanted);
+      } catch {
+        listed = false;
+      }
+      if (!listed) {
+        throw new VaultError('INVALID_PATH', 'Path leads to a location that is not accessible.');
+      }
+    }
+  }
+
+  /** The reserved folder under a name no spelling rule can know (a Windows short name seen from
+   *  a Linux process over that disk): the first folder of the real path is compared with
+   *  `_brainstem` by device + file number. Either one without an identity means no refusal, and
+   *  so does a root that has the reserved folder's own identity (see below), and
+   *  so does a file number of 0: some network and FUSE filesystems report 0 for everything, and
+   *  comparing those would refuse every folder. */
+  private async assertNotReservedByIdentity(resolved: string): Promise<void> {
+    const first = this.rel(resolved).split('/')[0] ?? '';
+    if (first === '') return;
+    const [candidate, reserved, rootId] = await Promise.all([
+      this.identityOf(path.join(this.root, first)),
+      this.identityOf(path.join(this.root, RESERVED_DIR)),
+      this.identityOf(this.root),
+    ]);
+    if (!candidate || !reserved || candidate.ino === 0n || reserved.ino === 0n) return;
+    // The vault root and its reserved folder cannot be one folder: when the disk says so, it does
+    // not tell folders apart (one number for all), and comparing would refuse the whole vault.
+    if (rootId && rootId.dev === reserved.dev && rootId.ino === reserved.ino) return;
+    if (candidate.dev === reserved.dev && candidate.ino === reserved.ino) {
+      throw new VaultError('INVALID_PATH', 'Path leads to a location that is not accessible.');
+    }
+  }
+
+  /** `mkdir -p`, with a failure reported by the vault-relative path only: the system's own
+   *  message names the vault's location on disk. */
+  private async mkdirOrIO(dirAbs: string): Promise<void> {
+    try {
+      await fs.mkdir(dirAbs, { recursive: true });
+    } catch {
+      throw new VaultError('IO', `Could not create folder ${this.rel(dirAbs)}.`);
     }
   }
 
@@ -602,7 +736,7 @@ export class LocalFSAdapter implements StorageAdapter {
     const abs = this.abs(p);
     await this.assertInsideRoot(abs);
     const dir = path.dirname(abs);
-    await fs.mkdir(dir, { recursive: true });
+    await this.mkdirOrIO(dir);
     const tmp = path.join(dir, `.${path.basename(abs)}.${randomBytes(6).toString('hex')}.tmp`);
     try {
       await fs.writeFile(tmp, bytes, { flag: 'wx' });
@@ -781,14 +915,23 @@ export class LocalFSAdapter implements StorageAdapter {
       try {
         dirents = await fs.readdir(this.abs(dir), { withFileTypes: true });
       } catch (error) {
-        if (!isEnoent(error)) throw error;
-        if (dir !== base) return;
-        throw new VaultError('NOT_FOUND', `${base || '/'} does not exist.`);
+        if (isEnoent(error)) {
+          if (dir !== base) return;
+          throw new VaultError('NOT_FOUND', `${base || '/'} does not exist.`);
+        }
+        // A folder replaced by a file between being listed and being read answers ENOTDIR: gone,
+        // like ENOENT, when it is below the base (on the base itself it stays an error below).
+        if (isEnotdir(error) && dir !== base) return;
+        // A folder below the one asked for that cannot be read contributes nothing (as ripgrep
+        // skips it); the folder asked for itself is one clear error. Never the raw Node error:
+        // it carries the vault's absolute location.
+        if (isUnreadableFolderError(error) && dir !== base) return;
+        throw new VaultError('IO', `Could not read folder ${dir || '/'}.`);
       }
       dirents.sort((a, b) => a.name.localeCompare(b.name, 'en'));
       for (const dirent of dirents) {
         if (dirent.name.startsWith('.')) continue;
-        if (dir === '' && dirent.name === RESERVED_DIR) continue;
+        if (dir === '' && isReservedName(dirent.name)) continue;
         const rel = dir === '' ? dirent.name : `${dir}/${dirent.name}`;
         const relToBase = base === '' ? rel : rel.slice(base.length + 1);
         const matches = matcher === null || matcher(relToBase);
@@ -833,7 +976,7 @@ export class LocalFSAdapter implements StorageAdapter {
       }
       assertExpectedHash(from, await this.hashOf(from), opts.expectedHash);
     }
-    await fs.mkdir(path.dirname(toAbs), { recursive: true });
+    await this.mkdirOrIO(path.dirname(toAbs));
     try {
       await renameWithRetry(fromAbs, toAbs);
     } catch {
@@ -877,8 +1020,8 @@ export class LocalFSAdapter implements StorageAdapter {
       });
     }
     const toAbs = this.abs(target);
-    await this.assertInsideRoot(toAbs);
-    await fs.mkdir(path.dirname(toAbs), { recursive: true });
+    await this.assertInsideRoot(toAbs, { allowTrash: true });
+    await this.mkdirOrIO(path.dirname(toAbs));
     try {
       await renameWithRetry(fromAbs, toAbs);
     } catch (error) {
@@ -943,9 +1086,10 @@ export class LocalFSAdapter implements StorageAdapter {
         if (error instanceof VaultError && error.code === 'INVALID_INPUT') {
           throw new VaultError(
             'INVALID_INPUT',
-            `${error.message} ripgrep is not installed, so only this reduced regex syntax is ` +
-              'available (literals, ., character classes, * + ? {m,n}, alternation, grouping); ' +
-              'install ripgrep for the full syntax.',
+            `${error.message} This server found no usable ripgrep at startup (brainstem_ping → ` +
+              'search says why), so only this reduced regex syntax is available (literals, ., ' +
+              'character classes, * + ? {m,n}, alternation, grouping); with ripgrep the full ' +
+              'syntax is available.',
           );
         }
         throw error;
@@ -963,7 +1107,26 @@ export class LocalFSAdapter implements StorageAdapter {
     // `_brainstem/state.json`, which is valid `.json`). So an explicit `paths` list is filtered
     // here, once, before either backend ever sees it — using exactly the predicate list()'s own
     // directory walk uses — rather than relying on ripgrep's globs or the extension check alone.
-    const paths = opts.paths?.filter((p) => !isReservedPath(p) && !hasDotSegment(p));
+    // The spelling filter is not enough: a link inside the vault can lead into the reserved or a
+    // hidden folder, and ripgrep opens a file argument even when it is a link. So each remaining
+    // path is also checked for where it really leads; one the check refuses is dropped.
+    const spelled = opts.paths?.filter((p) => !isPolicyForbidden(p));
+    const paths =
+      spelled === undefined
+        ? undefined
+        : (
+            await Promise.all(
+              spelled.map(async (p) => {
+                try {
+                  await this.assertInsideRoot(this.abs(p));
+                  return p;
+                } catch (e) {
+                  if (e instanceof VaultError) return null;
+                  throw e;
+                }
+              }),
+            )
+          ).filter((p): p is string => p !== null);
     if (paths?.length === 0) return [];
 
     // The ceiling is MAX_SEARCH_SCAN, not MAX_SEARCH_RESULTS: the tool layer's public `limit`
@@ -982,6 +1145,19 @@ export class LocalFSAdapter implements StorageAdapter {
     await this.assertNoCaseNearMiss(prefix, `${prefix || '/'} does not exist.`);
     if (!st.isDirectory())
       throw new VaultError('INVALID_INPUT', `${prefix} is a file, not a folder.`);
+
+    // One probe for both engines: a search root that cannot be opened is one clear error, not an
+    // empty result (ripgrep) or a raw Node error with the vault's location in it (builtin). Not
+    // when the files to search are named: nothing is listed then, and a folder that can be
+    // entered but not listed must not fail a search of files that can be read.
+    if (paths === undefined) {
+      try {
+        await (await fs.opendir(prefixAbs)).close();
+      } catch (error) {
+        if (!isEnoent(error)) throw new VaultError('IO', `Could not read folder ${prefix || '/'}.`);
+        throw new VaultError('NOT_FOUND', `${prefix || '/'} does not exist.`);
+      }
+    }
 
     const matches = this.rg
       ? await this.searchRipgrep(query, prefix, limit, caseSensitive, regex, paths)
@@ -1043,9 +1219,14 @@ export class LocalFSAdapter implements StorageAdapter {
     caseSensitive: boolean,
     regex: boolean,
     paths?: string[],
+    // Only the one retry below turns this off: ripgrep refuses a pattern that names `\r` under it.
+    crlf = regex,
   ): Promise<Match[]> {
     if (!this.rg) return [];
     const args = [
+      // First, always: a user's ripgrep config file (RIPGREP_CONFIG_PATH) must not widen the
+      // search past the vault (--follow) or switch on the backtracking engine (--pcre2).
+      '--no-config',
       '--json',
       '--no-messages',
       '--no-ignore',
@@ -1056,6 +1237,9 @@ export class LocalFSAdapter implements StorageAdapter {
       // applies; --pcre2 is never enabled (Global Constraint — no backtracking engine on
       // user-supplied patterns). Literal mode is byte-for-byte the existing behaviour.
       ...(regex ? [] : ['--fixed-strings']),
+      // Regex mode only: treat \r\n as the line end, so `$` (and `^`) work on a note with Windows
+      // line ends instead of silently never matching. Not for a literal search: nothing to anchor.
+      ...(crlf ? ['--crlf'] : []),
       // Per-extension include globs only make sense while ripgrep is walking a directory itself.
       // An explicit `paths` list is already the exact candidate set (drawn from the index), so
       // the includes are dropped for it.
@@ -1066,22 +1250,22 @@ export class LocalFSAdapter implements StorageAdapter {
       // extension includes above — otherwise an unanchored include like `*.md` would re-include
       // everything under an excluded directory that happens to have an allowed extension.
       // NOTE: these globs only take effect when ripgrep is walking `prefix` itself
-      // (paths === undefined) — ripgrep does NOT apply --glob filters to files named explicitly
-      // on the command line, so when `paths` is given, these three are a no-op for it. The real
-      // guarantee that no dot-path or `_brainstem` entry is ever searched via `paths` comes from
-      // the pre-filter in search() above (isReservedPath/hasDotSegment), not from these globs.
-      // They're left in either way since they're harmless (and still needed for the
-      // paths === undefined, directory-walk case).
+      // (paths === undefined): ripgrep does NOT apply --glob filters to files named explicitly on
+      // the command line. When `paths` is given, nothing that is dot-hidden, reserved or leads
+      // there is searched because of the filter and the resolved-location check in search()
+      // above, not because of the globs below (the dot-file and dot-folder globs and the reserved
+      // `--iglob`); they stay for the directory-walk case.
       '--glob',
       '!.*',
       '--glob',
       '!**/.*/**',
       // A leading '/' anchors this glob to `cwd` (set below to the vault root) rather than to
       // wherever the server process happens to be running, and rather than matching the
-      // `_brainstem` basename at any depth — so a legitimate nested look-alike such as
-      // `notes/_brainstem/x.md` is still searchable. (Only matters for the directory-walk case —
-      // see the NOTE above for the `paths` case.)
-      '--glob',
+      // `_brainstem` basename at any depth, so a legitimate nested look-alike such as
+      // `notes/_brainstem/x.md` is still searchable. `--iglob` (not `--glob`) so a folder named
+      // `_Brainstem` on a disk that folds letter case is excluded too; the glob folds ASCII
+      // only, so the result handler below also drops anything isPolicyForbidden (the backstop).
+      '--iglob',
       `!/${RESERVED_DIR}/**`,
       ...(regex ? ['-e', query] : []),
       '--',
@@ -1096,7 +1280,11 @@ export class LocalFSAdapter implements StorageAdapter {
     const rg = this.rg;
     const out: Match[] = [];
     return await new Promise<Match[]>((resolve, reject) => {
-      const child = spawn(rg, args, { cwd: this.root, stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn(rg, args, {
+        cwd: this.root,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
       let killedForLimit = false;
       let settled = false;
       const finish = (fn: () => void): void => {
@@ -1104,7 +1292,14 @@ export class LocalFSAdapter implements StorageAdapter {
         settled = true;
         fn();
       };
-      child.stderr?.resume(); // drain, never surfaced (may contain vault paths)
+      // Drained; only ripgrep's own pattern-parse explanation is ever read from it (bounded), never
+      // surfaced as is: other stderr text may contain vault paths.
+      let stderrText = '';
+      child.stderr?.setEncoding('utf8');
+      child.stderr?.on('data', (chunk: string) => {
+        if (stderrText.length < 4096) stderrText += chunk;
+      });
+      let sawSummary = false;
       const rl = readline.createInterface({ input: child.stdout });
       rl.on('line', (line) => {
         if (killedForLimit || line === '') return;
@@ -1117,10 +1312,13 @@ export class LocalFSAdapter implements StorageAdapter {
         } catch {
           return;
         }
+        if (event.type === 'summary') sawSummary = true;
         if (event.type !== 'match' || !event.data?.path?.text) return;
         const text = (event.data.lines?.text ?? '').replace(/\r?\n$/, '');
+        const matchPath = this.rel(event.data.path.text);
+        if (isPolicyForbidden(matchPath)) return;
         out.push({
-          path: this.rel(event.data.path.text),
+          path: matchPath,
           line: event.data.line_number ?? 0,
           text: clampMatchText(text),
         });
@@ -1135,8 +1333,48 @@ export class LocalFSAdapter implements StorageAdapter {
       });
       child.on('close', (exitCode) => {
         finish(() => {
-          if (killedForLimit || exitCode === 0 || exitCode === 1) {
-            resolve(out); // exit 1 == ripgrep found no matches
+          // exit 1 == ripgrep found no matches. Exit 2 WITH a summary record means it ran to the
+          // end but could not read some file (an offline cloud placeholder, a locked file): the
+          // builtin engine skips such a file, so the matches found stand.
+          if (
+            killedForLimit ||
+            exitCode === 0 ||
+            exitCode === 1 ||
+            (exitCode === 2 && sawSummary)
+          ) {
+            resolve(out);
+          } else if (
+            exitCode === 2 &&
+            crlf &&
+            stderrText.includes('the literal "\\r" is not allowed in a regex')
+          ) {
+            // `--crlf` made ripgrep refuse a pattern that names a carriage return (`end\r?$`,
+            // `[\r]`). Searched once more without it, such a pattern behaves as it did before
+            // `--crlf` was added; same arguments otherwise, so the same limit and exclusions.
+            resolve(this.searchRipgrep(query, prefix, limit, caseSensitive, regex, paths, false));
+          } else if (exitCode === 2 && regex && /^rg: regex parse error:/m.test(stderrText)) {
+            // Same class of error the builtin engine raises, so a caller can correct the pattern.
+            const reason = /^error: (.+)$/m.exec(stderrText)?.[1]?.trim();
+            reject(
+              new VaultError(
+                'INVALID_INPUT',
+                `Invalid regular expression${reason ? `: ${reason}` : ''}.`,
+              ),
+            );
+          } else if (
+            exitCode === 2 &&
+            regex &&
+            /^rg: the literal "[^"\n]+" is not allowed in a regex$/m.test(stderrText)
+          ) {
+            const literal = /^rg: the literal "([^"\n]+)" is not allowed in a regex$/m.exec(
+              stderrText,
+            )?.[1];
+            reject(
+              new VaultError(
+                'INVALID_INPUT',
+                `Invalid regular expression: the literal "${literal}" is not allowed in a regex.`,
+              ),
+            );
           } else {
             reject(new VaultError('IO', 'Search failed.'));
           }
@@ -1150,6 +1388,10 @@ export class LocalFSAdapter implements StorageAdapter {
   watch(onChange: (event: ChangeEvent) => void, onError?: (error: unknown) => void): Unsubscribe {
     const watcher = chokidarWatch(this.root, {
       ignoreInitial: true,
+      // Links are kept out of the watch today only because the `ignored` callback below drops
+      // anything that is not a plain file or a folder; this states it outright, so a link that
+      // leads into the reserved or a hidden folder is never walked.
+      followSymlinks: false,
       ignored: (absPath: string, stats?: Stats) => {
         if (absPath === this.root) return false;
         if (path.basename(absPath).startsWith('.')) return true;
@@ -1159,7 +1401,7 @@ export class LocalFSAdapter implements StorageAdapter {
         // named like a note was never a note: no listing shows it). Measured: a FIFO in the vault
         // froze the whole suite on macOS, three runs in a row, while Linux never noticed.
         if (stats !== undefined && !stats.isFile() && !stats.isDirectory()) return true;
-        return path.relative(this.root, absPath).split(path.sep)[0] === RESERVED_DIR;
+        return isReservedName(path.relative(this.root, absPath).split(path.sep)[0] as string);
       },
       awaitWriteFinish: false,
       ...(this.watchPollMs

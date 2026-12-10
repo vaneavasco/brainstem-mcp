@@ -456,7 +456,11 @@ export class FrontmatterIndex {
       // ever shows those, only a watcher event can bring one here): not a note, so not counted.
       if (
         error instanceof VaultError &&
-        (error.code === 'NOT_FOUND' || error.code === 'INVALID_INPUT')
+        (error.code === 'NOT_FOUND' ||
+          error.code === 'INVALID_INPUT' ||
+          // the adapter refuses where the path now leads (a folder swapped for a link into the
+          // reserved or a hidden folder): not a note of this vault any more
+          error.code === 'INVALID_PATH')
       ) {
         this.remove(path);
         return;
@@ -549,7 +553,9 @@ export class FrontmatterIndex {
     for (const p of [...this.assetPaths]) {
       if (seenAssets.has(p)) continue;
       const gone = adapter.exists
-        ? !(await adapter.exists(p).catch(() => true))
+        ? !(await adapter
+            .exists(p)
+            .catch((e) => !(e instanceof VaultError && e.code === 'INVALID_PATH')))
         : (await adapter.hashOf(p).catch(() => undefined)) === null;
       if (gone) {
         this.removeAsset(p);
@@ -568,10 +574,25 @@ export class FrontmatterIndex {
    *  callers/tests that don't care about it are unaffected. */
   attach(adapter: StorageAdapter, onError?: (error: unknown) => void): Unsubscribe {
     if (!adapter.capabilities().watch || !adapter.watch) return () => {};
+    // Asset events are applied one after another, in arrival order: the existence check of a
+    // create must not finish after a later delete of the same path and re-add it, and a burst of
+    // events must not start an unbounded number of concurrent checks.
+    let assetChain: Promise<void> = Promise.resolve();
     return adapter.watch((event) => {
       if (!isMarkdownPath(event.path)) {
-        if (event.type === 'delete') this.removeAsset(event.path);
-        else this.addAsset(event.path);
+        const path = event.path;
+        assetChain = assetChain.then(async () => {
+          if (event.type === 'delete') this.removeAsset(path);
+          else if (adapter.exists) {
+            // an asset event for a path the adapter refuses (a link into a protected folder) or
+            // cannot confirm adds nothing
+            try {
+              if (await adapter.exists(path)) this.addAsset(path);
+            } catch {
+              /* nothing to add */
+            }
+          } else this.addAsset(path);
+        });
         return;
       }
       if (event.type === 'delete') {

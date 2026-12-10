@@ -14,7 +14,7 @@ import {
   serializeCanvas,
   updateNode,
 } from '../vault/canvas.ts';
-import { OVERWRITE, READ_ONLY } from './annotations.ts';
+import { APPEND_ONLY, OVERWRITE, READ_ONLY } from './annotations.ts';
 import { ExpectedHashArg } from './args.ts';
 import { applyNote, locked, type ToolContext } from './register.ts';
 import { guarded, okJson } from './results.ts';
@@ -77,7 +77,7 @@ export function registerCanvasTools(server: McpServer, tc: ToolContext): void {
         node: z.record(z.string(), z.unknown()),
         hash: z.string(),
       }),
-      annotations: OVERWRITE,
+      annotations: APPEND_ONLY,
     },
     ({ path, node, expectedHash }) =>
       guarded(tc.log, async () => {
@@ -112,7 +112,7 @@ export function registerCanvasTools(server: McpServer, tc: ToolContext): void {
         edge: z.record(z.string(), z.unknown()),
         hash: z.string(),
       }),
-      annotations: OVERWRITE,
+      annotations: APPEND_ONLY,
     },
     ({ path, edge, expectedHash }) =>
       guarded(tc.log, async () => {

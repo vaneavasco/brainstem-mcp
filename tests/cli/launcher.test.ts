@@ -104,20 +104,34 @@ describe.skipIf(process.platform === 'win32')('./brainstem launcher (bash)', () 
     expect(code).toBe(1);
     expect(stderr).toContain('Node.js 24 is required');
   });
+
+  it('finds its own folder when started by a bare file name', async () => {
+    const { code, stderr } = await run('bash', ['brainstem', '--version'], {
+      cwd: repoRoot,
+      env: { ...process.env, BRAINSTEM_SKIP_INSTALL: '1' },
+    });
+    expect(code, stderr).toBe(0);
+  }, 30_000);
+
+  it('finds its own folder when started from another working directory', async () => {
+    const { code, stderr } = await run('bash', [path.join(repoRoot, 'brainstem'), '--version'], {
+      cwd: os.tmpdir(),
+      env: { ...process.env, BRAINSTEM_SKIP_INSTALL: '1' },
+    });
+    expect(code, stderr).toBe(0);
+  }, 30_000);
 });
 
 describe.skipIf(process.platform === 'win32')(
   'commands that need only Node skip the Docker check',
   () => {
-    /** A PATH containing symlinks to `node` and the handful of coreutils the launcher's own
-     *  prelude needs (`dirname`, for `SCRIPT_DIR`) but nothing else — in particular no `docker` —
+    /** A PATH containing symlinks to `node` and nothing else (the launcher's own
+     *  prelude uses only bash builtins before the Node check) — in particular no `docker` —
      *  without touching the real PATH or requiring Docker to actually be absent on this machine. */
     function nodeOnlyPath(): string {
       const dir = mkdtempSync(path.join(os.tmpdir(), 'brainstem-node-only-'));
-      for (const bin of ['node', 'dirname']) {
-        const real = execFileSync('which', [bin]).toString().trim();
-        symlinkSync(real, path.join(dir, bin));
-      }
+      const real = execFileSync('which', ['node']).toString().trim();
+      symlinkSync(real, path.join(dir, 'node'));
       return dir;
     }
 

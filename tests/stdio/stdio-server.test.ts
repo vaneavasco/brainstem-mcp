@@ -1,4 +1,4 @@
-import { type ChildProcessWithoutNullStreams, execFileSync, spawn } from 'node:child_process';
+import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,19 +6,12 @@ import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { afterEach, describe, expect, it } from 'vitest';
+import { RIPGREP_VERSION } from '../../scripts/ripgrep-vendor.ts';
 import { SERVER_INFO } from '../../src/version.ts';
+import { STDIO_RIPGREP } from '../helpers/ripgrep.ts';
 import { testMachineHomeEnv } from '../helpers/state-home.ts';
 import { STDIO_ENTRY as STDIO_MAIN } from '../helpers/stdio-entry.ts';
 import { startHarness } from '../tools/harness.ts';
-
-function hasRipgrep(): boolean {
-  try {
-    execFileSync('rg', ['--version'], { stdio: 'ignore' });
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 interface StdioSession {
   client: Client;
@@ -189,7 +182,7 @@ describe('the stdio entrypoint (src/stdio-main.ts)', () => {
     cleanups.push(() => stdio.close());
     const ping = await stdio.client.callTool({ name: 'brainstem_ping', arguments: {} });
     const engine = (structured(ping).search as { regexEngine: string }).regexEngine;
-    expect(engine).toBe(hasRipgrep() ? 'ripgrep' : 'builtin');
+    expect(engine).toBe(STDIO_RIPGREP.location ? 'ripgrep' : 'builtin');
     const instructions = stdio.client.getInstructions() ?? '';
     if (engine === 'builtin') {
       expect(instructions).toContain('ripgrep is not installed');
@@ -473,6 +466,25 @@ describe('stdio lifecycle (real child process)', () => {
     }
   });
 
+  it('a vault folder inside a folder named _brainstem, in any letter case, is refused', async () => {
+    const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-stdio-reserved-'));
+    const inside = path.join(parent, '_Brainstem', 'vault');
+    await fs.mkdir(inside, { recursive: true });
+    try {
+      const child = spawnRaw(['--vault', inside]);
+      const out = collect(child.stdout);
+      const err = collect(child.stderr);
+      const code = await new Promise<number | null>((resolve) =>
+        child.on('exit', (c) => resolve(c)),
+      );
+      expect(code).toBe(1);
+      expect(out.text()).toBe('');
+      expect(err.text()).toContain('inside a _brainstem folder');
+    } finally {
+      await fs.rm(parent, { recursive: true, force: true });
+    }
+  });
+
   it('refuses a relative path, the filesystem root and the home directory as a vault', async () => {
     for (const bad of ['relative/vault', path.parse(os.tmpdir()).root, os.homedir()]) {
       const child = spawn(process.execPath, [STDIO_MAIN, '--vault', bad], {
@@ -647,4 +659,34 @@ describe('a boot that does not make the client wait (deferIndex end to end)', ()
       await session.close();
     }
   });
+
+  it('brainstem_ping.search.ripgrep matches what this entry can find', async () => {
+    const stdio = await startStdioSession();
+    cleanups.push(() => stdio.close());
+    const ping = await stdio.client.callTool({ name: 'brainstem_ping', arguments: {} });
+    const search = structured(ping).search as { ripgrep?: { source: string } };
+    expect(search.ripgrep?.source ?? null).toBe(STDIO_RIPGREP.location?.source ?? null);
+  });
+
+  it.runIf(process.env.BRAINSTEM_EXPECT_BUNDLED_RIPGREP === '1')(
+    'the entry under test runs its own bundled ripgrep',
+    async () => {
+      const stdio = await startStdioSession();
+      cleanups.push(() => stdio.close());
+      const written = await stdio.client.callTool({
+        name: 'vault_write',
+        arguments: { path: 'anchored.md', content: 'abc-anchor\n' },
+      });
+      expect(written.isError).toBeFalsy();
+      const ping = await stdio.client.callTool({ name: 'brainstem_ping', arguments: {} });
+      const search = structured(ping).search as Record<string, unknown>;
+      expect(search.ripgrep).toEqual({ source: 'bundled', version: RIPGREP_VERSION });
+      expect(search.bundledRipgrepError).toBeUndefined();
+      const found = await stdio.client.callTool({
+        name: 'vault_search',
+        arguments: { query: '^abc-anchor', regex: true },
+      });
+      expect(structured(found).total).toBe(1);
+    },
+  );
 });

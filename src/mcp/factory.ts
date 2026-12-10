@@ -5,6 +5,8 @@ import {
 } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import type { Logger } from '../logger.ts';
+import { MAX_TOOL_INPUT_ELEMENTS } from '../storage/limits.ts';
+import type { RipgrepProbe } from '../storage/ripgrep-locate.ts';
 import { registerVaultTools, tracked } from '../tools/register.ts';
 import { DEFAULT_INSTRUCTIONS } from '../vault/instructions.ts';
 import type { RuntimeResolver } from '../vault/runtime.ts';
@@ -31,6 +33,9 @@ export interface FactoryDeps {
    *  local-peers.ts`), at call time — stdio only; the HTTP server never sets this, so
    *  `brainstem_ping`'s `localPeers` field is absent there. */
   localPeers?: () => Promise<number>;
+  /** What the entry point's one-time ripgrep probe found (`locateRipgrep`): reported in
+   *  `brainstem_ping`'s `search`. Absent when the caller did not probe (tests, tools). */
+  ripgrep?: RipgrepProbe;
 }
 
 const READ_ONLY_INSTRUCTIONS_SENTENCE =
@@ -87,10 +92,16 @@ const PingOutput = z.looseObject({
   localPeers: z.number().optional(),
   search: z.looseObject({
     /** Which engine `vault_search({ regex: true })` runs on: ripgrep (full syntax, faster) when
-     *  `rg` was found on PATH at boot, otherwise the builtin linear-time engine (a reduced
-     *  syntax — see `src/vault/safe-regex.ts`). Detected once, at adapter creation; installing or
-     *  removing ripgrep takes effect on the next boot, not the next call. */
+     *  a runnable ripgrep was found at boot (bundled, or on PATH), otherwise the builtin
+     *  linear-time engine (a reduced syntax — see `src/vault/safe-regex.ts`). Located once, at
+     *  boot; installing or removing ripgrep takes effect on the next boot, not the next call. */
     regexEngine: z.enum(['ripgrep', 'builtin']),
+    /** Which ripgrep runs the search, when the entry point found one: bundled with the install,
+     *  or the one on PATH. */
+    ripgrep: z.looseObject({ source: z.enum(['bundled', 'path']), version: z.string() }).optional(),
+    /** Why a ripgrep bundled with the install could not be run (the engine then fell back to
+     *  PATH, or to the builtin). A short code or reason, never a path. */
+    bundledRipgrepError: z.string().optional(),
   }),
 });
 
@@ -107,6 +118,7 @@ export async function createVaultServer(
   const runtime = await deps.resolveRuntime(ctx);
   const server = new McpServer(SERVER_INFO, {
     instructions,
+    maxToolInputElements: MAX_TOOL_INPUT_ELEMENTS,
     // Built per request, this server has no channel to push `notifications/tools/list_changed`
     // (or .../prompts/list_changed) on, so it must not promise to: a client that believes the
     // promise never asks again.
@@ -161,6 +173,17 @@ export async function createVaultServer(
           ...(deps.localPeers ? { localPeers: await deps.localPeers() } : {}),
           search: {
             regexEngine: runtime.adapter.capabilities().nativeSearch ? 'ripgrep' : 'builtin',
+            ...(deps.ripgrep?.location
+              ? {
+                  ripgrep: {
+                    source: deps.ripgrep.location.source,
+                    version: deps.ripgrep.location.version,
+                  },
+                }
+              : {}),
+            ...(deps.ripgrep?.bundledError
+              ? { bundledRipgrepError: deps.ripgrep.bundledError }
+              : {}),
           },
         };
         return { content: [{ type: 'text', text: JSON.stringify(out) }], structuredContent: out };

@@ -1,10 +1,11 @@
 import { promises as fs, constants as fsConstants } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { serveStdio } from '@modelcontextprotocol/server/stdio';
+import { PassThrough } from 'node:stream';
+import { StdioServerTransport, serveStdio } from '@modelcontextprotocol/server/stdio';
 import { type VaultPathContext, validateVaultPath } from './cli/vault-path.ts';
 import { ConfigError, loadVaultConfig } from './config.ts';
+import { isMainModule } from './is-main.ts';
 import { createLogger, type Logger } from './logger.ts';
 import { createVaultServer } from './mcp/factory.ts';
 import {
@@ -21,6 +22,12 @@ import {
   realpathOrClosestAncestor,
   resolveLocalStateDir,
 } from './storage/local-state.ts';
+import { isReservedName } from './storage/path-policy.ts';
+import {
+  bundledRipgrepWarning,
+  locateRipgrep,
+  pathRipgrepWarning,
+} from './storage/ripgrep-locate.ts';
 import { scanLeftoverJournals } from './storage/transaction.ts';
 import {
   createInstructionsProvider,
@@ -209,7 +216,7 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
       : verdict.error;
     return fail(`Unusable vault folder: ${error}`);
   }
-  if (vaultConfig.vaultPath.split(/[\\/]/).includes('_brainstem')) {
+  if (vaultConfig.vaultPath.split(/[\\/]/).some(isReservedName)) {
     return fail(`Unusable vault folder: "${vaultConfig.vaultPath}" is inside a _brainstem folder`);
   }
 
@@ -306,10 +313,19 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
     }
   }
 
+  // Once, at boot: a ripgrep shipped next to this entry (the Claude Desktop bundle) first, then
+  // PATH.
+  const probeStarted = Date.now();
+  const ripgrep = await locateRipgrep({
+    vendorDir: path.join(import.meta.dirname, '..', 'vendor', 'ripgrep'),
+  });
+  const ripgrepMs = Date.now() - probeStarted;
+
   let runtime: VaultRuntime;
   try {
     runtime = await createLocalRuntime({
       vaultPath: vaultConfig.vaultPath,
+      ripgrepPath: ripgrep.location?.path ?? null,
       settings: vaultConfig.vaultSettings,
       watchPollMs: vaultConfig.watchPollMs,
       stateDir,
@@ -334,16 +350,29 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
     return fail(error instanceof Error ? error.message : String(error));
   }
 
-  // Detected once at adapter creation (src/storage/local-fs.ts's detectRipgrep); ripgrep is
+  // Located once at boot (src/storage/ripgrep-locate.ts) and handed to the adapter; ripgrep is
   // recommended, not required — regex search still works either way (see safe-regex.ts) — so
   // this is one info line, not a warning, said exactly once regardless of how many connections
   // follow. The same fact reaches the model itself via ripgrepAbsentInstructionsNote below and
   // `brainstem_ping`'s `search.regexEngine`.
   const nativeSearch = runtime.adapter.capabilities().nativeSearch;
-  if (!nativeSearch) {
+  if (ripgrep.bundledError) {
+    logger.warn(
+      { reason: ripgrep.bundledError, ms: ripgrepMs },
+      bundledRipgrepWarning(ripgrep.bundledError),
+    );
+  }
+  if (ripgrep.pathError) {
+    logger.warn({ reason: ripgrep.pathError }, pathRipgrepWarning());
+  }
+  if (ripgrep.location) {
     logger.info(
-      'ripgrep not found on PATH: regex search uses the built-in engine (a subset of the ' +
-        'syntax); installing ripgrep is recommended',
+      { source: ripgrep.location.source, version: ripgrep.location.version, ms: ripgrepMs },
+      'ripgrep ready',
+    );
+  } else if (!nativeSearch) {
+    logger.info(
+      'ripgrep not available: regex search uses the built-in engine (a subset of the syntax)',
     );
   }
 
@@ -413,6 +442,13 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
 
   // Declared before the server so the transport's own error report can end the process too.
   let onTransportError: (error: Error) => void = () => {};
+  // Since the SDK's 2.1 the stdio transport closes itself the moment its input ends and aborts
+  // the calls still running (a client was expected to keep stdin open until it had read its
+  // answers). This server answers them first (`shutdown` below), so the transport reads from a
+  // pass-through that is never ended: the end of the real stdin is seen by `shutdown`, which
+  // closes the transport once the calls have finished and been written out.
+  const transportInput = new PassThrough();
+  process.stdin.pipe(transportInput, { end: false });
   const handle = serveStdio(
     (ctx) =>
       createVaultServer(ctx, {
@@ -421,9 +457,13 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
         instructions: () => instructions.get().then((text) => `${text}${regexNote}`),
         readOnly: vaultConfig.readOnly,
         configWarnings: vaultConfig.warnings,
+        ripgrep,
         localPeers: () => listOtherLivePeers(stateDir, process.pid).then((peers) => peers.length),
       }),
-    { onerror: (error) => onTransportError(error) },
+    {
+      onerror: (error) => onTransportError(error),
+      transport: new StdioServerTransport(transportInput, process.stdout),
+    },
   );
 
   // 'transport-error', 'stdin-close' and 'stdout-error' are exactly the signs (see onTransportError
@@ -490,6 +530,11 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
     }
   };
   process.stdin.on('close', () => shutdown('stdin-close'));
+  // `pipe` does not forward errors, and the transport listens on the pass-through, not on stdin:
+  // a read error (ECONNRESET is how a Windows pipe reports a gone client) must take the same
+  // route it took when the transport listened on stdin itself. Not forwarded into the
+  // pass-through: destroying that would close the transport and abort the calls still running.
+  process.stdin.on('error', (error) => onTransportError(error));
   // The log goes to stderr. A client that closes that pipe too must not turn a clean stop into an
   // uncaught EPIPE (exit code 1, nothing closed): the log line is lost, the stop goes on.
   process.stderr.on('error', () => shutdown('stderr-error'));
@@ -504,8 +549,7 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
   );
 }
 
-const isMain =
-  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+const isMain = isMainModule(import.meta.url);
 
 if (isMain) {
   let vaultOverride: string | undefined;

@@ -6,6 +6,104 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-12-10
+
+### Security
+
+- The reserved folder and hidden folders could be reached through a path that was not spelled
+  that way: on Windows by the folder's 8.3 short name, which any tool call could type (confirmed
+  on a Windows machine: read, list, search, and a file created inside `_brainstem/`); on any
+  system through a link inside the vault that points there; and an on-disk folder named
+  `_brainstem` in another letter case was treated as an ordinary folder. All three are now
+  refused: the name is reserved in every spelling, and every path operation checks where the
+  whole path really leads, including the part that does not exist yet; a link that leads to the
+  vault root itself is refused too, and the reserved folder is also recognised by its identity
+  (device and file number) on disks that do not report real names (confirmed on an NTFS disk mounted on Linux; Docker Desktop on Windows itself was not run). A name that opens an entry but is not in its folder's listing (a Windows short name, the `NAME~1` shape) is refused, for folders and files, on any disk, typed or reached through a link; it was run on a real NTFS disk mounted on Linux, and the Windows cases are in the CI suite. Affects every earlier version. Behaviour that changes: on Windows a path typed by a short name is refused even when it names an ordinary folder or file; a top-level folder named
+  like `_brainstem` in any letter case is invisible to the tools; a link inside the vault that
+  leads into a hidden folder no longer works through the tools (a link to an ordinary folder works
+  as before).
+- Runtime dependencies moved past their published advisories (`npm audit --omit=dev
+  --audit-level=moderate` is clean again):
+  - `@modelcontextprotocol/server` and `/core` 2.0.0 to 2.4.0 (GHSA-jm63-cq47-j5jp,
+    GHSA-46jr-4wx8-v453, GHSA-rvq5-wwqv-78pq, GHSA-f897-62hf-6gxq), `/node` 2.0.0 to 2.1.2
+    (GHSA-f897-62hf-6gxq), `/express` 2.0.0 to 2.0.2 (GHSA-rvq5-wwqv-78pq), and `/client`
+    (development only) 2.0.0 to 2.4.0.
+  - `body-parser` 2.3.0 to 2.4.0 (GHSA-27r3-jxmh-p828), `proxy-addr` 2.0.7 to 2.0.8
+    (GHSA-jqcg-44mw-7w3h), `qs` 6.16.0 to 6.17.1 (GHSA-6pq8-jhm2-2vcw), `zod` 4.4.3 to 4.6.7
+    (GHSA-mrhx-c7xc-m3w5; the minimum is now `^4.6.6`).
+  - `hono` 4.13.5 to 4.13.24 (GHSA-hxh3-vqpv-xpqv, GHSA-5r4p-p66f-jhc7, GHSA-4m76-xfj5-7975,
+    GHSA-h7mg-cq63-vhpq, GHSA-46wx-v44x-9hh2, GHSA-4h7h-rv7c-7m2v, GHSA-3gg2-335m-rxc6) and
+    `@hono/node-server` 1.19.17 to 2.1.11 (GHSA-rmxm-3fg6-px4f, GHSA-jpvv-r467-5p4w).
+- A tool call whose arguments hold more than 10,000 array elements and object members in total
+  (nested values included: an array inside a frontmatter value counts element by element) is
+  refused before its schema is checked (the SDK's `maxToolInputElements`, GHSA-46jr-4wx8-v453),
+  so a small body of a million tiny elements can no longer make validation work through all of
+  them. The largest real inputs (20 paths, 20 operations, 20 notes) hold a few hundred at most; the one
+  legitimate input the bound does refuse is a single frontmatter value that is a list of more
+  than about ten thousand items.
+- The stdio server still answers the calls already running when its input ends: the newer SDK's
+  stdio transport would have dropped them, so the server now feeds it through a pass-through, and
+  a read error on stdin ends the server in order as before.
+
+### Added
+
+- **The Claude Desktop bundle carries `THIRD-PARTY-LICENSES.txt`**, generated when it is packed
+  from the npm packages the build inlined, including those the MCP SDK ships pre-bundled inside
+  its own files (their licence texts and licences), plus ripgrep's
+  section with the PCRE2 10.45 licence text; the pack check requires it.
+- **The Claude Desktop bundle carries ripgrep 16.0.0** (unmodified official release assets for
+  Windows x64, macOS Apple silicon and Intel, Linux x64; licence files and a `NOTICE.md` packed
+  with them), so `vault_search` has the full regex syntax and answers in tens of milliseconds
+  with nothing to install. On a 37,707-note vault (2026-12-09, p50): literal search with hits
+  919-984 ms to 11-13 ms, a search matching nothing 4,703 ms to 60 ms. The packed bundle grows
+  from about 0.43 MB to about 7.8 MB. The server looks for ripgrep once at start: bundled, then
+  `rg` on `PATH`, then the builtin engine; the candidates must answer `--version` within one
+  deadline of 10 seconds for the whole check, and after a timeout `PATH` is not tried.
+  CI runs each binary where a runner exists; the Intel macOS one is run once through Rosetta on
+  the Apple silicon runner, which is not Intel hardware.
+- `brainstem_ping` gains `search.ripgrep` (`source`: `bundled` or `path`, and `version`) when
+  ripgrep is in use, and `search.bundledRipgrepError` (a short code, never a path) when a bundled
+  binary exists for the platform but could not be run.
+- `npm run vendor:ripgrep` (`-- --host` for this machine only) fetches the pinned release into the
+  gitignored `vendor/ripgrep/`, checking each archive's SHA-256 before unpacking; a checkout that
+  has run it reports `search.ripgrep.source: "bundled"` too. `npm run test:ripgrep` runs the
+  ripgrep-relevant tests.
+
+### Fixed
+
+- The server (and the CLI and the build scripts) started through a path that contains a symlinked
+  folder did nothing and said nothing; it now starts.
+- ripgrep is now spawned by absolute path, never by a bare command name (on Windows a bare name is
+  looked up in the child's working directory, the vault, before `PATH`).
+- No console window flashes on Windows when ripgrep runs (`windowsHide`).
+- `./brainstem` finds its own folder without the external `dirname`, so a missing Node.js is still reported when `PATH` holds neither (bash 5.3 stopped the launcher on its first line instead).
+- The ripgrep check at start has one deadline of 10 seconds for the whole of it, not 10 seconds per candidate: a bundled binary that hangs can no longer hold the server's start for 20 seconds or more, and a candidate that ignores the first stop signal is abandoned instead of waited for.
+- ripgrep is always started with `--no-config`: a user's `RIPGREP_CONFIG_PATH` file (for example one with `--follow`, which reads through symlinks out of the vault, or `--pcre2`) can no longer change a search.
+- A file ripgrep cannot read (a cloud-sync placeholder that is offline, a file another program holds locked) no longer fails the whole search: the other matches are returned, as the builtin engine does.
+- A malformed regular expression is reported as `INVALID_INPUT` with ripgrep's own explanation, as the builtin engine does, instead of `Search failed.`; the builtin engine's message no longer tells extension users to install ripgrep.
+- On Windows a `PATH` entry without a drive (`\tools`) is no longer searched for ripgrep: only a drive letter or a UNC root qualifies.
+- The bundle is assembled from the pinned ripgrep files only, and a packed bundle without the three licence files is refused.
+- A folder that cannot be read no longer fails or empties a search or a listing: below the folder asked for it is skipped (ripgrep and the builtin engine alike; a listing still shows it as a folder), and when it is the folder asked for itself the error is `Could not read folder <path>.`, on both engines, without the vault's location on the disk.
+- With ripgrep, `$` and `^` in a regex search now match on notes with Windows (`\r\n`) line ends, and the returned line has no `\r`; before, `$` silently never matched there (a pattern that names `\r` itself, such as `end\r?$`, is searched as before). A pattern ripgrep refuses for a literal newline (`\n`) is reported as `INVALID_INPUT`, not `Search failed.`.
+- The start-up log is truthful about ripgrep: after a bundled binary times out it says the built-in engine is used (PATH is not tried), and an `rg` on `PATH` that exists but cannot be run is now logged once, as a warning with a short reason code.
+- `./brainstem doctor` looks for ripgrep the way the server does (the copy in `vendor/` first, then `PATH`) and says which it found.
+- `npm run vendor:ripgrep` restores a missing licence or NOTICE file on a re-run, even when the binary is already in place.
+- Four tools carried the wrong annotations. `vault_edit` (hints: not destructive, not idempotent) replaces and removes existing text, and `vault_transaction` (hints: destructive, idempotent) can append, move and delete: both are now destructive and not idempotent. `vault_canvas_add_node` and `vault_canvas_add_edge` (hints: destructive, idempotent) only add, and without an `id` every call adds another: both are now not destructive and not idempotent. A client that repeats idempotent calls after a dropped connection could have applied an append inside a transaction, or added a canvas node, twice.
+
+### Changed
+
+- The server's instructions now say, near the top, that `brainstem_guide` returns all of them (the owner's text included) when a client cuts long instructions short.
+- In the tool schemas a value that may be null is now written `"type": ["string", "null"]`
+  instead of `"anyOf": [{"type": "string"}, {"type": "null"}]` (same meaning), in four places:
+  `brainstem_ping` (`index.reconciledAt`), `vault_links` (`outgoing[].resolvedPath`),
+  `vault_move` (`hash`) and `vault_search_frontmatter` (`equals`, string, number or boolean).
+  Requests with a `2026-07-28` protocol version must now send the `MCP-Protocol-Version` header
+  (the SDK answers `400`/`-32020` otherwise); clients that follow the protocol already do.
+- CI runs the ripgrep suites and the packed bundle on Linux, macOS and Windows; the stdio suite is
+  run against the unpacked `.mcpb` on each, and the release attaches the bundle only after that
+  passes. The Docker image is unchanged.
+- CI jobs run with read-only repository permissions unless they publish; the Docker build context leaves out `vendor/`, `bundle/` and `release/`.
+
 ## [0.8.0] — 2026-09-22
 
 For colleagues who install the bundle on a folder and don't know Obsidian: a plain-words tour and
@@ -792,6 +890,7 @@ claude.ai web; see *Status* in `README.md` for what is not yet verified.
 - Docker Compose deployment (app + tunnel), CI with unit/integration suites
   and a Docker smoke test, `npm run mcp:call` headless client for developers.
 
+[0.9.0]: https://github.com/vaneavasco/brainstem-mcp/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/vaneavasco/brainstem-mcp/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/vaneavasco/brainstem-mcp/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/vaneavasco/brainstem-mcp/compare/v0.6.0...v0.7.0

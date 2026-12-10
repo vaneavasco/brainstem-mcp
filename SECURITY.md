@@ -32,8 +32,55 @@ Out of scope: vulnerabilities in Docker, cloudflared, Node.js or Claude itself
 (report those upstream), and attacks that require the owner secret or the
 host machine.
 
+## Bundled ripgrep
+
+The Claude Desktop bundle contains a third-party executable: ripgrep 16.0.0
+(`vendor/ripgrep/<platform>-<arch>/rg`, four platforms), used by `vault_search`.
+It is the unmodified official release asset from the `BurntSushi/ripgrep`
+GitHub releases (MIT or Unlicense; the licence files and a `NOTICE.md` travel
+in the bundle). The SHA-256 of each archive is pinned in
+`scripts/ripgrep-vendor.ts` and checked before anything is unpacked; the build
+fails if it differs. The binary runs as the user who runs Claude Desktop, with
+the vault folder as its working directory and only the vault folder as its
+search path, and is always started by absolute path and with `--no-config`, so a ripgrep
+config file of the user cannot widen the search or change its regex engine. A ripgrep release that fixes
+a security issue means a new brainstem-mcp release: the bundled copy does not
+update itself. The binaries statically include PCRE2; the server never enables it
+(it does not pass `-P`).
+
 ## Design notes for reviewers
 
 `README.md` → *Security model* summarises the guarantees; the binding design is
 `docs/superpowers/specs/2026-08-28-single-user-local-tunnel-design.md`, and the
 adversarial reviews that shaped the implementation are in `docs/reviews/`.
+
+The reserved folder `_brainstem/` and hidden (dot) folders are protected so that no spelling of a
+path and no link reaches them, within the limits listed under "Not covered" below. The name rule (`isReservedName`, `src/storage/path-policy.ts`)
+covers another letter case or Unicode form of the name. `assertInsideRoot`
+(`src/storage/local-fs.ts`), which every path operation passes (named search paths and
+`vault_transaction` included), resolves where the path really leads, the whole path and not only
+the part that exists yet, so a Windows short name (`_BRAIN~1`) or a link inside the vault that
+points there is refused; a link that leads to the vault root itself is refused as a path. The
+reserved folder is also recognised by identity (same device and file number), for disks that do not
+report real names; this was confirmed on an NTFS disk mounted on Linux (Docker Desktop on Windows
+itself was not run). A name that opens an entry but is not in its folder's listing (a Windows short
+name, the `NAME~1` shape) is refused, for folders and files, on any disk, whether it is typed or is
+the target of a link. The rule was run on a real NTFS disk mounted on Linux during the review
+(typed names and link targets); the Windows cases are in the CI suite. Listing, search, the index and the file
+watcher do not walk into links; a link named as the base folder or inside a named path is followed
+only when it leads to an ordinary place inside the vault (the watcher and
+the index's own events do not pass `assertInsideRoot`: the watcher's `ignored` rule and
+`followSymlinks: false` cover them, and the index asks the adapter before it adds anything).
+
+Not covered:
+
+- A short name set by hand that does not have the usual `NAME~1` shape (this needs prior access
+  to the disk).
+- A refused short name tells the caller that an entry with that name exists (`INVALID_PATH`
+  rather than `NOT_FOUND`).
+- A real name of the `NAME~1` shape inside a folder that can be entered but not listed is refused.
+- Hard links to a file inside `_brainstem/` or inside a hidden folder.
+- The window between the check and the write.
+
+Not run, which is a statement about testing and not a known hole: the HTTP server in Docker
+Desktop on Windows and on macOS.

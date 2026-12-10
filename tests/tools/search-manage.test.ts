@@ -1,17 +1,8 @@
-import { execFileSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { TEST_RIPGREP } from '../helpers/ripgrep.ts';
 import { type Harness, startHarness, text } from './harness.ts';
-
-function hasRipgrep(): boolean {
-  try {
-    execFileSync('rg', ['--version'], { stdio: 'ignore' });
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 function deferred<T>(): { promise: Promise<T>; resolve: (v: T) => void } {
   let resolve!: (v: T) => void;
@@ -208,7 +199,7 @@ describe('vault_search', () => {
 // 'ripgrep' — the same query through the same tool must find the same note either way.
 const regexToolBackends: { name: string; ripgrepPath: string | null }[] = [
   { name: 'builtin (JS fallback)', ripgrepPath: null },
-  ...(hasRipgrep() ? [{ name: 'ripgrep (real binary)', ripgrepPath: 'rg' }] : []),
+  ...(TEST_RIPGREP !== null ? [{ name: 'ripgrep (real binary)', ripgrepPath: TEST_RIPGREP }] : []),
 ];
 
 describe.each(regexToolBackends)('vault_search regex ($name)', ({ ripgrepPath }) => {
@@ -246,7 +237,7 @@ describe('vault_search regex — INVALID_INPUT when ripgrep is absent', () => {
     try {
       const r = await builtinHarness.call('vault_search', { query: '^abc', regex: true });
       expect(r.isError).toBe(true);
-      expect(text(r)).toContain('ripgrep is not installed');
+      expect(text(r)).toContain('found no usable ripgrep at startup');
     } finally {
       await builtinHarness.close();
     }

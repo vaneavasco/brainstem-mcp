@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { sha256hex } from '../../src/auth/hash.ts';
 import { LocalFSAdapter } from '../../src/storage/local-fs.ts';
+import type { StorageAdapter } from '../../src/storage/types.ts';
 import {
   FrontmatterIndex,
   INDEX_CACHE_SCHEMA,
@@ -328,6 +329,32 @@ describe('attach', () => {
     while (Date.now() < deadline2 && index.get('live.md'))
       await new Promise((r) => setTimeout(r, 50));
     expect(index.get('live.md')).toBeUndefined();
+    detach();
+  });
+});
+
+describe('attach, asset events', () => {
+  it('a delete that arrives while the existence check of a create is pending wins', async () => {
+    const index = await FrontmatterIndex.build(vault);
+    let emit: ((event: { type: string; path: string }) => void) | undefined;
+    const pending: ((there: boolean) => void)[] = [];
+    const fake = {
+      capabilities: () => ({ watch: true }),
+      watch: (cb: (event: { type: string; path: string }) => void) => {
+        emit = cb;
+        return () => {};
+      },
+      exists: () => new Promise<boolean>((resolve) => pending.push(resolve)),
+    } as unknown as StorageAdapter;
+    const detach = index.attach(fake);
+    emit?.({ type: 'create', path: 'late.png' });
+    emit?.({ type: 'delete', path: 'late.png' });
+    // Only one check runs at a time, in arrival order.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(pending.length).toBe(1);
+    pending[0]?.(true);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(index.assets().has('late.png')).toBe(false);
     detach();
   });
 });
@@ -694,5 +721,39 @@ describe('a refresh started by a watcher event never resurrects a note a tool re
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('a folder swapped for a link into the reserved folder', () => {
+  let dir: string;
+  let adapter: LocalFSAdapter;
+
+  beforeEach(async () => {
+    dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-swap-')));
+    adapter = await LocalFSAdapter.create(dir, { ripgrepPath: null });
+    await adapter.write('notes/sub/a.md', '---\ntype: x\n---\nA');
+    await adapter.writeBinary('notes/sub/pic.png', PNG_BYTES, 'image/png');
+    await fs.mkdir(path.join(dir, '_brainstem'));
+    await fs.writeFile(path.join(dir, '_brainstem', 'a.md'), '---\ntype: secret\n---\nS');
+    await fs.writeFile(path.join(dir, '_brainstem', 'pic.png'), Buffer.from(PNG_BYTES));
+  });
+
+  afterEach(async () => {
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  it('reconcile drops the entry and the asset, as removed and not as unreadable', async () => {
+    const index = await FrontmatterIndex.build(adapter);
+    expect(index.get('notes/sub/a.md')).toBeDefined();
+    expect(index.assets().has('notes/sub/pic.png')).toBe(true);
+
+    await fs.rename(path.join(dir, 'notes', 'sub'), path.join(dir, 'notes', 'sub-away'));
+    await fs.symlink(path.join(dir, '_brainstem'), path.join(dir, 'notes', 'sub'), 'junction');
+
+    const result = await index.reconcile(adapter);
+    expect(index.get('notes/sub/a.md')).toBeUndefined();
+    expect([...index.assets()].filter((p) => p.startsWith('notes/sub/'))).toEqual([]);
+    expect(index.unreadableCount()).toBe(0);
+    expect(result.removed).toBe(2);
   });
 });

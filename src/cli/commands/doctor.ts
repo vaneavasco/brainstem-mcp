@@ -1,4 +1,5 @@
 import { decodeOwnerSecretBytes, OWNER_SECRET_MIN_BYTES } from '../../config.ts';
+import type { RipgrepProbe } from '../../storage/ripgrep-locate.ts';
 import { parseMajor, type SystemProbe } from '../system.ts';
 import { type VaultPathContext, validateVaultPath } from '../vault-path.ts';
 
@@ -15,6 +16,8 @@ export interface DoctorDeps {
   env: Map<string, string> | null;
   vaultCtx: VaultPathContext;
   print(line: string): void;
+  /** Finds ripgrep the way the local server does (`locateRipgrep` with this checkout's vendor/). */
+  locateRipgrep: () => Promise<RipgrepProbe>;
   /** Used for the port check's `/health` probe; defaults to `globalThis.fetch`. */
   fetchImpl?: typeof fetch;
   /**
@@ -181,18 +184,32 @@ export async function runDoctorChecks(deps: DoctorDeps): Promise<Check[]> {
   // Recommended, not required: regex search works either way (the builtin engine, when ripgrep
   // is absent, just supports a reduced syntax — see src/vault/safe-regex.ts and vault_search's
   // description), so this check never fails doctor on its own — `ok` is always true.
-  const rgVersion = await probe.exec('rg', ['--version']);
-  const rgOk = rgVersion.code === 0;
-  checks.push(
-    check(
-      'ripgrep',
-      true,
-      rgOk
-        ? 'ripgrep found (regex search uses the full syntax)'
-        : 'ripgrep not found — recommended for faster, full-syntax regex search',
-      rgOk ? undefined : REMEDIES.ripgrep[platform],
-    ),
-  );
+  const rg = await deps.locateRipgrep();
+  const rgLocation = rg.location;
+  let rgDetail: string;
+  let rgRemedy: string | undefined;
+  if (rgLocation?.source === 'bundled') {
+    rgDetail = `ripgrep ${rgLocation.version} found in vendor/ (used by the local stdio server; regex search uses the full syntax)`;
+  } else if (rgLocation) {
+    rgDetail = `ripgrep ${rgLocation.version} found on PATH (regex search uses the full syntax)`;
+    if (rg.bundledError) rgDetail += ` — the one in vendor/ could not be run (${rg.bundledError})`;
+  } else if (rg.pathError) {
+    rgDetail = `an rg on PATH could not be run (${rg.pathError}) — regex search uses the built-in engine`;
+    if (rg.bundledError) {
+      rgDetail += `; the one in vendor/ could not be run either (${rg.bundledError})`;
+    }
+    rgRemedy = REMEDIES.ripgrep[platform];
+  } else if (rg.bundledError === 'timeout') {
+    rgDetail =
+      'the ripgrep in vendor/ did not answer in time, so PATH was not tried — regex search uses the built-in engine';
+    rgRemedy = 'Fetch it again with `npm run vendor:ripgrep -- --host`.';
+  } else {
+    rgDetail = `ripgrep not found — recommended for faster, full-syntax regex search${
+      rg.bundledError ? ` — the one in vendor/ could not be run (${rg.bundledError})` : ''
+    }`;
+    rgRemedy = REMEDIES.ripgrep[platform];
+  }
+  checks.push(check('ripgrep', true, rgDetail, rgRemedy));
 
   const dockerVersion = await probe.exec('docker', ['--version']);
   const dockerOk = dockerVersion.code === 0;

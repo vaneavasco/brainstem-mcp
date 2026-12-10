@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,18 +5,10 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { LocalFSAdapter } from '../../src/storage/local-fs.ts';
 import type { ChangeEvent, StorageAdapter } from '../../src/storage/types.ts';
 import { VaultError } from '../../src/storage/types.ts';
+import { TEST_RIPGREP } from '../helpers/ripgrep.ts';
 
 let root: string;
 let vault: LocalFSAdapter;
-
-function hasRipgrep(): boolean {
-  try {
-    execFileSync('rg', ['--version'], { stdio: 'ignore' });
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 async function seed(): Promise<void> {
   await vault.write('00-inbox/todo.md', '---\ntype: task\n---\nBuy milk\n');
@@ -192,9 +183,28 @@ describe('search (JS fallback)', () => {
   });
 });
 
-describe.skipIf(!hasRipgrep())('search (ripgrep)', () => {
+describe.skipIf(TEST_RIPGREP === null)('search (ripgrep)', () => {
+  it('finds a note under folders with spaces and non-ASCII letters, same as the JS fallback', async () => {
+    const spaced = path.join(
+      await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-sp-')),
+      'vault with spaces é',
+    );
+    try {
+      const seeded = await LocalFSAdapter.create(spaced, { ripgrepPath: null });
+      await seeded.write('Proiecte noi/notă de test.md', 'needle-42\n');
+      const viaRg = await (
+        await LocalFSAdapter.create(spaced, { ripgrepPath: TEST_RIPGREP })
+      ).search('needle-42');
+      const viaJs = await seeded.search('needle-42');
+      expect(viaRg).toEqual([{ path: 'Proiecte noi/notă de test.md', line: 1, text: 'needle-42' }]);
+      expect(viaRg).toEqual(viaJs);
+    } finally {
+      await fs.rm(path.dirname(spaced), { recursive: true, force: true });
+    }
+  });
+
   it('returns the same results as the JS fallback', async () => {
-    const rgVault = await LocalFSAdapter.create(root);
+    const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: TEST_RIPGREP });
     expect(rgVault.capabilities().nativeSearch).toBe(true);
     const viaRg = await rgVault.search('milk');
     const viaJs = await vault.search('milk');
@@ -202,7 +212,7 @@ describe.skipIf(!hasRipgrep())('search (ripgrep)', () => {
   });
 
   it('validates pathPrefix before dispatching to ripgrep, refusing a symlink escape', async () => {
-    const rgVault = await LocalFSAdapter.create(root);
+    const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: TEST_RIPGREP });
     const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-outside-'));
     try {
       await fs.symlink(outside, path.join(root, 'link'));
@@ -213,21 +223,21 @@ describe.skipIf(!hasRipgrep())('search (ripgrep)', () => {
   });
 
   it('treats a query beginning with - as a literal string, not a flag', async () => {
-    const rgVault = await LocalFSAdapter.create(root);
+    const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: TEST_RIPGREP });
     await rgVault.write('dash.md', '-milk special offer\n');
     const r = await rgVault.search('-milk');
     expect(r.map((m) => m.path)).toContain('dash.md');
   });
 
   it('does not honor in-vault .gitignore files (matches the JS fallback, which never did)', async () => {
-    const rgVault = await LocalFSAdapter.create(root);
+    const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: TEST_RIPGREP });
     await fs.writeFile(path.join(root, '.gitignore'), '02-areas/\n');
     const r = await rgVault.search('milk');
     expect(r.map((m) => m.path)).toContain('02-areas/health.md');
   });
 
   it('windows a long match line the same way as the JS fallback', async () => {
-    const rgVault = await LocalFSAdapter.create(root);
+    const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: TEST_RIPGREP });
     const longLine = `milk ${'y'.repeat(5000)}`;
     await rgVault.write('long-rg.md', `${longLine}\n`);
     const r = await rgVault.search('milk');
@@ -240,7 +250,7 @@ describe.skipIf(!hasRipgrep())('search (ripgrep)', () => {
     // Same guarantee as the JS-fallback test below, but through ripgrep's own
     // glob exclusion — the two search paths must agree that `_brainstem` (the
     // folder holding state.json and the tunnel URL) is invisible.
-    const rgVault = await LocalFSAdapter.create(root);
+    const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: TEST_RIPGREP });
     const needle = 'xyzzybrainstemneedle';
     await fs.mkdir(path.join(root, '_brainstem'), { recursive: true });
     await fs.writeFile(path.join(root, '_brainstem', 'secret.md'), `${needle} secret\n`);
@@ -250,7 +260,7 @@ describe.skipIf(!hasRipgrep())('search (ripgrep)', () => {
   });
 
   it('stops reading once the limit is reached on a large result set', async () => {
-    const rgVault = await LocalFSAdapter.create(root);
+    const rgVault = await LocalFSAdapter.create(root, { ripgrepPath: TEST_RIPGREP });
     for (let i = 0; i < 200; i += 1) {
       await rgVault.write(`bulk/note-${i}.md`, 'needle appears here\n');
     }
@@ -358,6 +368,53 @@ describe('watch', () => {
         expect(types.at(-1)).toBe('delete');
       } finally {
         unsubscribe?.();
+      }
+    },
+    30_000,
+  );
+
+  it.skipIf(CI_DARWIN_NATIVE_WATCH_BROKEN)(
+    'a link into the reserved folder is not watched',
+    async () => {
+      await fs.mkdir(path.join(root, '_brainstem'));
+      await fs.mkdir(path.join(root, 'notes'), { recursive: true });
+      await fs.symlink(
+        path.join(root, '_brainstem'),
+        path.join(root, 'notes', 'alias'),
+        'junction',
+      );
+      const events: ChangeEvent[] = [];
+      const unsubscribe = vault.watch((e) => events.push(e));
+      try {
+        // Same canary as above: retried until the watcher proves its first scan is behind it.
+        const canaryDeadline = Date.now() + 5_000;
+        let canarySeen = false;
+        for (let attempt = 0; Date.now() < canaryDeadline && !canarySeen; attempt += 1) {
+          const name = `canary-${attempt}.md`;
+          await fs.writeFile(path.join(root, name), 'x');
+          const probeDeadline = Date.now() + 500;
+          while (Date.now() < probeDeadline && !events.some((e) => e.path === name)) {
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          canarySeen = events.some((e) => e.path === name && e.type === 'create');
+        }
+        expect(canarySeen).toBe(true);
+
+        await fs.writeFile(path.join(root, '_brainstem', 'planted.md'), 'x');
+        // An ordinary note written after it: once its event is in, the planted file's would have
+        // been too, had the watcher followed the link.
+        await fs.writeFile(path.join(root, 'notes', 'after.md'), 'x');
+        const deadline = Date.now() + 10_000;
+        while (Date.now() < deadline && !events.some((e) => e.path === 'notes/after.md')) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        expect(events.some((e) => e.path === 'notes/after.md')).toBe(true);
+        await new Promise((r) => setTimeout(r, 300));
+        expect(
+          events.filter((e) => e.path.includes('planted') || e.path.startsWith('notes/alias')),
+        ).toEqual([]);
+      } finally {
+        unsubscribe();
       }
     },
     30_000,

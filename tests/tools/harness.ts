@@ -8,6 +8,7 @@ import type { CallToolResult } from '@modelcontextprotocol/server';
 import { createApp } from '../../src/app.ts';
 import { loadConfig } from '../../src/config.ts';
 import { createLogger } from '../../src/logger.ts';
+import type { RipgrepProbe } from '../../src/storage/ripgrep-locate.ts';
 import {
   createLocalRuntime,
   type LocalRuntimeOptions,
@@ -36,6 +37,8 @@ export async function startHarness(
   /** VAULT_READ_ONLY=true for this instance — only tools annotated `readOnlyHint: true` are
    *  registered. Defaults to false. */
   readOnly = false,
+  /** What the entry point would have probed (`brainstem_ping`'s `search.ripgrep`). */
+  opts?: { ripgrep?: RipgrepProbe },
 ): Promise<Harness> {
   const root = existingRoot ?? (await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-tools-')));
   const runtime = await createLocalRuntime({
@@ -48,7 +51,9 @@ export async function startHarness(
   const config = loadConfig(baseEnv(readOnly ? { VAULT_READ_ONLY: 'true' } : {}));
   const t = await createTestAuth(config, root);
   const token = await t.issueAccessToken();
-  const { app } = createApp(config, createLogger('fatal'), async () => runtime, t.auth);
+  const { app } = createApp(config, createLogger('fatal'), async () => runtime, t.auth, {
+    ripgrep: opts?.ripgrep,
+  });
   const server = await new Promise<Server>((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
   });

@@ -44,7 +44,6 @@
 import { spawnSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import {
   Client,
   type OAuthClientProvider,
@@ -54,6 +53,7 @@ import {
   UnauthorizedError,
 } from '@modelcontextprotocol/client';
 import { parseEnv } from '../src/cli/env-file.ts';
+import { isMainModule } from '../src/is-main.ts';
 import { parsePublicUrlFile } from '../src/tunnel/public-url-file.ts';
 
 const CLAUDE_CODE_CIMD = 'https://claude.ai/oauth/claude-code-client-metadata';
@@ -510,7 +510,7 @@ export async function resolveOptions(
   };
 }
 
-const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+const isMain = isMainModule(import.meta.url);
 if (isMain) {
   try {
     process.exitCode = await runMcpCall(await resolveOptions(process.argv.slice(2)));

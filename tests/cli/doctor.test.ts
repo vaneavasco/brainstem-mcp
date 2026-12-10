@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { REMEDIES, runDoctor, runDoctorChecks } from '../../src/cli/commands/doctor.ts';
 import { parseMajor, type SystemProbe } from '../../src/cli/system.ts';
+import type { RipgrepProbe } from '../../src/storage/ripgrep-locate.ts';
 import { TEST_OWNER_SECRET } from '../helpers/env.ts';
 
 function probe(
@@ -19,6 +20,7 @@ function probe(
     ...over,
   };
 }
+const noRipgrep = async () => ({ location: null });
 const goodEnv = () =>
   new Map([
     ['OWNER_SECRET', TEST_OWNER_SECRET],
@@ -47,7 +49,13 @@ describe('runDoctorChecks', () => {
   it('passes on a healthy machine with a valid .env', async () => {
     // All ten checks only appear when docker is present — the daemon and
     // compose checks cascade off it (see the docker-missing test below).
-    const checks = await runDoctorChecks({ probe: probe(), env: goodEnv(), vaultCtx, print() {} });
+    const checks = await runDoctorChecks({
+      probe: probe(),
+      env: goodEnv(),
+      vaultCtx,
+      print() {},
+      locateRipgrep: noRipgrep,
+    });
     expect(checks.every((c) => c.ok)).toBe(true);
     expect(checks.map((c) => c.name)).toEqual([
       'node',
@@ -68,6 +76,7 @@ describe('runDoctorChecks', () => {
       env: goodEnv(),
       vaultCtx,
       print() {},
+      locateRipgrep: noRipgrep,
     });
     const node = checks.find((c) => c.name === 'node');
     expect(node?.ok).toBe(false);
@@ -79,6 +88,7 @@ describe('runDoctorChecks', () => {
       env: goodEnv(),
       vaultCtx,
       print() {},
+      locateRipgrep: noRipgrep,
     });
     expect(missing.find((c) => c.name === 'docker')?.ok).toBe(false);
     // `docker info` and `docker compose version` can only fail the same way for
@@ -99,6 +109,7 @@ describe('runDoctorChecks', () => {
       env: null,
       vaultCtx,
       print() {},
+      locateRipgrep: noRipgrep,
       prerequisitesOnly: true,
     });
     expect(missingPrereqs.map((c) => c.name)).toEqual(['node', 'ripgrep', 'docker']);
@@ -107,6 +118,7 @@ describe('runDoctorChecks', () => {
       env: goodEnv(),
       vaultCtx,
       print() {},
+      locateRipgrep: noRipgrep,
     });
     expect(stopped.find((c) => c.name === 'docker')?.ok).toBe(true);
     expect(stopped.find((c) => c.name === 'docker-daemon')?.remedy).toMatch(
@@ -114,7 +126,13 @@ describe('runDoctorChecks', () => {
     );
   });
   it('reports a missing .env with the setup remedy and skips env-derived checks', async () => {
-    const checks = await runDoctorChecks({ probe: probe(), env: null, vaultCtx, print() {} });
+    const checks = await runDoctorChecks({
+      probe: probe(),
+      env: null,
+      vaultCtx,
+      print() {},
+      locateRipgrep: noRipgrep,
+    });
     expect(checks.find((c) => c.name === 'env')).toMatchObject({
       ok: false,
       remedy: './brainstem setup',
@@ -127,7 +145,13 @@ describe('runDoctorChecks', () => {
     env.set('TUNNEL_MODE', 'cloudflare');
     env.set('TUNNEL_TOKEN', 'tok-VALUE');
     const lines: string[] = [];
-    const code = await runDoctor({ probe: probe(), env, vaultCtx, print: (l) => lines.push(l) });
+    const code = await runDoctor({
+      probe: probe(),
+      env,
+      vaultCtx,
+      print: (l) => lines.push(l),
+      locateRipgrep: noRipgrep,
+    });
     expect(code).toBe(1);
     expect(lines.join('\n')).toMatch(/OWNER_SECRET/);
     expect(lines.join('\n')).not.toContain('short');
@@ -142,6 +166,7 @@ describe('runDoctorChecks', () => {
       env: goodEnv(),
       vaultCtx,
       print() {},
+      locateRipgrep: noRipgrep,
       fetchImpl,
     });
     expect(checks.find((c) => c.name === 'port')).toMatchObject({ ok: true });
@@ -152,6 +177,7 @@ describe('runDoctorChecks', () => {
       env: null,
       vaultCtx,
       print() {},
+      locateRipgrep: noRipgrep,
       prerequisitesOnly: true,
     });
     expect(checks.map((c) => c.name)).toEqual([
@@ -165,15 +191,116 @@ describe('runDoctorChecks', () => {
 
   it('the ripgrep check is informational: absent never fails doctor, but names the install remedy', async () => {
     const checks = await runDoctorChecks({
-      probe: probe({ results: { 'rg --version': { code: 127 } } }),
+      probe: probe(),
       env: goodEnv(),
       vaultCtx,
       print() {},
+      locateRipgrep: noRipgrep,
     });
     const ripgrep = checks.find((c) => c.name === 'ripgrep');
     expect(ripgrep?.ok).toBe(true);
-    expect(ripgrep?.detail).toMatch(/not found/);
+    expect(ripgrep?.detail).toBe(
+      'ripgrep not found — recommended for faster, full-syntax regex search',
+    );
     expect(ripgrep?.remedy).toBeTruthy();
     expect(checks.every((c) => c.ok)).toBe(true);
+  });
+
+  it('names a vendored ripgrep, a PATH one, and a vendored one that cannot run', async () => {
+    const detail = async (locate: () => Promise<RipgrepProbe>) => {
+      const checks = await runDoctorChecks({
+        probe: probe(),
+        env: goodEnv(),
+        vaultCtx,
+        print() {},
+        locateRipgrep: locate,
+      });
+      return checks.find((c) => c.name === 'ripgrep');
+    };
+    const bundled = await detail(async () => ({
+      location: { path: 'x', source: 'bundled', version: '16.0.0' },
+    }));
+    expect(bundled?.detail).toBe(
+      'ripgrep 16.0.0 found in vendor/ (used by the local stdio server; regex search uses the full syntax)',
+    );
+    expect(bundled?.remedy).toBeUndefined();
+    const onPath = await detail(async () => ({
+      location: { path: 'x', source: 'path', version: '14.1.0' },
+    }));
+    expect(onPath?.detail).toBe('ripgrep 14.1.0 found on PATH (regex search uses the full syntax)');
+    const broken = await detail(async () => ({ location: null, bundledError: 'EACCES' }));
+    expect(broken?.ok).toBe(true);
+    expect(broken?.detail).toBe(
+      'ripgrep not found — recommended for faster, full-syntax regex search — the one in vendor/ could not be run (EACCES)',
+    );
+    expect(broken?.remedy).toBeTruthy();
+  });
+
+  describe('the ripgrep check, row by row', () => {
+    const check = async (result: RipgrepProbe) => {
+      const checks = await runDoctorChecks({
+        probe: probe(),
+        env: goodEnv(),
+        vaultCtx,
+        print() {},
+        locateRipgrep: async () => result,
+      });
+      const c = checks.find((x) => x.name === 'ripgrep');
+      expect(c?.ok).toBe(true);
+      return c;
+    };
+    const onPath = { path: 'x', source: 'path' as const, version: '14.1.0' };
+    const notFound = 'ripgrep not found — recommended for faster, full-syntax regex search';
+
+    it('bundled: unchanged, no remedy', async () => {
+      const c = await check({ location: { path: 'x', source: 'bundled', version: '16.0.0' } });
+      expect(c?.detail).toBe(
+        'ripgrep 16.0.0 found in vendor/ (used by the local stdio server; regex search uses the full syntax)',
+      );
+      expect(c?.remedy).toBeUndefined();
+    });
+    it('on PATH, nothing wrong with vendor/: unchanged, no remedy', async () => {
+      const c = await check({ location: onPath });
+      expect(c?.detail).toBe('ripgrep 14.1.0 found on PATH (regex search uses the full syntax)');
+      expect(c?.remedy).toBeUndefined();
+    });
+    it('on PATH after vendor/ could not be run: says so, no remedy', async () => {
+      const c = await check({ location: onPath, bundledError: 'EACCES' });
+      expect(c?.detail).toBe(
+        'ripgrep 14.1.0 found on PATH (regex search uses the full syntax) — the one in vendor/ could not be run (EACCES)',
+      );
+      expect(c?.remedy).toBeUndefined();
+    });
+    it('an rg on PATH that could not be run: not "not found"', async () => {
+      const c = await check({ location: null, pathError: 'EACCES' });
+      expect(c?.detail).toBe(
+        'an rg on PATH could not be run (EACCES) — regex search uses the built-in engine',
+      );
+      expect(c?.remedy).toContain('ripgrep');
+    });
+    it('both an rg on PATH and the one in vendor/ could not be run', async () => {
+      const c = await check({ location: null, pathError: 'EACCES', bundledError: 'ENOEXEC' });
+      expect(c?.detail).toBe(
+        'an rg on PATH could not be run (EACCES) — regex search uses the built-in engine; the one in vendor/ could not be run either (ENOEXEC)',
+      );
+      expect(c?.remedy).toContain('ripgrep');
+    });
+    it('vendor/ timed out, PATH not tried', async () => {
+      const c = await check({ location: null, bundledError: 'timeout' });
+      expect(c?.detail).toBe(
+        'the ripgrep in vendor/ did not answer in time, so PATH was not tried — regex search uses the built-in engine',
+      );
+      expect(c?.remedy).toBe('Fetch it again with `npm run vendor:ripgrep -- --host`.');
+    });
+    it('vendor/ failed another way, nothing on PATH: unchanged, with the install remedy', async () => {
+      const c = await check({ location: null, bundledError: 'EACCES' });
+      expect(c?.detail).toBe(`${notFound} — the one in vendor/ could not be run (EACCES)`);
+      expect(c?.remedy).toContain('ripgrep');
+    });
+    it('nothing at all: unchanged, with the install remedy', async () => {
+      const c = await check({ location: null });
+      expect(c?.detail).toBe(notFound);
+      expect(c?.remedy).toContain('ripgrep');
+    });
   });
 });

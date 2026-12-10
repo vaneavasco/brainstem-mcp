@@ -14,7 +14,7 @@ import {
   insertIntoSection,
   sliceSection,
 } from '../vault/sections.ts';
-import { APPEND_ONLY, OVERWRITE } from './annotations.ts';
+import { APPEND_ONLY, EDIT_IN_PLACE, OVERWRITE } from './annotations.ts';
 import { ExpectedHashArg, FrontmatterSetArg, PathArg } from './args.ts';
 import { applyNote, locked, type ToolContext } from './register.ts';
 import {
@@ -161,7 +161,7 @@ export function registerWriteTools(server: McpServer, tc: ToolContext): void {
         diff: z.string(),
         hash: z.string(),
       }),
-      annotations: APPEND_ONLY,
+      annotations: EDIT_IN_PLACE,
     },
     ({ path, patches, dryRun, expectedHash }) =>
       guarded(tc.log, async () => {
