@@ -2,14 +2,14 @@ import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Client } from '@modelcontextprotocol/client';
-import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import type { Client } from '@modelcontextprotocol/client';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { afterEach, describe, expect, it } from 'vitest';
 import { RIPGREP_VERSION } from '../../scripts/ripgrep-vendor.ts';
 import { SERVER_INFO } from '../../src/version.ts';
 import { STDIO_RIPGREP } from '../helpers/ripgrep.ts';
 import { testMachineHomeEnv } from '../helpers/state-home.ts';
+import { startStdioClient } from '../helpers/stdio-client.ts';
 import { STDIO_ENTRY as STDIO_MAIN } from '../helpers/stdio-entry.ts';
 import { startHarness } from '../tools/harness.ts';
 
@@ -33,24 +33,13 @@ async function startStdioSession(
   // otherwise it falls back to the developer's real ~/.local/state/brainstem and
   // ~/.cache/brainstem and writes into them.
   const homes = testMachineHomeEnv();
-  const client = new Client(
-    { name: 'stdio-test', version: '0' },
-    { versionNegotiation: { mode: 'auto' } },
-  );
-  await client.connect(
-    new StdioClientTransport({
-      command: process.execPath,
-      args: [STDIO_MAIN, '--vault', vaultRoot, ...extraArgs],
-      env: {
-        ...(process.env as Record<string, string>),
-        ...homes,
-        ...env,
-      },
-      // Piped (not the default 'inherit'): the server's own log lines go to its stderr, which
-      // would otherwise print straight into the test run's own console.
-      stderr: 'pipe',
-    }),
-  );
+  // The helper pipes the child's stderr (not the default 'inherit', which would print the
+  // server's own log lines into the test run's console) and keeps what it says for a failure.
+  const { client } = await startStdioClient({
+    clientName: 'stdio-test',
+    args: ['--vault', vaultRoot, ...extraArgs],
+    env: { ...homes, ...env },
+  });
   let closed = false;
   return {
     client,
@@ -593,25 +582,18 @@ describe('a boot that does not make the client wait (deferIndex end to end)', ()
     for (let i = 0; i < NOTES; i += 1) {
       await fs.writeFile(path.join(root, `n${i}.md`), `---\nn: ${i}\n---\nbody ${i}`);
     }
-    const client = new Client(
-      { name: 'stdio-e2e', version: '0' },
-      { versionNegotiation: { mode: 'auto' } },
-    );
     const homes = testMachineHomeEnv();
+    let client: Client | undefined;
     try {
       const started = Date.now();
-      await client.connect(
-        new StdioClientTransport({
-          command: process.execPath,
-          args: [SLOW_CHILD_ENTRY, '--vault', root],
-          env: {
-            ...process.env,
-            BRAINSTEM_TEST_SLOW_BATCH_MS: String(SLOW_BATCH_MS),
-            ...homes,
-          },
-          stderr: 'pipe',
-        }),
-      );
+      client = (
+        await startStdioClient({
+          clientName: 'stdio-e2e',
+          entry: SLOW_CHILD_ENTRY,
+          args: ['--vault', root],
+          env: { BRAINSTEM_TEST_SLOW_BATCH_MS: String(SLOW_BATCH_MS), ...homes },
+        })
+      ).client;
       const { tools } = await client.listTools();
       const bootAndListMs = Date.now() - started;
       expect(tools.length).toBeGreaterThan(0);
@@ -632,7 +614,7 @@ describe('a boot that does not make the client wait (deferIndex end to end)', ()
       }
       expect(body.index.total).toBe(NOTES);
     } finally {
-      await client.close();
+      await client?.close();
       await fs.rm(root, { recursive: true, force: true });
       await fs.rm(homes.BRAINSTEM_STATE_HOME, { recursive: true, force: true });
       await fs.rm(homes.BRAINSTEM_CACHE_HOME, { recursive: true, force: true });

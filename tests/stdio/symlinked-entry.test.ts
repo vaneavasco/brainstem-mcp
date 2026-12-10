@@ -1,11 +1,11 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Client } from '@modelcontextprotocol/client';
-import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import type { Client } from '@modelcontextprotocol/client';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { describe, expect, it } from 'vitest';
 import { testMachineHomeEnv } from '../helpers/state-home.ts';
+import { startStdioClient } from '../helpers/stdio-client.ts';
 import { STDIO_ENTRY } from '../helpers/stdio-entry.ts';
 
 describe('an entry reached through a symlinked folder', () => {
@@ -25,18 +25,14 @@ describe('an entry reached through a symlinked folder', () => {
         await fs.mkdir(vault);
         await fs.writeFile(path.join(vault, 'note.md'), '# Note\n\nAn invented sentence.\n');
 
-        client = new Client(
-          { name: 'symlinked-entry-test', version: '0' },
-          { versionNegotiation: { mode: 'auto' } },
-        );
-        await client.connect(
-          new StdioClientTransport({
-            command: process.execPath,
-            args: [path.join(link, path.relative(root, STDIO_ENTRY)), '--vault', vault],
-            env: { ...(process.env as Record<string, string>), ...homes },
-            stderr: 'pipe',
-          }),
-        );
+        client = (
+          await startStdioClient({
+            clientName: 'symlinked-entry-test',
+            entry: path.join(link, path.relative(root, STDIO_ENTRY)),
+            args: ['--vault', vault],
+            env: homes,
+          })
+        ).client;
         const ping = (await client.callTool({
           name: 'brainstem_ping',
           arguments: {},

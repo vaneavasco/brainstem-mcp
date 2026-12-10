@@ -1,11 +1,11 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Client } from '@modelcontextprotocol/client';
-import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import type { Client } from '@modelcontextprotocol/client';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { describe, expect, it } from 'vitest';
 import { testMachineHomeEnv } from '../helpers/state-home.ts';
+import { startStdioClient } from '../helpers/stdio-client.ts';
 
 // Only meaningful against the BUILT bundle (a copy of its unpacked folder is made below), so it
 // runs when `vitest.bundle.config.ts` sets BRAINSTEM_STDIO_ENTRY and is skipped in `npm test`.
@@ -33,18 +33,14 @@ describe.skipIf(bundleEntry === undefined)('a bundled ripgrep that cannot run', 
       await fs.mkdir(vault);
       await fs.writeFile(path.join(vault, 'note.md'), '# Note\n\nAn invented sentence.\n');
 
-      client = new Client(
-        { name: 'broken-rg-test', version: '0' },
-        { versionNegotiation: { mode: 'auto' } },
-      );
-      await client.connect(
-        new StdioClientTransport({
-          command: process.execPath,
-          args: [path.join(copy, 'dist', 'stdio-main.js'), '--vault', vault],
-          env: { ...(process.env as Record<string, string>), ...homes },
-          stderr: 'pipe',
-        }),
-      );
+      client = (
+        await startStdioClient({
+          clientName: 'broken-rg-test',
+          entry: path.join(copy, 'dist', 'stdio-main.js'),
+          args: ['--vault', vault],
+          env: homes,
+        })
+      ).client;
 
       const ping = (await client.callTool({
         name: 'brainstem_ping',
