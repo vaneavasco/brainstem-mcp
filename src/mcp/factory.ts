@@ -5,6 +5,7 @@ import {
 } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import type { Logger } from '../logger.ts';
+import { MAX_TOOL_INPUT_ELEMENTS } from '../storage/limits.ts';
 import type { RipgrepProbe } from '../storage/ripgrep-locate.ts';
 import { registerVaultTools, tracked } from '../tools/register.ts';
 import { DEFAULT_INSTRUCTIONS } from '../vault/instructions.ts';
@@ -117,6 +118,7 @@ export async function createVaultServer(
   const runtime = await deps.resolveRuntime(ctx);
   const server = new McpServer(SERVER_INFO, {
     instructions,
+    maxToolInputElements: MAX_TOOL_INPUT_ELEMENTS,
     // Built per request, this server has no channel to push `notifications/tools/list_changed`
     // (or .../prompts/list_changed) on, so it must not promise to: a client that believes the
     // promise never asks again.

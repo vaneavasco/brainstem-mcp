@@ -22,6 +22,10 @@ All notable changes to brainstem-mcp are recorded here. The format follows
   - `hono` 4.13.5 to 4.13.24 (GHSA-hxh3-vqpv-xpqv, GHSA-5r4p-p66f-jhc7, GHSA-4m76-xfj5-7975,
     GHSA-h7mg-cq63-vhpq, GHSA-46wx-v44x-9hh2, GHSA-4h7h-rv7c-7m2v, GHSA-3gg2-335m-rxc6) and
     `@hono/node-server` 1.19.17 to 2.1.11 (GHSA-rmxm-3fg6-px4f, GHSA-jpvv-r467-5p4w).
+- A tool call whose arguments hold more than 10,000 array elements and object members in total
+  is refused before its schema is checked (the SDK's `maxToolInputElements`, GHSA-46jr-4wx8-v453),
+  so a small body of a million tiny elements can no longer make validation work through all of
+  them. The largest real inputs (20 paths, 20 operations, 20 notes) hold a few thousand at most.
 - The stdio server still answers the calls already running when its input ends: the newer SDK's
   stdio transport would have dropped them, so the server now feeds it through a pass-through, and
   a read error on stdin ends the server in order as before.
