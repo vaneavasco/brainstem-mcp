@@ -137,11 +137,24 @@ describe('the index-readiness gate on vault tools (deferIndex: true)', () => {
       for (let i = 0; i < 5; i += 1) {
         await h.runtime.adapter.write(`n${i}.md`, '---\nkind: x\n---\nbody');
       }
+      // The gated call enters the call tracker, then parks on the held fill with nothing awaited
+      // in between: once `run` was entered, the call is parked.
+      const tracker = h.runtime.calls;
+      const run = tracker.run.bind(tracker);
+      let entered: () => void = () => {};
+      const parked = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      tracker.run = ((fn: Parameters<typeof run>[0]) => {
+        entered();
+        return run(fn);
+      }) as typeof tracker.run;
       const pending = h.call('vault_query', {
         where: [{ field: 'kind', op: 'eq', value: 'x' }],
         countOnly: true,
       });
-      setTimeout(fill.release, 100); // the call is parked at the gate by then
+      await parked;
+      fill.release();
       const r = await pending;
       expect(r.isError).toBeFalsy();
       expect((r.structuredContent as { total: number }).total).toBe(5);

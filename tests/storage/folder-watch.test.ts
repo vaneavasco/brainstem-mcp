@@ -11,6 +11,7 @@ import {
   type WatchDir,
 } from '../../src/storage/folder-watch.ts';
 import type { ChangeEvent } from '../../src/storage/types.ts';
+import { proveWatching } from '../helpers/watch-ready.ts';
 
 // Native fs.watch events do not arrive on GitHub's macOS runners (see AGENTS.md).
 const CI_DARWIN_NATIVE_WATCH_BROKEN = process.platform === 'darwin' && process.env.CI === 'true';
@@ -95,6 +96,28 @@ async function waitFor(cond: () => boolean, ms = 5000): Promise<void> {
 /** A link to a folder, on all three systems (a junction on Windows). */
 const linkDir = (target: string, at: string) =>
   fs.symlink(path.join(root, target), path.join(root, at), 'junction');
+
+/** Holds the first `fs.<method>` call whose path ends in `name` until `release()`; the call then
+ *  goes on to the real function. `reached` resolves once a call is being held. */
+function gateFs(method: 'readdir' | 'lstat', name: string) {
+  let release: () => void = () => {};
+  const held = new Promise<void>((r) => {
+    release = r;
+  });
+  let signal: () => void = () => {};
+  const reached = new Promise<void>((r) => {
+    signal = r;
+  });
+  const real = fs[method].bind(fs) as (...a: unknown[]) => Promise<unknown>;
+  let used = false;
+  const spy = vi.spyOn(fs, method).mockImplementation(((p: string, ...rest: unknown[]) => {
+    if (used || path.basename(String(p)) !== name) return real(p, ...rest);
+    used = true;
+    signal();
+    return held.then(() => real(p, ...rest));
+  }) as never);
+  return { reached, release, spy };
+}
 
 describe('isWatchIgnoredPath', () => {
   it('ignores hidden segments and the reserved root folder only', () => {
@@ -325,13 +348,36 @@ describe('FolderWatcher (events, fake watches)', () => {
     expect(f.watcher.stats().folders).toBe(2);
   });
 
-  it('survives callbacks that throw', async () => {
+  it('reports a throwing onChange through onError and goes on with the rest of the batch', async () => {
     await write('a.md');
-    let calls = 0;
+    await write('b.md');
     const seen: ChangeEvent[] = [];
     const f = start({
       onChange: (e) => {
-        calls += 1;
+        seen.push(e);
+        if (seen.length === 1) throw new Error('callback boom');
+      },
+    });
+    await f.watcher.ready;
+    await write('a.md', 'changed');
+    await write('b.md', 'changed');
+    f.fire('', 'a.md');
+    f.fire('', 'b.md');
+    await f.watcher.whenIdle();
+    expect(seen.map((e) => e.path)).toEqual(['a.md', 'b.md']);
+    expect(f.errors).toHaveLength(1);
+    expect((f.errors[0] as Error).message).toBe('callback boom');
+    await write('a.md', 'changed again');
+    f.fire('', 'a.md');
+    await f.watcher.whenIdle();
+    expect(seen).toHaveLength(3);
+  });
+
+  it('swallows a throwing onError: there is nowhere left to report it', async () => {
+    await write('a.md');
+    const seen: ChangeEvent[] = [];
+    const f = start({
+      onChange: (e) => {
         seen.push(e);
         throw new Error('callback boom');
       },
@@ -343,13 +389,166 @@ describe('FolderWatcher (events, fake watches)', () => {
     await write('a.md', 'changed');
     f.fire('', 'a.md');
     await f.watcher.whenIdle();
-    f.fire('', null);
-    await f.watcher.whenIdle();
     await write('a.md', 'changed again');
     f.fire('', 'a.md');
     await f.watcher.whenIdle();
-    expect(calls).toBe(2);
-    expect(seen.map((e) => e.type)).toEqual(['update', 'update']);
+    expect(seen).toHaveLength(2);
+  });
+
+  it('does not watch a listed folder that was swapped for a link before the re-check', async (ctx) => {
+    await write('other/leak.md');
+    const f = start();
+    await f.watcher.ready;
+    await write('X/inner.md');
+    const real = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(fs, 'readdir').mockImplementation((async (
+      p: string,
+      ...rest: unknown[]
+    ) => {
+      if (path.basename(String(p)) === 'X') {
+        await fs.rm(p, { recursive: true });
+        try {
+          await linkDir('other', 'X');
+        } catch (e) {
+          // Creating a link can need a privilege the machine does not grant.
+          if ((e as NodeJS.ErrnoException).code === 'EPERM') ctx.skip();
+          throw e;
+        }
+      }
+      return real(p, ...rest);
+    }) as never);
+    try {
+      f.fire('', 'X');
+      await f.watcher.whenIdle();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(f.events).toEqual([]);
+    expect(f.closed.has('X')).toBe(true);
+    expect(f.watcher.stats().folders).toBe(2);
+    f.fire('', 'X');
+    await f.watcher.whenIdle();
+    expect(f.events).toEqual([]);
+  });
+
+  it('sends the without-a-file-name notice even when the listing fails', async () => {
+    const f = start();
+    await f.watcher.ready;
+    const real = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi
+      .spyOn(fs, 'readdir')
+      .mockImplementation(((p: string, ...rest: unknown[]) =>
+        path.resolve(String(p)) === root
+          ? Promise.reject(Object.assign(new Error('denied'), { code: 'EACCES' }))
+          : real(p, ...rest)) as never);
+    try {
+      f.fire('', null);
+      await f.watcher.whenIdle();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(f.errors).toHaveLength(2);
+    expect((f.errors[0] as NodeJS.ErrnoException).code).toBe('EACCES');
+    expect((f.errors[1] as Error).message).toMatch(/without a file name/);
+  });
+
+  it('reports an unreadable name again after the path was deleted and came back', async () => {
+    await write('b.md');
+    const f = start();
+    await f.watcher.ready;
+    let deny = true;
+    const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi
+      .spyOn(fs, 'lstat')
+      .mockImplementation(((p: string, ...rest: unknown[]) =>
+        deny && path.basename(String(p)) === 'b.md'
+          ? Promise.reject(Object.assign(new Error('denied'), { code: 'EACCES' }))
+          : real(p, ...rest)) as never);
+    try {
+      f.fire('', 'b.md');
+      await f.watcher.whenIdle();
+      f.fire('', 'b.md');
+      await f.watcher.whenIdle();
+      expect(f.errors).toHaveLength(1);
+      deny = false;
+      await fs.rm(path.join(root, 'b.md'));
+      f.fire('', 'b.md');
+      await f.watcher.whenIdle();
+      expect(f.events).toEqual([{ type: 'delete', path: 'b.md' }]);
+      await write('b.md');
+      f.fire('', null); // lists the folder: the new b.md is created and known
+      await f.watcher.whenIdle();
+      const before = f.errors.length;
+      deny = true;
+      f.fire('', 'b.md');
+      await f.watcher.whenIdle();
+      expect(f.errors).toHaveLength(before + 1);
+      expect((f.errors.at(-1) as NodeJS.ErrnoException).code).toBe('EACCES');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('close() during the initial scan leaves no open handle and reports nothing', async () => {
+    await write('sub/a.md');
+    const gate = gateFs('readdir', 'sub');
+    try {
+      const f = start();
+      await gate.reached;
+      f.watcher.close();
+      gate.release();
+      await f.watcher.ready;
+      expect([...f.closed].sort()).toEqual([...f.listeners.keys()].sort());
+      expect(f.closed.has('sub')).toBe(true);
+      expect(f.events).toEqual([]);
+      expect(f.errors).toEqual([]);
+      expect(f.watcher.stats().folders).toBe(0);
+    } finally {
+      gate.release();
+      gate.spy.mockRestore();
+    }
+  });
+
+  it('close() while a flush is running reports nothing afterwards', async () => {
+    await write('a.md');
+    const f = start();
+    await f.watcher.ready;
+    const gate = gateFs('lstat', 'a.md');
+    try {
+      await write('a.md', 'changed');
+      f.fire('', 'a.md');
+      await gate.reached;
+      f.watcher.close();
+      gate.release();
+      await f.watcher.whenIdle();
+      expect(f.closed.has('')).toBe(true);
+      expect(f.events).toEqual([]);
+      expect(f.errors).toEqual([]);
+    } finally {
+      gate.release();
+      gate.spy.mockRestore();
+    }
+  });
+
+  it('an event that arrives while a flush is running is handled by the next flush', async () => {
+    await write('a.md');
+    await write('b.md');
+    const f = start();
+    await f.watcher.ready;
+    const gate = gateFs('lstat', 'a.md');
+    try {
+      await write('a.md', 'changed');
+      f.fire('', 'a.md');
+      await gate.reached;
+      await write('b.md', 'changed');
+      f.fire('', 'b.md');
+      gate.release();
+      await f.watcher.whenIdle();
+      expect(sorted(f.events)).toEqual(['update a.md', 'update b.md']);
+    } finally {
+      gate.release();
+      gate.spy.mockRestore();
+    }
   });
 
   it('handles a change without a file name by listing, then reports it once', async () => {
@@ -474,7 +673,8 @@ describe('FolderWatcher (polling)', () => {
     await waitFor(has('create', 'sub/n.md'));
     expect(watcher.stats().folders).toBe(2);
     expect(events.some((e) => e.path === 'seed.md')).toBe(false);
-  });
+    // Four waits of up to 5 s each: the worst case of a failing run stays inside this timeout.
+  }, 30_000);
 });
 
 describe('FolderWatcher (polling, unreadable folder)', () => {
@@ -564,22 +764,11 @@ describe('FolderWatcher (native)', () => {
     const watcher = new FolderWatcher({ root, onChange: (e) => events.push(e) });
     watchers.push(watcher);
     await watcher.ready;
-    const deadline = Date.now() + 5_000;
-    let seen = false;
-    for (let i = 0; Date.now() < deadline && !seen; i++) {
-      const name = `canary-${i}.md`;
-      await write(name);
-      const probe = Date.now() + 500;
-      while (Date.now() < probe && !events.some((e) => e.path === name)) {
-        await new Promise((r) => setTimeout(r, 25));
-      }
-      seen = events.some((e) => e.path === name);
-    }
-    if (!seen) {
-      throw new Error(
-        `the watcher never reported a new file; stats ${JSON.stringify(watcher.stats())}`,
-      );
-    }
+    await proveWatching({
+      write: (name) => write(name),
+      seen: (name) => events.some((e) => e.path === name),
+      stats: () => watcher.stats(),
+    });
     return watcher;
   }
 

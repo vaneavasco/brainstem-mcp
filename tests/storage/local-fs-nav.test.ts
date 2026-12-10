@@ -512,5 +512,5 @@ describe.skipIf(process.platform === 'win32')('the watcher and a FIFO', () => {
       unsubscribe?.();
       await fs.rm(dir, { recursive: true, force: true });
     }
-  }, 15_000);
+  }, 20_000); // worst case of a failing run: 10 s proof + 5 s wait, plus setup
 });

@@ -263,9 +263,13 @@ describe('background reconcile', () => {
       watcher.fail(first);
       for (let i = 0; i < 24; i += 1) watcher.fail(new Error(`again ${i}`));
       expect(reported).toEqual([first]);
-      await new Promise((r) => setTimeout(r, 200));
-      watcher.fail(new Error('after the gap'));
+      // Failures keep arriving until one is let through after the gap (bounded, no fixed sleep).
+      await waitFor(() => {
+        watcher.fail(new Error('after the gap'));
+        return reported.length === 2;
+      }, 3000);
       expect(reported.length).toBe(2);
+      expect(reported[0]).toBe(first);
     } finally {
       await runtime.close();
     }
