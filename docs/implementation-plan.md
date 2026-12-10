@@ -159,7 +159,7 @@ Requirements (2026):
   | `vault_edit`, `vault_move`, `vault_delete`, `vault_transaction` | false | true | false |
   | `vault_append`, `vault_create_from_template`, `vault_canvas_add_node`, `vault_canvas_add_edge`, `vault_daily_note_append` | false | false | false |
 - **`outputSchema` + `structuredContent`** for `vault_list`, `vault_search*`, `vault_batch_read`, `vault_analytics_*`, `vault_edit` dry-run (also serialize JSON into a text block for legacy clients).
-- **`tools/list` cache hints:** static list ⇒ `ttlMs: 3_600_000`, `cacheScope: "public"` via `ServerOptions.cacheHints`. Deterministic tool order.
+- **`tools/list` cache hints:** static list ⇒ `ttlMs: 300_000`, `cacheScope: "public"` via `ServerOptions.cacheHints`. Deterministic tool order.
 - Tool execution errors ⇒ `isError: true` with actionable text; protocol errors only for unknown tool / malformed request.
 - Keep tool descriptions token-efficient; prefer partial-edit guidance (`vault_edit`/`vault_append`) over full rewrites in descriptions.
 - Canvas tools operate on `.canvas` JSON — straightforward on both adapters (they're just files).
