@@ -155,9 +155,17 @@ async function handleAuthorizationCode(
   });
   // A second valid request that arrived while the pair was being written has already
   // flagged the code; it could not see tokens that did not exist yet, so revoke them now.
-  if (await auth.store.isCodeReuseFlagged(codeHash)) {
+  const state = await auth.store.codeReuseState(codeHash);
+  if (state !== 'clear') {
     const revoked = await auth.store.revokeFamily(familyId, auth.now());
-    logger.warn({ familyId, revoked }, 'oauth authorization code reused; family revoked');
+    // `gone`: the exchange outlasted the code, so a reuse flag set before the sweep would no
+    // longer be visible. Fail closed.
+    logger.warn(
+      { familyId, revoked },
+      state === 'flagged'
+        ? 'oauth authorization code reused; family revoked'
+        : 'oauth authorization code expired during the exchange; tokens revoked',
+    );
     invalidGrant(res);
     return;
   }

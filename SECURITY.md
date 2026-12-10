@@ -54,7 +54,8 @@ A code is single-use and lives 60 seconds. If a code that was already exchanged 
 with the right client, redirect URI, PKCE verifier and resource, the server revokes every token of
 the first exchange (also when the two requests arrive at the same moment) and answers
 `invalid_grant`; the warning in the log carries the token family id and the count, never a code or
-token. A second request without the right verifier, client, redirect URI or resource gets
+token. An exchange that is still running when its code expires is refused and
+its tokens are revoked (the client asks for a new authorization). A second request without the right verifier, client, redirect URI or resource gets
 `invalid_grant` and ends nothing, so someone who only saw the code cannot close the owner's session.
 
 ## Design notes for reviewers

@@ -75,7 +75,9 @@ export interface TokenStore {
    *  its family. Returns how many tokens it newly revoked; 0 for an unknown code or one
    *  without a family. */
   flagCodeReuse(hash: string, now: number): Promise<number>;
-  isCodeReuseFlagged(hash: string): Promise<boolean>;
+  /** `gone` when the store no longer holds the code (it expired and was swept): the caller
+   *  cannot then prove the code was not presented again, and treats it like `flagged`. */
+  codeReuseState(hash: string): Promise<'clear' | 'flagged' | 'gone'>;
   putToken(hash: string, rec: TokenRecord): Promise<void>;
   getToken(hash: string): Promise<TokenRecord | undefined>;
   updateToken(hash: string, patch: Partial<TokenRecord>): Promise<void>;

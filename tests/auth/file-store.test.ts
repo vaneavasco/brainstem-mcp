@@ -107,15 +107,17 @@ describe('FileTokenStore', () => {
     await store.putToken('a', tok({ familyId: 'fam-a', expiresAt: 9_000 }));
     await store.putToken('r', tok({ familyId: 'fam-a', kind: 'refresh', expiresAt: 9_000 }));
     await store.putToken('o', tok({ familyId: 'fam-other', expiresAt: 9_000 }));
-    expect(await store.isCodeReuseFlagged('h')).toBe(false);
+    expect(await store.codeReuseState('h')).toBe('clear');
     expect(await store.flagCodeReuse('h', 2_000)).toBe(2);
-    expect(await store.isCodeReuseFlagged('h')).toBe(true);
+    expect(await store.codeReuseState('h')).toBe('flagged');
     expect((await store.getToken('a'))?.revokedAt).toBe(2_000);
     expect((await store.getToken('o'))?.revokedAt).toBeUndefined();
     expect(await store.flagCodeReuse('h', 3_000)).toBe(0);
     expect((await store.consumeCode('h', 3_001, 'x')).status).toBe('reused');
     expect(await store.flagCodeReuse('unknown', 3_000)).toBe(0);
-    expect(await store.isCodeReuseFlagged('unknown')).toBe(false);
+    expect(await store.codeReuseState('unknown')).toBe('gone');
+    await store.sweepExpired(5_000);
+    expect(await store.codeReuseState('h')).toBe('gone'); // expired and swept
   });
 
   it('a store file written without familyId / reusedAt loads', async () => {

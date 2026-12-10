@@ -24,6 +24,7 @@ All notable changes to brainstem-mcp are recorded here. The format follows
   `invalid_grant` and ends nothing, so seeing a code is not enough to close the owner's session.
   A used code is now kept until it expires (60 s) so the second presentation can be recognised; a
   state file written by 0.9.0 loads unchanged.
+  An exchange still running when its code expires is refused and its tokens revoked.
 
 ### Changed
 

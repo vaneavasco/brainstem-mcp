@@ -415,6 +415,41 @@ describe('a reused authorization code', () => {
     };
     for (const rec of Object.values(doc.tokens)) expect(rec.revokedAt).toBeTypeOf('number');
   });
+
+  it('an exchange that outlasts its code fails closed', async () => {
+    await stopApp(ctx);
+    const sweeping = (s: FileTokenStore): TokenStore => {
+      const wrapper = Object.create(s) as TokenStore;
+      for (const key of Object.getOwnPropertyNames(Object.getPrototypeOf(s))) {
+        const fn = (s as unknown as Record<string, unknown>)[key];
+        if (key !== 'constructor' && typeof fn === 'function') {
+          (wrapper as unknown as Record<string, unknown>)[key] = fn.bind(s);
+        }
+      }
+      wrapper.putToken = async (hash: string, rec: TokenRecord) => {
+        await s.putToken(hash, rec);
+        if (rec.kind === 'refresh') {
+          now += 61_000; // the code expires while the exchange is running
+          await s.sweepExpired(now);
+        }
+      };
+      return wrapper;
+    };
+    now = Date.now();
+    ctx = await startApp(() => now, sweeping);
+    base = ctx.base;
+    store = ctx.store;
+    const code = await getCode();
+    const res = await post(exchangeBody(code));
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toBe('invalid_grant');
+    const doc = JSON.parse(
+      await fs.readFile(path.join(ctx.root, '_brainstem', 'state.json'), 'utf8'),
+    ) as { tokens: Record<string, TokenRecord> };
+    const recs = Object.values(doc.tokens);
+    expect(recs.length).toBeGreaterThan(0);
+    for (const rec of recs) expect(rec.revokedAt).toBeTypeOf('number');
+  });
 });
 
 describe('POST /oauth/revoke', () => {

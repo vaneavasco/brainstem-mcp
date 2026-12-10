@@ -255,9 +255,11 @@ export class FileTokenStore implements TokenStore {
     });
   }
 
-  async isCodeReuseFlagged(hash: string): Promise<boolean> {
+  async codeReuseState(hash: string): Promise<'clear' | 'flagged' | 'gone'> {
     await this.reloadIfChanged();
-    return this.doc.codes[hash]?.reusedAt !== undefined;
+    const rec = this.doc.codes[hash];
+    if (!rec) return 'gone';
+    return rec.reusedAt !== undefined ? 'flagged' : 'clear';
   }
 
   putToken(hash: string, rec: TokenRecord): Promise<void> {
