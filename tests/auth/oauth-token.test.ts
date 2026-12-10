@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { OAuthError, OAuthErrorCode } from '@modelcontextprotocol/server';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/app.ts';
 import { randomToken, sha256hex } from '../../src/auth/hash.ts';
 import type { FileTokenStore } from '../../src/auth/store/file-store.ts';
@@ -438,6 +438,21 @@ describe('a reused authorization code', () => {
         ).tokens,
       );
 
+    /** Rejects with `what` when `p` has not settled after `ms`; never leaves a timer behind. */
+    const within = async <T>(p: Promise<T>, ms: number, what: string): Promise<T> => {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        return await Promise.race([
+          p,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(what)), ms);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
     it('while /oauth/revoke runs: the refresh fails and no token is accepted', async () => {
       await restartGated();
       const first = await exchange(await getCode());
@@ -446,14 +461,18 @@ describe('a reused authorization code', () => {
         refresh_token: first.refresh_token,
         client_id: CLIENT,
       });
-      await entered;
-      const revoked = await fetch(`${base}/oauth/revoke`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ token: first.access_token }),
-      });
-      expect(revoked.status).toBe(200);
-      release();
+      try {
+        await within(entered, 5_000, 'the refresh never reached the store step');
+        const revoked = await fetch(`${base}/oauth/revoke`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ token: first.access_token }),
+        });
+        expect(revoked.status).toBe(200);
+      } finally {
+        release();
+        await refresh.catch(() => undefined); // nothing outlives the test
+      }
       const res = await refresh;
       expect(res.status).toBe(400);
       expect(((await res.json()) as { error: string }).error).toBe('invalid_grant');
@@ -469,30 +488,39 @@ describe('a reused authorization code', () => {
         refresh_token: first.refresh_token,
         client_id: CLIENT,
       });
-      await entered;
-      expect((await post(exchangeBody(code))).status).toBe(400);
-      release();
+      try {
+        await within(entered, 5_000, 'the refresh never reached the store step');
+        expect((await post(exchangeBody(code))).status).toBe(400);
+      } finally {
+        release();
+        await refresh.catch(() => undefined); // nothing outlives the test
+      }
       expect((await refresh).status).toBe(400);
       for (const rec of await stateTokens()) expect(rec.revokedAt).toBeTypeOf('number');
     });
   });
 
-  it('a refresh with an unknown token answers invalid_grant and does not rewrite the state file', async () => {
+  it('a refresh with an unknown token answers invalid_grant and writes no state file', async () => {
     const statePath = path.join(ctx.root, '_brainstem', 'state.json');
-    const stamp = async () => {
-      const st = await fs.stat(statePath, { bigint: true });
-      return `${st.ino}:${st.mtimeNs}:${st.size}`;
-    };
     await exchange(await getCode());
-    const before = await stamp();
-    const res = await post({
-      grant_type: 'refresh_token',
-      refresh_token: randomToken(),
-      client_id: CLIENT,
-    });
-    expect(res.status).toBe(400);
-    expect(((await res.json()) as { error: string }).error).toBe('invalid_grant');
-    expect(await stamp()).toBe(before);
+    const realRename = fs.rename.bind(fs);
+    let stateWrites = 0;
+    const spy = vi.spyOn(fs, 'rename').mockImplementation((async (a: string, b: string) => {
+      if (b === statePath) stateWrites++;
+      return realRename(a, b);
+    }) as never);
+    try {
+      const res = await post({
+        grant_type: 'refresh_token',
+        refresh_token: randomToken(),
+        client_id: CLIENT,
+      });
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toBe('invalid_grant');
+    } finally {
+      spy.mockRestore();
+    }
+    expect(stateWrites).toBe(0);
   });
 
   it('every row of a state file produced by real grants has only the 0.9.0 keys', async () => {

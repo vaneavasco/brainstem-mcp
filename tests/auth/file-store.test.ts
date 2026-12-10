@@ -91,60 +91,101 @@ describe('FileTokenStore', () => {
 
   it('a read held open mid-reload does not undo a write queued after it', async () => {
     // A second instance changes the file, so the first one's next read RELOADS it. That reload
-    // is held open (its file read finishes late) while a write is queued behind it; the write's
-    // rename is held too, so the held read can finish between the rename and the write's own
-    // stamp. A read outside the queue would then replace the document with the older content.
+    // is held open (its file read finishes late) while a write is queued behind it. Every call
+    // the store makes on the file is counted while it runs, and the write's rename is held, so
+    // "the write is blocked behind the read" and "the write got as far as its rename" are two
+    // states the test can tell apart without a clock: the first has no file call in flight and
+    // no rename held, the second has the rename held. The held read is released only after
+    // that, so a read outside the queue ends up replacing the document between the write's
+    // rename and its stamp.
     const store = await FileTokenStore.open(file);
     await store.putToken('seed', tok());
     const other = await FileTokenStore.open(file);
     await other.putToken('ext', tok());
-    const realRename = fs.rename.bind(fs);
-    const realReadFile = fs.readFile.bind(fs);
+    const real = {
+      stat: fs.stat.bind(fs),
+      writeFile: fs.writeFile.bind(fs),
+      rename: fs.rename.bind(fs),
+      readFile: fs.readFile.bind(fs),
+    };
+    let inFlight = 0;
+    const counted = async <T>(run: () => Promise<T>): Promise<T> => {
+      inFlight++;
+      try {
+        return await run();
+      } finally {
+        inFlight--;
+      }
+    };
     let readHeld = false;
     let readGate: (() => void) | undefined;
     let renameHeld = false;
     const renameGates: Array<() => void> = [];
-    const readSpy = vi.spyOn(fs, 'readFile').mockImplementation((async (
-      p: unknown,
-      o?: unknown,
-    ) => {
-      const content = await realReadFile(p as string, o as never);
-      if (p === file && !readHeld) {
-        readHeld = true;
-        await new Promise<void>((resolve) => {
-          readGate = resolve;
-        });
-      }
-      return content;
-    }) as never);
-    const renameSpy = vi.spyOn(fs, 'rename').mockImplementation((async (a: string, b: string) => {
-      await realRename(a, b);
-      if (b === file) {
-        renameHeld = true;
-        await new Promise<void>((resolve) => renameGates.push(resolve));
-      }
-    }) as never);
-    const until = async (cond: () => boolean, ms: number): Promise<void> => {
-      const end = Date.now() + ms;
-      while (!cond() && Date.now() < end) await new Promise((r) => setTimeout(r, 5));
-    };
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      const reader = store.getToken('ext');
-      await until(() => readHeld, 2_000);
-      const writer = store.putToken('w', tok());
-      // True only when the write does not wait for the read (the bug); never true otherwise.
-      await until(() => renameHeld, 300);
+    const releaseAll = (): void => {
       readGate?.();
-      timer = setInterval(() => {
-        while (renameGates.length > 0) renameGates.shift()?.();
-      }, 5);
-      expect((await reader)?.kind).toBe('access');
+      while (renameGates.length > 0) renameGates.shift()?.();
+    };
+    const spies = [
+      vi
+        .spyOn(fs, 'stat')
+        .mockImplementation(((p: never, o: never) => counted(() => real.stat(p, o))) as never),
+      vi
+        .spyOn(fs, 'writeFile')
+        .mockImplementation(((p: never, d: never, o: never) =>
+          counted(() => real.writeFile(p, d, o))) as never),
+      vi.spyOn(fs, 'readFile').mockImplementation((async (p: unknown, o?: unknown) => {
+        const content = await counted(() => real.readFile(p as never, o as never));
+        if (p === file && !readHeld) {
+          readHeld = true;
+          await new Promise<void>((resolve) => {
+            readGate = resolve;
+          });
+        }
+        return content;
+      }) as never),
+      vi.spyOn(fs, 'rename').mockImplementation((async (a: string, b: string) => {
+        await counted(() => real.rename(a as never, b as never));
+        if (b === file) {
+          renameHeld = true;
+          await new Promise<void>((resolve) => renameGates.push(resolve));
+        }
+      }) as never),
+    ];
+    const tick = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+    // At least one turn first (the queued write starts in a microtask), then until `cond`; the
+    // wall-clock limit only bounds a failure, it never decides an outcome.
+    const waitFor = async (cond: () => boolean, what: string): Promise<void> => {
+      const end = Date.now() + 10_000;
+      do {
+        await tick();
+        if (cond()) return;
+      } while (Date.now() < end);
+      throw new Error(what);
+    };
+    let reader: Promise<unknown> | undefined;
+    let writer: Promise<unknown> | undefined;
+    try {
+      reader = store.getToken('ext');
+      await waitFor(() => readHeld, 'the reload never reached its file read');
+      writer = store.putToken('w', tok());
+      // Quiet = nothing in flight at a turn of the event loop: whatever can run has run.
+      await waitFor(() => renameHeld || inFlight === 0, 'the store never went quiet');
+      readGate?.(); // the held read finishes now, after the write got as far as it could
+      let finished = false;
+      const both = Promise.allSettled([reader, writer]).then(() => {
+        finished = true;
+      });
+      await waitFor(() => {
+        releaseAll(); // the write's rename, whenever it gets there
+        return finished;
+      }, 'the read and the write never finished');
+      await both;
+      await reader;
       await writer;
     } finally {
-      clearInterval(timer);
-      readSpy.mockRestore();
-      renameSpy.mockRestore();
+      releaseAll();
+      for (const spy of spies) spy.mockRestore();
+      await Promise.allSettled([reader, writer]);
     }
     expect(await store.getToken('w')).toBeDefined();
     expect(await store.getToken('ext')).toBeDefined();
@@ -152,9 +193,15 @@ describe('FileTokenStore', () => {
   });
 
   describe('a step that changes nothing writes nothing', () => {
-    const stampNow = async (): Promise<string> => {
-      const st = await fs.stat(file, { bigint: true });
-      return `${st.ino}:${st.mtimeNs}:${st.size}`;
+    /** Counts renames onto the state file (every write of the store ends in one). */
+    const countStateWrites = (): { count: () => number; restore: () => void } => {
+      const realRename = fs.rename.bind(fs);
+      let n = 0;
+      const spy = vi.spyOn(fs, 'rename').mockImplementation((async (a: string, b: string) => {
+        if (b === file) n++;
+        return realRename(a, b);
+      }) as never);
+      return { count: () => n, restore: () => spy.mockRestore() };
     };
     const noGrant = { bound: () => false, mint: () => [] };
 
@@ -163,26 +210,27 @@ describe('FileTokenStore', () => {
       await store.putCode('exp', codeRec({ expiresAt: 1_000 }));
       await store.putCode('used', codeRec({ usedAt: 500 }));
       await store.putToken('r', tok({ kind: 'refresh', expiresAt: 9_000 }));
-      const before = await stampNow();
-      await new Promise((r) => setTimeout(r, 15));
-      const ops: Array<() => Promise<unknown>> = [
-        () => store.exchangeCode('missing', 100, 'f', noGrant),
-        () => store.exchangeCode('exp', 1_000, 'f', noGrant),
-        () => store.exchangeCode('used', 100, 'f', noGrant),
-        () => store.rotateRefresh('missing', 'c', 100, 60, () => []),
-        () => store.issueCode('missing', 'x', codeRec()),
-        () => store.touchToken('missing', 5),
-        () => store.deletePending('missing'),
-        () => store.revokeFamily('nobody', 100),
-        () => store.sweepExpired(0),
-        () => store.getToken('r'),
-      ];
-      for (const op of ops) {
-        await op();
-        expect(await stampNow()).toBe(before);
+      const writes = countStateWrites();
+      try {
+        const ops: Array<() => Promise<unknown>> = [
+          () => store.exchangeCode('missing', 100, 'f', noGrant),
+          () => store.exchangeCode('exp', 1_000, 'f', noGrant),
+          () => store.exchangeCode('used', 100, 'f', noGrant),
+          () => store.rotateRefresh('missing', 'c', 100, 60, () => []),
+          () => store.issueCode('missing', 'x', codeRec()),
+          () => store.touchToken('missing', 5),
+          () => store.deletePending('missing'),
+          () => store.revokeFamily('nobody', 100),
+          () => store.sweepExpired(0),
+          () => store.getToken('r'),
+        ];
+        for (const op of ops) await op();
+        expect(writes.count()).toBe(0);
+        await store.putToken('r2', tok());
+        expect(writes.count()).toBe(1); // a real change still writes
+      } finally {
+        writes.restore();
       }
-      await store.putToken('r2', tok());
-      expect(await stampNow()).not.toBe(before); // a real change still writes
     });
 
     it('answers a step that changes nothing even when the disk refuses writes', async () => {

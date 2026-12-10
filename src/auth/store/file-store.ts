@@ -414,10 +414,11 @@ export { StoreCorruptError };
 /**
  * Atomically writes the empty v1 document to `filePath` (creating its parent
  * directory), which is how `revoke-all --reset` clears the auth state and how
- * a corrupt file is recovered. Deliberately a *write*, not an unlink: a
- * running app only notices a change through the file's stamp (inode,
- * modification time and size), and a rewrite through the same tmp+rename path
- * changes all three.
+ * a corrupt file is recovered. Deliberately a *write*, not an unlink: builds
+ * before the missing-file check in `reloadIfChanged` kept their in-memory
+ * document — and every token in it — when the file vanished, and a running app
+ * otherwise notices a change through the file's stamp (inode, modification
+ * time and size), which a write through the same tmp+rename path changes.
  */
 export async function writeEmptyStateFile(filePath: string): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
