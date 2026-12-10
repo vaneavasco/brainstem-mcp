@@ -92,7 +92,8 @@ interface Folder {
   /** True while this folder's last listing failed or could not be confirmed: what is recorded
    *  for it may be out of date (for a new folder: nothing is recorded yet). Both modes. */
   unconfirmed: boolean;
-  /** Regular files by name; the value is the `size:mtimeMs` stamp in polling mode, else ''. */
+  /** Regular files by name; the value is the `size:mtimeMs` stamp in polling mode and, in events
+   *  mode, while the folder has no watch (`stamping`); otherwise '' (no stamp recorded). */
   files: Map<string, string>;
   subs: Set<string>;
 }
@@ -105,11 +106,11 @@ type Probe =
   | { state: 'gone' }
   | { state: 'error'; error: unknown };
 
-/** A folder's listing and, in polling mode, its files' stamps, used only once confirmed. */
+/** A folder's listing and, for a stamped folder, its files' stamps, used only once confirmed. */
 interface Survey {
   listing: Map<string, Kind>;
-  /** null in events mode; in polling mode a stamp per readable file, null for an unreadable one,
-   *  no entry for a file that is gone or no longer a regular file. */
+  /** null when the folder is not stamped (`stamping`); else a stamp per readable file, null for
+   *  an unreadable one, no entry for a file that is gone or no longer a regular file. */
   stamps: Map<string, string | null> | null;
 }
 
@@ -188,17 +189,23 @@ const byRel = (a: Folder, b: Folder): number => (a.rel < b.rel ? -1 : a.rel > b.
  * |                           | retried at once                    | by its parent's listing    |
  * | unreadable, unconfirmable | unconfirmed: what was read is not used, what is known is kept |
  * |                           | with its watch, counts in `failed`, reported once             |
- * | not watchable, or its     | failed: still listed, counts in `failed`. One episode per     |
- * | watch broke               | failure: reported once, its resume reported once (the first   |
- * |                           | tick that finds the watch opened again alive); further breaks |
- * |                           | are silent until the watch has held for `settleTicks` ticks   |
+ * | not watchable, or its     | failed: still listed, counts in `failed`, and compared by     |
+ * | watch broke               | stamps like a folder in polling mode (`stamping`: the first   |
+ * |                           | tick records, later ones report `update`s; dropped once it is |
+ * |                           | watched again). One episode per failure: reported once, its   |
+ * |                           | resume reported once (the first tick that finds the watch     |
+ * |                           | opened again alive); further breaks are silent until the      |
+ * |                           | watch has held for `settleTicks` ticks                        |
  * | retried by                | the retry timer (`retryMs`) and its own next event; polling:  |
  * |                           | the next pass (a pass stops at a lost root)                   |
  *
- * No watch is opened on a path whose `lstat` does not show a real directory. A retry tick that
- * brings any folder back (a watch that held, a listing confirmed again, a lost root found again)
- * reports one `WATCH_RESUMED_CODE` error (events mode: it cannot see changed files from a
- * listing; the caller's reconcile does). Polling compares stamps and reports what changed itself.
+ * No watch is opened on a path whose `lstat` shows something other than a real directory, or
+ * answers gone; when that `lstat` fails with another error the watch is opened without an
+ * identity, and the confirmation after the folder's listing decides (`watchFolder`). A retry
+ * tick that brings any folder back (a watch that held, a listing confirmed again, a lost root
+ * found again) reports one `WATCH_RESUMED_CODE` error (events mode: a watched folder's listing
+ * does not show changed files; the caller's reconcile does). Polling compares stamps and reports
+ * what changed itself.
  * Replacement (identity) is not checked in polling mode, nor on a disk whose folder identity is
  * not stable (`identityOff`).
  */
@@ -575,7 +582,7 @@ export class FolderWatcher {
   }
 
   /**
-   * Lists `folder` (ignored names and links left out), `lstat`s its files in polling mode, then
+   * Lists `folder` (ignored names and links left out), `lstat`s its files if it is stamped, then
    * confirms the folder. Returns null when nothing read may be used; the failure, or what the
    * confirmation found, has been dealt with then. Errors of single files are reported only once
    * the folder is confirmed, so nothing read through a link is reported either.
@@ -673,6 +680,8 @@ export class FolderWatcher {
       folder.handle = handle;
       folder.failed = false;
       folder.held = 0;
+      // Watched again: its events say what changes, and stamps would only go stale.
+      for (const name of folder.files.keys()) folder.files.set(name, '');
     } catch (error) {
       folder.failed = true;
       this.failOnce(watchKey(folder.rel), error);
@@ -716,12 +725,19 @@ export class FolderWatcher {
     }
   }
 
-  /** One `lstat` per listed file in polling mode (bounded concurrency); null in events mode. */
+  /** Whether a listing of `folder` compares its files by stamps: always in polling mode; in events
+   *  mode while it has no watch (`failed`), so that an edit, which a listing alone cannot show, is
+   *  found by the retry tick and not only by the timed reconcile. */
+  private stamping(folder: Folder): boolean {
+    return this.pollMs !== null || folder.failed;
+  }
+
+  /** One `lstat` per listed file of a stamped folder (bounded concurrency); else null. */
   private async stampAll(
     folder: Folder,
     listing: Map<string, Kind>,
   ): Promise<Map<string, Probe> | null> {
-    if (this.pollMs === null) return null;
+    if (!this.stamping(folder)) return null;
     const out = new Map<string, Probe>();
     const names = [...listing].filter(([, kind]) => kind === 'file').map(([name]) => name);
     let next = 0;
@@ -780,8 +796,10 @@ export class FolderWatcher {
   }
 
   /**
-   * Bring `folder` in line with a fresh, confirmed listing. `stamps` (polling) decides `update`s
-   * from stamp changes; `queued` (events) names the known files an event mentioned.
+   * Bring `folder` in line with a fresh, confirmed listing. `stamps` (a stamped folder) decides
+   * `update`s from stamp changes; `queued` (events) names the known files an event mentioned, and
+   * decides for a known file with no stamp recorded yet (events mode: the folder had a watch),
+   * whose stamp is then recorded.
    */
   private async reconcile(
     folder: Folder,
@@ -804,7 +822,7 @@ export class FolderWatcher {
     // Events mode: a known subfolder an event named (every one, for a nameless event) may have
     // been replaced by another of the same name; one `lstat` each tells. A replaced one is
     // dropped here and added again by the loop below.
-    if (stamps === null && queued.size > 0) {
+    if (this.pollMs === null && queued.size > 0) {
       for (const name of [...folder.subs]) {
         if (listing.get(name) !== 'dir' || !(queued.has(name) || queued.has(null))) continue;
         const probe = await this.probe(path.join(folder.abs, name));
@@ -825,9 +843,11 @@ export class FolderWatcher {
         if (known === undefined) {
           folder.files.set(name, stamp);
           this.emit('create', rel);
-        } else if (stamps ? known !== stamp : queued.has(name)) {
+        } else if (stamps && known !== '' ? known !== stamp : queued.has(name)) {
           folder.files.set(name, stamp);
           this.emit('update', rel);
+        } else if (known !== stamp) {
+          folder.files.set(name, stamp); // its first stamp: recorded, not compared
         }
       } else if (!folder.subs.has(name)) {
         folder.subs.add(name);
@@ -1014,7 +1034,9 @@ export class FolderWatcher {
    * - A folder in a watch-failure episode whose watch is alive only counts (`held`): the first
    *   such tick of the episode reports its resume, `settleTicks` of them in a row end it. Any
    *   other folder that is `failed` or `unconfirmed` gets its identity and a watch if it has none
-   *   (silently within an episode), and is listed and reconciled.
+   *   (silently within an episode), and is listed and reconciled; one still without a watch is
+   *   also compared by stamps (`stamping`: one `lstat` per file, what a polling pass costs), so
+   *   an edit in it is reported at the next tick.
    * One `WATCH_RESUMED_CODE` error when at least one folder came back in this tick: the first
    * alive tick of an episode, a folder watched and confirmed again outside an episode, or the
    * lost root found again (with or without a watch: what changed while it was gone was missed

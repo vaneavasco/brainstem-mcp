@@ -1370,6 +1370,72 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     expect(f.events).toEqual([{ type: 'create', path: 'bad/e.md' }]);
   });
 
+  it('a folder whose watch cannot be opened is compared by stamps at every tick: edits are updates', async () => {
+    await write('bad/b.md', 'one');
+    await write('bad/c.md', 'two');
+    const failFor = ['bad'];
+    const f = start({ retryMs: BY_HAND, settleTicks: 3 }, failFor);
+    await f.watcher.ready;
+    expect(codes(f)).toEqual(['ENOSPC']);
+    // Nothing changed: nothing reported.
+    await tick(f.watcher);
+    expect(f.events).toEqual([]);
+    // Another size.
+    await write('bad/b.md', 'one, and longer');
+    await tick(f.watcher);
+    expect(f.events).toEqual([{ type: 'update', path: 'bad/b.md' }]);
+    f.events.length = 0;
+    await tick(f.watcher);
+    expect(f.events).toEqual([]);
+    // The same size, a later modification time.
+    const c = path.join(root, 'bad', 'c.md');
+    await fs.writeFile(c, 'TWO');
+    const later = new Date(Date.now() + 60_000);
+    await fs.utimes(c, later, later);
+    await tick(f.watcher);
+    expect(f.events).toEqual([{ type: 'update', path: 'bad/c.md' }]);
+    expect(codes(f)).toEqual(['ENOSPC']);
+    // Its watch opens: what was recorded is dropped, and no tick looks at its files any more.
+    failFor.length = 0;
+    const badAbs = path.join(root, 'bad');
+    let fileLstats = 0;
+    const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(fs, 'lstat').mockImplementation(((p: string, ...rest: unknown[]) => {
+      if (path.dirname(path.resolve(String(p))) === badAbs) fileLstats += 1;
+      return real(p, ...rest);
+    }) as never);
+    try {
+      await tick(f.watcher); // opens it
+      await tick(f.watcher); // finds it alive
+    } finally {
+      spy.mockRestore();
+    }
+    expect(f.opens.get('bad')).toBe(1);
+    expect(codes(f)).toEqual(['ENOSPC', WATCH_RESUMED_CODE]);
+    expect(fileLstats).toBe(0);
+    const files = (
+      f.watcher as unknown as { folders: Map<string, { files: Map<string, string> }> }
+    ).folders.get('bad')?.files;
+    expect([...(files?.values() ?? [])]).toEqual(['', '']);
+  });
+
+  it('a folder that lost its watch has its stamps recorded by the first tick, compared after it', async () => {
+    await write('keep/a.md', 'one');
+    const failFor: string[] = [];
+    const f = start({ retryMs: BY_HAND, settleTicks: 3 }, failFor);
+    await f.watcher.ready;
+    failFor.push('keep');
+    f.handleErrors.get('keep')?.(Object.assign(new Error('watch broke'), { code: 'EBROKE' }));
+    await f.watcher.whenIdle();
+    // The first tick cannot open it again: it records what it finds and reports nothing.
+    await tick(f.watcher);
+    expect(f.events).toEqual([]);
+    await write('keep/a.md', 'one, and longer');
+    await tick(f.watcher);
+    expect(f.events).toEqual([{ type: 'update', path: 'keep/a.md' }]);
+    expect(codes(f)).toEqual(['EBROKE']);
+  });
+
   it('a folder whose watch broke gets a new watch from the retry timer', async () => {
     await write('keep/a.md');
     const f = start({ retryMs: BY_HAND, settleTicks: 3 });
