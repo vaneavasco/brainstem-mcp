@@ -359,3 +359,89 @@ describe('a vault inside folders that are themselves reserved or hidden names', 
     expect((await vault.list('', { depth: 10 })).map((e) => e.path)).toContain('notes/a.md');
   });
 });
+
+describe.each(ENGINES)('a link that leads to the vault root ($name engine)', (engine) => {
+  let root: string;
+  let vault: LocalFSAdapter;
+  const exists = (p: string) =>
+    fs.lstat(path.join(root, p)).then(
+      () => true,
+      () => false,
+    );
+
+  beforeEach(async () => {
+    root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-rootlink-')));
+    await fs.mkdir(path.join(root, '_brainstem'));
+    await fs.writeFile(path.join(root, '_brainstem', 'instructions.md'), RESERVED_TEXT);
+    vault = await LocalFSAdapter.create(root, { ripgrepPath: engine.ripgrepPath });
+    await vault.write('notes/a.md', 'ordinary needle\n');
+    // A relative link on POSIX; a junction on Windows needs an absolute target.
+    await fs.symlink(
+      process.platform === 'win32' ? root : '..',
+      path.join(root, 'notes', 'up'),
+      'junction',
+    );
+    await fs.symlink(root, path.join(root, 'notes', 'loop'), 'junction');
+  });
+
+  afterEach(async () => {
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  describe.each(['notes/up', 'notes/loop'])('through %s, with _brainstem present', (lnk) => {
+    it('list and search with the link as base are refused', async () => {
+      expect(await code(vault.list(lnk, { depth: 3 }))).toBe('INVALID_PATH');
+      expect(await code(vault.search('needle', { pathPrefix: lnk }))).toBe('INVALID_PATH');
+    });
+
+    it('read, exists and hashOf of the reserved file behind it are refused', async () => {
+      expect(await code(vault.read(`${lnk}/_brainstem/instructions.md`))).toBe('INVALID_PATH');
+      expect(await code(vault.exists(`${lnk}/_brainstem/instructions.md`))).toBe('INVALID_PATH');
+      expect(await code(vault.hashOf(`${lnk}/_brainstem/instructions.md`))).toBe('INVALID_PATH');
+    });
+  });
+
+  describe('with _brainstem absent', () => {
+    beforeEach(async () => {
+      await fs.rm(path.join(root, '_brainstem'), { recursive: true });
+    });
+
+    it('write, move into and delete into the root are refused and create nothing', async () => {
+      expect(await code(vault.write('notes/up/_brainstem/instructions.md', 'x\n'))).toBe(
+        'INVALID_PATH',
+      );
+      expect(await code(vault.move('notes/a.md', 'notes/up/_brainstem/x.md'))).toBe('INVALID_PATH');
+      expect(await exists('notes/a.md')).toBe(true);
+      expect(await exists('_brainstem')).toBe(false);
+    });
+
+    it('a .trash link to the root refuses the delete of a nested note', async () => {
+      await vault.write('notes/_brainstem/instructions.md', 'nested\n');
+      await fs.mkdir(path.join(root, '.trash'));
+      await fs.symlink(root, path.join(root, '.trash', 'notes'), 'junction');
+      expect(await code(vault.softDelete('notes/_brainstem/instructions.md', true))).toBe(
+        'INVALID_PATH',
+      );
+      expect(await exists('notes/_brainstem/instructions.md')).toBe(true);
+      expect(await exists('_brainstem')).toBe(false);
+    });
+  });
+
+  it('an ordinary place reached through the root link still works', async () => {
+    expect((await vault.read('notes/up/notes/a.md')).body).toContain('ordinary needle');
+    const names = (await vault.list('notes/up/notes')).map((e) => e.path);
+    expect(names).toContain('notes/up/notes/a.md');
+  });
+
+  it('deleting the link itself is refused and the link stays', async () => {
+    expect(await code(vault.softDelete('notes/up', true))).toBe('INVALID_PATH');
+    expect(await exists('notes/up')).toBe(true);
+  });
+
+  it('ordinary writes into new folders and deletes into a new .trash still work', async () => {
+    await vault.write('fresh/deep/new.md', 'new\n');
+    expect(await exists('fresh/deep/new.md')).toBe(true);
+    await vault.softDelete('fresh/deep/new.md', true);
+    expect(await exists('.trash/fresh/deep/new.md')).toBe(true);
+  });
+});

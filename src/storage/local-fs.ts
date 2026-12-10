@@ -370,11 +370,14 @@ export class LocalFSAdapter implements StorageAdapter {
     // hung there for hours, on the very test that guards reads against FIFOs — a guard that runs
     // after this check). A leaf that is neither a folder nor a symlink cannot change where the
     // path leads, so only its parent is resolved; the leaf's own name is appended unchanged.
-    let leaf: string | null = null;
+    // `tail` holds the components below `probe` that are not resolved: the unresolved leaf, then
+    // (as the loop climbs past a missing folder) each component that does not exist yet. They are
+    // joined back onto the real prefix, so the checks judge the WHOLE path, not just what exists.
+    const tail: string[] = [];
     try {
       const probed = await fs.lstat(absPath);
       if (!probed.isDirectory() && !probed.isSymbolicLink()) {
-        leaf = path.basename(absPath);
+        tail.push(path.basename(absPath));
         probe = path.dirname(absPath);
       }
     } catch {
@@ -383,9 +386,14 @@ export class LocalFSAdapter implements StorageAdapter {
     for (;;) {
       try {
         const real = await fs.realpath(probe);
-        const resolved = leaf === null ? real : path.join(real, leaf);
+        const resolved = tail.length === 0 ? real : path.join(real, ...tail);
         if (resolved !== this.root && !resolved.startsWith(this.root + path.sep)) {
           throw new VaultError('INVALID_PATH', 'Path resolves outside the vault root.');
+        }
+        // A link that leads to the vault root cannot be a path: the walkers and the search glob
+        // judge names relative to the typed base, and would show the root's reserved folder.
+        if (resolved === this.root && absPath !== this.root) {
+          throw new VaultError('INVALID_PATH', 'Path leads to a location that is not accessible.');
         }
         if (isPolicyForbidden(this.rel(resolved), opts)) {
           throw new VaultError('INVALID_PATH', 'Path leads to a location that is not accessible.');
@@ -394,9 +402,9 @@ export class LocalFSAdapter implements StorageAdapter {
       } catch (error) {
         if (error instanceof VaultError) throw error;
         if (!isEnoent(error)) throw new VaultError('IO', 'Could not resolve path.');
-        leaf = null;
         const parent = path.dirname(probe);
         if (parent === probe) throw new VaultError('IO', 'Could not resolve vault root.');
+        tail.unshift(path.basename(probe));
         probe = parent;
       }
     }
