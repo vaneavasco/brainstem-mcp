@@ -9,6 +9,7 @@ import {
   bundledRipgrepWarning,
   isUsablePathEntry,
   locateRipgrep,
+  pathRipgrepWarning,
   resolveOnPath,
 } from '../../src/storage/ripgrep-locate.ts';
 
@@ -252,6 +253,14 @@ describe('bundledRipgrepWarning', () => {
   it('says PATH is tried for any other reason', () => {
     expect(bundledRipgrepWarning('EACCES')).toBe(
       'the bundled ripgrep could not be run; trying PATH, then the built-in engine',
+    );
+  });
+});
+
+describe('pathRipgrepWarning', () => {
+  it('says the builtin engine is used', () => {
+    expect(pathRipgrepWarning()).toBe(
+      'an rg found on PATH could not be run; regex search uses the built-in engine',
     );
   });
 });

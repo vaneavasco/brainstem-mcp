@@ -8,7 +8,7 @@ import { StoreCorruptError } from './auth/store/types.ts';
 import { ConfigError, loadConfig } from './config.ts';
 import { createLogger } from './logger.ts';
 import { startServer } from './server.ts';
-import { locateRipgrep } from './storage/ripgrep-locate.ts';
+import { locateRipgrep, pathRipgrepWarning } from './storage/ripgrep-locate.ts';
 import { scanLeftoverJournals } from './storage/transaction.ts';
 import { waitForPublicUrl, watchPublicUrl } from './tunnel/public-url-file.ts';
 import { writeConnectionNote, writeInstanceFile } from './vault/connection-note.ts';
@@ -134,14 +134,12 @@ async function main(): Promise<void> {
 
   // Located once at boot by locateRipgrep and handed to the adapter; ripgrep is recommended, not
   // required — regex search still works either way through the builtin engine
-  // (src/vault/safe-regex.ts) — so this is one info line, not a warning. The same fact reaches the model via ripgrepAbsentInstructionsNote
-  // below and `brainstem_ping`'s `search.regexEngine`.
+  // (src/vault/safe-regex.ts) — so this is one info line, not a warning. The same fact reaches
+  // the model via ripgrepAbsentInstructionsNote below and `brainstem_ping`'s
+  // `search.regexEngine`.
   const nativeSearch = runtime.adapter.capabilities().nativeSearch;
   if (ripgrep.pathError) {
-    logger.warn(
-      { reason: ripgrep.pathError },
-      'an rg found on PATH could not be run; regex search uses the built-in engine',
-    );
+    logger.warn({ reason: ripgrep.pathError }, pathRipgrepWarning());
   }
   if (ripgrep.location) {
     logger.info(

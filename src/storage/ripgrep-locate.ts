@@ -26,7 +26,10 @@ export interface RipgrepProbe {
   location: RipgrepLocation | null;
   /** Only when a bundled binary for this platform exists on disk and could not be used. */
   bundledError?: string;
-  /** Only when a file named `rg` was found on PATH and could not be used (a short code, never a path). */
+  /**
+   * Only when a file named `rg` was found on PATH and could not be used (a short code, never a
+   * path).
+   */
   pathError?: string;
 }
 export interface LocateRipgrepOptions {
@@ -199,6 +202,11 @@ export function bundledRipgrepWarning(reason: string): string {
   return reason === 'timeout'
     ? 'the bundled ripgrep did not answer in time; regex search uses the built-in engine'
     : 'the bundled ripgrep could not be run; trying PATH, then the built-in engine';
+}
+
+/** The log line for an `rg` found on PATH that could not be run. */
+export function pathRipgrepWarning(): string {
+  return 'an rg found on PATH could not be run; regex search uses the built-in engine';
 }
 
 export async function locateRipgrep(opts: LocateRipgrepOptions = {}): Promise<RipgrepProbe> {

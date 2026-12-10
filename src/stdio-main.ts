@@ -22,7 +22,11 @@ import {
   realpathOrClosestAncestor,
   resolveLocalStateDir,
 } from './storage/local-state.ts';
-import { bundledRipgrepWarning, locateRipgrep } from './storage/ripgrep-locate.ts';
+import {
+  bundledRipgrepWarning,
+  locateRipgrep,
+  pathRipgrepWarning,
+} from './storage/ripgrep-locate.ts';
 import { scanLeftoverJournals } from './storage/transaction.ts';
 import {
   createInstructionsProvider,
@@ -358,10 +362,7 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
     );
   }
   if (ripgrep.pathError) {
-    logger.warn(
-      { reason: ripgrep.pathError },
-      'an rg found on PATH could not be run; regex search uses the built-in engine',
-    );
+    logger.warn({ reason: ripgrep.pathError }, pathRipgrepWarning());
   }
   if (ripgrep.location) {
     logger.info(
