@@ -14,6 +14,9 @@ const SECRET_KEYS = [
   'refresh_token_enc',
 ];
 
+// Note: `*.*.code` does not reach into array elements, so a `code` inside the inner errors of an
+// AggregateError (`err.errors[0].code`) is not covered by the paths below; that was so before
+// `errorCode` existed.
 function redactPaths(): string[] {
   const paths: string[] = [];
   for (const key of SECRET_KEYS) {
@@ -34,8 +37,19 @@ const ERROR_CODE_SHAPE = /^[A-Z][A-Z0-9_]{1,39}$/;
  *  cannot drop it. */
 function serializeError(error: unknown): pino.SerializedError {
   const serialized = pino.stdSerializers.err(error as Error);
-  const code = (error as { code?: unknown } | null | undefined)?.code;
-  return typeof code === 'string' && ERROR_CODE_SHAPE.test(code)
+  // A serializer must never throw because of what it was given: `code` can be a getter that
+  // throws, and a log call inside a `catch` that throws skips whatever follows it.
+  let code: unknown;
+  try {
+    code = (error as { code?: unknown } | null | undefined)?.code;
+  } catch {
+    return serialized;
+  }
+  // `serialized === error` when pino did not take the value for an error: never write into the
+  // caller's own object
+  return serialized !== (error as unknown) &&
+    typeof code === 'string' &&
+    ERROR_CODE_SHAPE.test(code)
     ? Object.assign(serialized, { errorCode: code })
     : serialized;
 }

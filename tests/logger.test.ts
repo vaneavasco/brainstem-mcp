@@ -99,6 +99,36 @@ describe('createLogger: an error in { err }', () => {
     expect(raw).not.toContain(String(code));
   });
 
+  it('does not throw, and adds no errorCode, when the error has a throwing own code getter', () => {
+    const error = new Error('getter error');
+    Object.defineProperty(error, 'code', {
+      get() {
+        throw new Error('boom');
+      },
+      enumerable: false,
+    });
+    const sink = collect();
+    expect(() => createLogger('info', sink.stream).error({ err: error }, 'failed')).not.toThrow();
+    const entry = JSON.parse(sink.lines().join('\n')) as { err: Record<string, unknown> };
+    expect(entry.err).toMatchObject({ type: 'Error', message: 'getter error' });
+    expect('errorCode' in entry.err).toBe(false);
+  });
+
+  it('does not throw, and adds no errorCode, when the error class has a throwing code getter', () => {
+    class Odd extends Error {
+      get code(): string {
+        throw new Error('boom');
+      }
+    }
+    const sink = collect();
+    expect(() =>
+      createLogger('info', sink.stream).error({ err: new Odd('class getter') }, 'failed'),
+    ).not.toThrow();
+    const entry = JSON.parse(sink.lines().join('\n')) as { err: Record<string, unknown> };
+    expect(entry.err).toMatchObject({ message: 'class getter' });
+    expect('errorCode' in entry.err).toBe(false);
+  });
+
   it('is as before for an error without a code', () => {
     const { entry } = logged(new Error('plain'));
     expect(Object.keys(entry.err).sort()).toEqual(['message', 'stack', 'type']);
