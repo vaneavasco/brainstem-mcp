@@ -850,6 +850,19 @@ describe.skipIf(process.platform === 'win32' || process.getuid?.() === 0).each(r
       });
     });
 
+    it('does not stop a search whose files are named: it can be entered, not listed', async () => {
+      await fs.mkdir(path.join(root, 'enter'));
+      await fs.writeFile(path.join(root, 'enter', 'c.md'), 'needle-named\n');
+      await fs.chmod(path.join(root, 'enter'), 0o311);
+      try {
+        const v = await LocalFSAdapter.create(root, { ripgrepPath });
+        const hits = await v.search('needle', { pathPrefix: 'enter', paths: ['enter/c.md'] });
+        expect(hits.map((h) => h.path)).toEqual(['enter/c.md']);
+      } finally {
+        await fs.chmod(path.join(root, 'enter'), 0o755);
+      }
+    });
+
     it('is one clear error when it is the folder listed', async () => {
       await withLockedFolder(async (v) => {
         const err = await failure(v.list('locked'));

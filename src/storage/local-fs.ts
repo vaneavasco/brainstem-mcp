@@ -1011,12 +1011,16 @@ export class LocalFSAdapter implements StorageAdapter {
       throw new VaultError('INVALID_INPUT', `${prefix} is a file, not a folder.`);
 
     // One probe for both engines: a search root that cannot be opened is one clear error, not an
-    // empty result (ripgrep) or a raw Node error with the vault's location in it (builtin).
-    try {
-      await (await fs.opendir(prefixAbs)).close();
-    } catch (error) {
-      if (!isEnoent(error)) throw new VaultError('IO', `Could not read folder ${prefix || '/'}.`);
-      throw new VaultError('NOT_FOUND', `${prefix || '/'} does not exist.`);
+    // empty result (ripgrep) or a raw Node error with the vault's location in it (builtin). Not
+    // when the files to search are named: nothing is listed then, and a folder that can be
+    // entered but not listed must not fail a search of files that can be read.
+    if (paths === undefined) {
+      try {
+        await (await fs.opendir(prefixAbs)).close();
+      } catch (error) {
+        if (!isEnoent(error)) throw new VaultError('IO', `Could not read folder ${prefix || '/'}.`);
+        throw new VaultError('NOT_FOUND', `${prefix || '/'} does not exist.`);
+      }
     }
 
     const matches = this.rg
