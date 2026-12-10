@@ -50,4 +50,57 @@ describe('createLogger', () => {
     }
     expect(raw).toContain('[REDACTED]');
   });
+
+  it('redacts a top-level code and a nested code (the OAuth authorization code)', () => {
+    const sink = collect();
+    const log = createLogger('info', sink.stream);
+    log.info({ code: 'top-secret-x', body: { code: 'nested-secret-x' } }, 'oauth');
+    const raw = sink.lines().join('\n');
+    expect(raw).not.toContain('top-secret-x');
+    expect(raw).not.toContain('nested-secret-x');
+    expect(raw).toContain('[REDACTED]');
+  });
+});
+
+describe('createLogger: an error in { err }', () => {
+  const logged = (error: Error): { raw: string; entry: { err: Record<string, unknown> } } => {
+    const sink = collect();
+    createLogger('info', sink.stream).error({ err: error }, 'failed');
+    const raw = sink.lines().join('\n');
+    return { raw, entry: JSON.parse(raw) };
+  };
+
+  it('carries an identifier-shaped code as errorCode, while err.code stays redacted', () => {
+    const { entry } = logged(Object.assign(new Error('no space left'), { code: 'ENOSPC' }));
+    expect(entry.err.errorCode).toBe('ENOSPC');
+    expect(entry.err.code).toBe('[REDACTED]');
+    expect(entry.err).toMatchObject({ type: 'Error', message: 'no space left' });
+    expect(typeof entry.err.stack).toBe('string');
+  });
+
+  it.each([['ERR_INVALID_URL'], ['UND_ERR_SOCKET'], ['WATCH_RESUMED'], ['CONFLICT']])(
+    'accepts %s',
+    (code) => {
+      expect(logged(Object.assign(new Error('x'), { code })).entry.err.errorCode).toBe(code);
+    },
+  );
+
+  it.each([
+    ['a base64url string of 43 characters', Buffer.alloc(32, 7).toString('base64url')],
+    ['a lower-case word', 'enospc'],
+    ['mixed case', 'Enospc'],
+    ['text with a dash', 'ERR-INVALID'],
+    ['text with a dot', 'ERR.INVALID'],
+    ['more than 40 characters', `E${'A'.repeat(40)}`],
+    ['a number', 987654],
+  ])('adds no errorCode for %s, and the value appears nowhere', (_what, code) => {
+    const { raw, entry } = logged(Object.assign(new Error('x'), { code }));
+    expect('errorCode' in entry.err).toBe(false);
+    expect(raw).not.toContain(String(code));
+  });
+
+  it('is as before for an error without a code', () => {
+    const { entry } = logged(new Error('plain'));
+    expect(Object.keys(entry.err).sort()).toEqual(['message', 'stack', 'type']);
+  });
 });
