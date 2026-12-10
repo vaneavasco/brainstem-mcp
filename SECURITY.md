@@ -54,13 +54,25 @@ update itself. The binaries statically include PCRE2; the server never enables i
 `docs/superpowers/specs/2026-08-28-single-user-local-tunnel-design.md`, and the
 adversarial reviews that shaped the implementation are in `docs/reviews/`.
 
-The reserved folder `_brainstem/` and hidden (dot) folders are protected two ways, so that no
-spelling of a path and no link reaches them: the name rule (`isReservedName`,
-`src/storage/path-policy.ts`) covers another letter case or Unicode form of the name, and
-`assertInsideRoot` (`src/storage/local-fs.ts`), which every path operation passes (named search
-paths and `vault_transaction` included), resolves where the path really leads, so a Windows short
-name (`_BRAIN~1`) or a link inside the vault that points there is refused. Not covered: a hidden
-file reached by its own Windows short name (the last path component is not resolved, on purpose:
-resolving it opens the file); hard links to a file inside `_brainstem/`; a Linux process working
-over a shared Windows or macOS disk, where the system does not report the real name, so only the
-name rule applies; and the window between the check and the write.
+The reserved folder `_brainstem/` and hidden (dot) folders are protected so that no spelling of a
+path and no link reaches them. The name rule (`isReservedName`, `src/storage/path-policy.ts`)
+covers another letter case or Unicode form of the name. `assertInsideRoot`
+(`src/storage/local-fs.ts`), which every path operation passes (named search paths and
+`vault_transaction` included), resolves where the path really leads, the whole path and not only
+the part that exists yet, so a Windows short name (`_BRAIN~1`) or a link inside the vault that
+points there is refused; a link that leads to the vault root itself is refused as a path. The
+reserved folder is also recognised by identity (same device and file number), for disks that do not
+report real names. Listing, search, the index and the file watcher follow no links (the watcher and
+the index's own events do not pass `assertInsideRoot`: the watcher's `ignored` rule and
+`followSymlinks: false` cover them, and the index asks the adapter before it adds anything).
+
+Not covered:
+
+- The HTTP server in Docker Desktop on Windows or macOS (a Linux container working over the
+  host's disk), or a Linux host with the vault on an NTFS or FAT disk: the container cannot learn
+  real names, so a hidden folder typed by its Windows short name is not recognised there (the
+  reserved folder is, by identity).
+- A hidden file reached by its own Windows short name, on any Windows setup: the last path
+  component is not resolved, on purpose, because resolving it opens the file.
+- Hard links to a file inside `_brainstem/` or inside a hidden folder.
+- The window between the check and the write.
