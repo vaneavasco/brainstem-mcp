@@ -8,7 +8,8 @@
  *
  * It must never decide when to update or rebuild (that is `VaultGraph.ensureFresh`, which reads
  * `overflowed` and `notificationCount` from here), never touch the tag tables (`applyPending`
- * only reports that they need a rebuild), and never resolve a link any other way than through
+ * only returns that they need a rebuild; `VaultGraph.ensureFresh` marks them stale), and never
+ * resolve a link any other way than through
  * `NameTables.resolve` with the lookup `lookupOf` gave: a link's dependency record holds exactly
  * the tokens of that lookup. Its result after any sequence of changes equals a full rebuild of
  * the reference tables (graph-reference.ts).
@@ -31,6 +32,8 @@ export const INTERN_FLOOR = 10_000;
 export class IncrementalLinks implements LinkTables {
   private readonly index: FrontmatterIndex;
   private readonly names: NameTables;
+  /** Set by the first `rebuild`: this unit's copy of `VaultGraph`'s `builtVersion >= 0` (see the
+   *  invariant at `VaultGraph.ensureFresh`). Until then `onChange` only counts. */
   private built = false;
 
   private pendingNotes = new Set<string>();

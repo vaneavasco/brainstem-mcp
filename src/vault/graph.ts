@@ -167,6 +167,16 @@ export class VaultGraph {
    * before the first build, after more than `MAX_INCREMENTAL_CHANGES` changed paths (overflow),
    * or when the notifications received differ from the version distance (one was missed); an
    * incremental update in every other case.
+   *
+   * Invariant, split across two classes: `builtVersion` (here) and the incremental tables'
+   * pending paths, notification count and overflow flag describe the same moment, so they are
+   * reset together and only in two places: `fullRebuild` (`links.rebuild` resets the incremental
+   * side, then `builtVersion` is set) and the update branch below (`applyPending` clears the
+   * pending paths and the count, the overflow flag being false there, then `builtVersion` is
+   * set). `IncrementalLinks.built` is that unit's own copy of
+   * `builtVersion >= 0`, set by the same `rebuild`. Setting `builtVersion` anywhere else, or
+   * rebuilding or updating the link tables without setting it, puts the two out of step: the
+   * version-distance check would then skip a rebuild it needs or force one it does not.
    */
   private ensureFresh(): void {
     const version = this.index.version;

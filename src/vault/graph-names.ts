@@ -8,6 +8,13 @@
  * It must never change a table while resolving, never trigger a rebuild, and never hold any
  * incremental bookkeeping: it is the part both modes share, so the reference path stays an
  * independent oracle for the incremental one.
+ *
+ * The four maps are public fields, and both builders (`ReferenceLinks.rebuild`, and
+ * `IncrementalLinks` in its full build and its add/remove helpers) fill them directly: those
+ * loops run once per note and per asset, and going through a method per insertion would only
+ * add a call on that path. So "never change a table while resolving" is held by convention,
+ * not by the types: only `reset()` and the owning mode's builders write the maps; `resolve` only
+ * reads them.
  */
 import type { FrontmatterIndex } from './frontmatter-index.ts';
 import { type LinkLookup, lookupOf } from './graph-lookup.ts';

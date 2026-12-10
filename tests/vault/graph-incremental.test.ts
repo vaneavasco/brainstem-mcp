@@ -406,3 +406,61 @@ describe('incremental graph equals a full rebuild', () => {
     expect(g.stats().rebuilds).toBe(2);
   });
 });
+
+// The tag tables are rebuilt only when `applyPending` reports a tag change, so each case below
+// changes one existing note (no note added or removed, which marks the tags stale on its own),
+// goes through an incremental update, and checks the result against a full rebuild.
+describe('a changed note marks the tag tables stale when its tags differ', () => {
+  const fm = (tags: string[], body: string) =>
+    `---\ntags:\n${tags.map((t) => `  - ${t}`).join('\n')}\n---\n${body}\n`;
+
+  it('a note without tags gains one', () => {
+    index.upsert(entry('a.md', 'no tags here\n'));
+    index.upsert(entry('b.md', '#keep\n'));
+    const inc = new VaultGraph(index);
+    compare(inc, 'before');
+    index.upsert(entry('a.md', 'now tagged #keep #fresh\n'));
+    compare(inc, 'after a.md gained #keep and #fresh');
+    expect(inc.tags().map((t) => t.tag)).toContain('fresh');
+    expect(inc.stats()).toEqual({ rebuilds: 1, updates: 1 });
+  });
+
+  it('a note loses its only tag', () => {
+    index.upsert(entry('a.md', 'tagged #solo\n'));
+    index.upsert(entry('b.md', '#keep\n'));
+    const inc = new VaultGraph(index);
+    compare(inc, 'before');
+    index.upsert(entry('a.md', 'no tags any more\n'));
+    compare(inc, 'after a.md lost #solo');
+    expect(inc.tags().map((t) => t.tag)).not.toContain('solo');
+    expect(inc.stats()).toEqual({ rebuilds: 1, updates: 1 });
+  });
+
+  it('a tag moves between frontmatter and inline, and back', () => {
+    index.upsert(entry('a.md', fm(['proj'], 'body')));
+    index.upsert(entry('b.md', '#keep\n'));
+    const inc = new VaultGraph(index);
+    compare(inc, 'before');
+    index.upsert(entry('a.md', 'body #proj\n'));
+    compare(inc, 'after proj moved from frontmatter to inline');
+    expect(inc.notesWithTag('proj')).toEqual([{ path: 'a.md', sources: ['inline'] }]);
+    index.upsert(entry('a.md', fm(['proj'], 'body')));
+    compare(inc, 'after proj moved back to frontmatter');
+    expect(inc.notesWithTag('proj')).toEqual([{ path: 'a.md', sources: ['frontmatter'] }]);
+    expect(inc.stats()).toEqual({ rebuilds: 1, updates: 2 });
+  });
+
+  it('a nested tag appears, bringing a parent with no literal occurrence, and disappears', () => {
+    index.upsert(entry('a.md', 'tagged #misc\n'));
+    index.upsert(entry('b.md', '#keep\n'));
+    const inc = new VaultGraph(index);
+    compare(inc, 'before');
+    index.upsert(entry('a.md', 'tagged #area/one\n'));
+    compare(inc, 'after #misc became #area/one');
+    expect(inc.tags().find((t) => t.tag === 'area')).toMatchObject({ count: 1, nested: false });
+    index.upsert(entry('a.md', 'tagged #misc\n'));
+    compare(inc, 'after #area/one became #misc again');
+    expect(inc.tags().map((t) => t.tag)).not.toContain('area');
+    expect(inc.stats()).toEqual({ rebuilds: 1, updates: 2 });
+  });
+});

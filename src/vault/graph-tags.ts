@@ -2,8 +2,9 @@
  * The tag tables behind `VaultGraph.tags()` and `notesWithTag()`: the exact tags each note
  * carries, every key those imply (a nested tag's ancestors included) and the rolled-up note sets
  * per key. Always rebuilt in full from the index's entries: on every full graph rebuild, and
- * lazily on the next read after `markStale()` (the incremental mode calls it when a note was
- * added or removed, or a changed note's tags differ).
+ * lazily on the next read after `markStale()`. `VaultGraph.ensureFresh` calls it after an
+ * incremental update whose `applyPending` reported a tag change (a note added or removed, or a
+ * changed note's tags differ); the incremental tables never touch this module themselves.
  *
  * It must never read the link tables, never decide graph freshness (the caller brings the graph
  * up to date before reading), and never update in place: one rebuild path keeps both modes equal.
