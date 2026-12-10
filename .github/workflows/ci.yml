@@ -186,13 +186,14 @@ jobs:
           path: release
       - run: npx mcpb unpack release/brainstem-mcp.mcpb bundle
       # GitHub has no Intel macOS runner in this matrix: the x64 binary is run through Rosetta,
-      # which proves it is a valid x86_64 program that starts and searches.
+      # which proves it is a valid x86_64 program that starts and searches. On an x64 macOS runner
+      # this step is skipped: the stdio suite right below then runs that binary natively.
       - name: The Intel macOS ripgrep runs (through Rosetta)
         if: runner.os == 'macOS' && runner.arch == 'ARM64'
         run: |
           set -euo pipefail
           rg=bundle/vendor/ripgrep/darwin-x64/rg
-          file "$rg" | grep -q 'x86_64'
+          [[ "$(file "$rg")" == *x86_64* ]]
           if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
             sudo softwareupdate --install-rosetta --agree-to-license
           fi

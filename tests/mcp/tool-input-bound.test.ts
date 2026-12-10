@@ -39,7 +39,7 @@ describe('maxToolInputElements', () => {
     }));
     const result = await h.call('vault_transaction', { ops });
     expect(result.isError).toBe(true);
-    expect(text(result)).toMatch(/maximum of 10000 elements/);
+    expect(text(result)).toContain(`maximum of ${MAX_TOOL_INPUT_ELEMENTS} elements`);
     await expect(fs.stat(path.join(h.root, 'bounded'))).rejects.toThrow();
   });
 
