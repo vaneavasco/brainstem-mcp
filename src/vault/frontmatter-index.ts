@@ -574,20 +574,25 @@ export class FrontmatterIndex {
    *  callers/tests that don't care about it are unaffected. */
   attach(adapter: StorageAdapter, onError?: (error: unknown) => void): Unsubscribe {
     if (!adapter.capabilities().watch || !adapter.watch) return () => {};
+    // Asset events are applied one after another, in arrival order: the existence check of a
+    // create must not finish after a later delete of the same path and re-add it, and a burst of
+    // events must not start an unbounded number of concurrent checks.
+    let assetChain: Promise<void> = Promise.resolve();
     return adapter.watch((event) => {
       if (!isMarkdownPath(event.path)) {
-        if (event.type === 'delete') this.removeAsset(event.path);
-        else if (adapter.exists) {
-          // an asset event for a path the adapter refuses (a link into a protected folder) or
-          // cannot confirm adds nothing
-          const path = event.path;
-          void adapter.exists(path).then(
-            (there) => {
-              if (there) this.addAsset(path);
-            },
-            () => {},
-          );
-        } else this.addAsset(event.path);
+        const path = event.path;
+        assetChain = assetChain.then(async () => {
+          if (event.type === 'delete') this.removeAsset(path);
+          else if (adapter.exists) {
+            // an asset event for a path the adapter refuses (a link into a protected folder) or
+            // cannot confirm adds nothing
+            try {
+              if (await adapter.exists(path)) this.addAsset(path);
+            } catch {
+              /* nothing to add */
+            }
+          } else this.addAsset(path);
+        });
         return;
       }
       if (event.type === 'delete') {

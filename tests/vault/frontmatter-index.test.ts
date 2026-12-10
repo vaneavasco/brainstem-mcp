@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { sha256hex } from '../../src/auth/hash.ts';
 import { LocalFSAdapter } from '../../src/storage/local-fs.ts';
+import type { StorageAdapter } from '../../src/storage/types.ts';
 import {
   FrontmatterIndex,
   INDEX_CACHE_SCHEMA,
@@ -328,6 +329,32 @@ describe('attach', () => {
     while (Date.now() < deadline2 && index.get('live.md'))
       await new Promise((r) => setTimeout(r, 50));
     expect(index.get('live.md')).toBeUndefined();
+    detach();
+  });
+});
+
+describe('attach, asset events', () => {
+  it('a delete that arrives while the existence check of a create is pending wins', async () => {
+    const index = await FrontmatterIndex.build(vault);
+    let emit: ((event: { type: string; path: string }) => void) | undefined;
+    const pending: ((there: boolean) => void)[] = [];
+    const fake = {
+      capabilities: () => ({ watch: true }),
+      watch: (cb: (event: { type: string; path: string }) => void) => {
+        emit = cb;
+        return () => {};
+      },
+      exists: () => new Promise<boolean>((resolve) => pending.push(resolve)),
+    } as unknown as StorageAdapter;
+    const detach = index.attach(fake);
+    emit?.({ type: 'create', path: 'late.png' });
+    emit?.({ type: 'delete', path: 'late.png' });
+    // Only one check runs at a time, in arrival order.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(pending.length).toBe(1);
+    pending[0]?.(true);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(index.assets().has('late.png')).toBe(false);
     detach();
   });
 });
