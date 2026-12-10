@@ -1,0 +1,173 @@
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { packageRootOf } from '../../scripts/bundle-build.ts';
+import {
+  collectThirdPartyLicenses,
+  renderThirdPartyLicenses,
+} from '../../scripts/bundle-licenses.ts';
+import { RIPGREP_PCRE2_VERSION } from '../../scripts/ripgrep-vendor.ts';
+import { TEST_RIPGREP } from '../helpers/ripgrep.ts';
+
+describe('packageRootOf', () => {
+  it('returns the package folder of a plain package', () => {
+    expect(packageRootOf('node_modules/alpha/lib/x.js')).toBe('node_modules/alpha');
+  });
+  it('keeps the scope of a scoped package', () => {
+    expect(packageRootOf('node_modules/@scope/beta/dist/y.js')).toBe('node_modules/@scope/beta');
+  });
+  it('uses the last node_modules for a nested package', () => {
+    expect(packageRootOf('node_modules/a/node_modules/b/x.js')).toBe(
+      'node_modules/a/node_modules/b',
+    );
+    expect(packageRootOf('../x/node_modules/a/node_modules/@s/b/x.js')).toBe(
+      '../x/node_modules/a/node_modules/@s/b',
+    );
+  });
+  it('is null for a file outside node_modules', () => {
+    expect(packageRootOf('src/x.ts')).toBeNull();
+  });
+});
+
+describe('collectThirdPartyLicenses', () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(path.join(os.tmpdir(), 'bundle-licenses-'));
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  async function pkg(
+    rel: string,
+    json: Record<string, unknown>,
+    files: Record<string, string> = {},
+  ): Promise<string> {
+    const root = path.join(dir, rel);
+    await mkdir(root, { recursive: true });
+    await writeFile(path.join(root, 'package.json'), JSON.stringify(json));
+    for (const [name, text] of Object.entries(files)) await writeFile(path.join(root, name), text);
+    return root;
+  }
+
+  it('collects licence and notice files verbatim, with LF line ends, and only those', async () => {
+    const root = await pkg(
+      'alpha',
+      {
+        name: 'alpha',
+        version: '1.2.3',
+        license: 'MIT',
+        repository: { url: 'git+https://example.test/alpha.git' },
+      },
+      {
+        LICENSE: 'Line one\r\nLine two\r\n',
+        'LICENCE.md': 'no trailing newline',
+        COPYING: 'copying\n',
+        NOTICE: 'notice\n',
+        'LICENSE-MIT': 'mit\n',
+        'README.md': 'readme\n',
+        'license-checker.js': 'x\n',
+      },
+    );
+    const [p] = await collectThirdPartyLicenses([root]);
+    expect(p?.files.map((f) => f.name)).toEqual([
+      'COPYING',
+      'LICENCE.md',
+      'LICENSE',
+      'LICENSE-MIT',
+      'NOTICE',
+    ]);
+    const text = (n: string) => p?.files.find((f) => f.name === n)?.text;
+    expect(text('LICENSE')).toBe('Line one\nLine two\n');
+    expect(text('LICENCE.md')).toBe('no trailing newline\n');
+    expect(p?.license).toBe('MIT');
+    expect(p?.name).toBe('alpha');
+    expect(p?.version).toBe('1.2.3');
+    expect(p?.source).toBe('https://example.test/alpha.git');
+  });
+
+  it('accepts the legacy licence forms', async () => {
+    const a = await pkg(
+      'a',
+      { name: 'a', version: '1.0.0', licenses: [{ type: 'MIT' }, { type: 'Apache-2.0' }] },
+      { LICENSE: 'x' },
+    );
+    const b = await pkg(
+      'b',
+      { name: 'b', version: '1.0.0', license: { type: 'ISC' } },
+      { LICENSE: 'x' },
+    );
+    const out = await collectThirdPartyLicenses([a, b]);
+    expect(out.map((p) => p.license)).toEqual(['MIT OR Apache-2.0', 'ISC']);
+  });
+
+  it('throws, naming the package, when there is neither a file nor a licence field', async () => {
+    const root = await pkg('bare', { name: 'bare-pkg', version: '0.1.0' });
+    await expect(collectThirdPartyLicenses([root])).rejects.toThrow(/bare-pkg/);
+  });
+
+  it('lists a package with a licence field but no file, with the explanatory line', async () => {
+    const root = await pkg('nofile', { name: 'nofile', version: '2.0.0', license: 'ISC' });
+    const [p] = await collectThirdPartyLicenses([root]);
+    expect(p?.files).toEqual([]);
+    const text = renderThirdPartyLicenses(p ? [p] : [], {
+      version: '1',
+      pcre2Version: '2',
+      pcre2LicenceText: 'T\n',
+    });
+    expect(text).toContain('nofile@2.0.0\nLicense: ISC\n');
+    expect(text).toContain('(this package ships no licence file; see its source for the text)');
+  });
+
+  it('sorts by name then version and keeps one entry per name@version', async () => {
+    const z = await pkg('z', { name: 'z', version: '1.0.0', license: 'MIT' }, { LICENSE: 'z' });
+    const b2 = await pkg('b2', { name: 'b', version: '2.0.0', license: 'MIT' }, { LICENSE: 'b2' });
+    const b1 = await pkg('b1', { name: 'b', version: '1.0.0', license: 'MIT' }, { LICENSE: 'b1' });
+    const b1again = await pkg(
+      'deep/b1',
+      { name: 'b', version: '1.0.0', license: 'MIT' },
+      { LICENSE: 'b1' },
+    );
+    const out = await collectThirdPartyLicenses([z, b2, b1, b1again]);
+    expect(out.map((p) => `${p.name}@${p.version}`)).toEqual(['b@1.0.0', 'b@2.0.0', 'z@1.0.0']);
+  });
+});
+
+describe('renderThirdPartyLicenses', () => {
+  const rg = { version: '16.0.0', pcre2Version: '10.45', pcre2LicenceText: 'PCRE2 TEXT\n' };
+  const pkgs = [
+    {
+      name: 'alpha',
+      version: '1.0.0',
+      license: 'MIT',
+      source: 'https://example.test/alpha',
+      files: [{ name: 'LICENSE', text: 'Alpha licence\n' }],
+    },
+    { name: 'beta', version: '2.0.0', license: 'ISC', source: null, files: [] },
+  ];
+
+  it('is deterministic', () => {
+    expect(renderThirdPartyLicenses(pkgs, rg)).toBe(renderThirdPartyLicenses(pkgs, rg));
+  });
+
+  it('lists packages, omits a null source line, and ends with the ripgrep and PCRE2 section', () => {
+    const text = renderThirdPartyLicenses(pkgs, rg);
+    expect(text.startsWith('THIRD-PARTY LICENSES\n')).toBe(true);
+    expect(text).toContain('alpha@1.0.0\nLicense: MIT\nSource: https://example.test/alpha\n');
+    expect(text).toContain('[LICENSE]\n\nAlpha licence\n');
+    expect(text).toContain('beta@2.0.0\nLicense: ISC\n-');
+    expect(text).toContain('ripgrep 16.0.0 (vendor/ripgrep/)');
+    expect(text).toContain('PCRE2 10.45');
+    expect(text).toContain('[PCRE2 LICENCE.md]\n\nPCRE2 TEXT\n');
+    expect(text.endsWith('PCRE2 TEXT\n'.concat('='.repeat(80), '\n'))).toBe(true);
+  });
+});
+
+describe.skipIf(TEST_RIPGREP === null)('the pinned PCRE2 version', () => {
+  it('is what the vendored ripgrep reports', () => {
+    const out = execFileSync(TEST_RIPGREP as string, ['--pcre2-version'], { encoding: 'utf8' });
+    expect(out).toContain(`PCRE2 ${RIPGREP_PCRE2_VERSION}`);
+  });
+});

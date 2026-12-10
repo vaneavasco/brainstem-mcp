@@ -34,6 +34,7 @@ describe('verifyPackedBundle', () => {
     const file = await pack([
       'dist/stdio-main.js',
       'manifest.json',
+      'THIRD-PARTY-LICENSES.txt',
       ...LICENCES,
       'vendor/ripgrep/NOTICE.md',
       'vendor/ripgrep/linux-x64/rg',
@@ -45,6 +46,7 @@ describe('verifyPackedBundle', () => {
     const file = await pack([
       'dist/stdio-main.js',
       'manifest.json',
+      'THIRD-PARTY-LICENSES.txt',
       'vendor/ripgrep/NOTICE.md',
       'vendor/ripgrep/linux-x64/rg',
       'vendor/ripgrep/COPYING',
@@ -59,7 +61,7 @@ describe('verifyPackedBundle', () => {
   });
 
   it('names every missing entry', async () => {
-    const file = await pack(['dist/stdio-main.js', 'manifest.json']);
+    const file = await pack(['dist/stdio-main.js', 'manifest.json', 'THIRD-PARTY-LICENSES.txt']);
     const err = await verifyPackedBundle(file, assets).catch((e: Error) => e);
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).toMatch(/vendor\/ripgrep\/linux-x64\/rg/);
@@ -74,6 +76,7 @@ describe('verifyPackedBundle', () => {
     const file = await pack([
       'dist/stdio-main.js',
       'manifest.json',
+      'THIRD-PARTY-LICENSES.txt',
       'vendor/ripgrep/NOTICE.md',
       ...LICENCES,
       'vendor/ripgrep/linux-x64/rg',
@@ -92,6 +95,7 @@ describe('verifyPackedBundle', () => {
     const file = await pack([
       'dist/stdio-main.js',
       'manifest.json',
+      'THIRD-PARTY-LICENSES.txt',
       'vendor/ripgrep/NOTICE.md',
       ...LICENCES,
       ...present,
@@ -102,5 +106,19 @@ describe('verifyPackedBundle', () => {
     for (const a of RIPGREP_ASSETS.filter((x) => x.target !== 'win32-x64')) {
       expect((err as Error).message).not.toContain(a.target);
     }
+  });
+
+  it('requires THIRD-PARTY-LICENSES.txt and names only that', async () => {
+    const file = await pack([
+      'dist/stdio-main.js',
+      'manifest.json',
+      'vendor/ripgrep/NOTICE.md',
+      ...LICENCES,
+      'vendor/ripgrep/linux-x64/rg',
+    ]);
+    const err = await verifyPackedBundle(file, assets).catch((e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain('THIRD-PARTY-LICENSES.txt');
+    expect((err as Error).message).not.toContain('vendor/ripgrep');
   });
 });

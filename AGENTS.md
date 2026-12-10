@@ -39,11 +39,14 @@ tests/                mirrors src/; tests/tools/harness.ts boots a real server +
 scripts/              ripgrep-vendor.ts (pinned ripgrep release assets + `npm run vendor:ripgrep`),
                       docker-smoke.sh, mcp-call.ts (headless OAuth + tool calls),
                       bundle-build.ts/bundle-manifest.ts/bundle-icon.ts/bundle-pack.ts (the
-                      Claude Desktop .mcpb — esbuild bundle, generated manifest, packed release)
+                      Claude Desktop .mcpb — esbuild bundle, generated manifest, packed release),
+                      bundle-licenses.ts (THIRD-PARTY-LICENSES.txt from the inlined packages),
+                      licenses/ (PCRE2-LICENCE.md, shipped verbatim in that file)
 vendor/               gitignored output of `npm run vendor:ripgrep`: vendor/ripgrep/<platform>-<arch>/rg[.exe];
                       the stdio entry and the bundle both look in vendor/ripgrep next to the entry's folder
 bundle/, release/     gitignored output of `npm run bundle`: bundle/ is the unpacked extension
                       (dist/stdio-main.js + manifest.json + icon + LICENSE/README excerpt +
+                      THIRD-PARTY-LICENSES.txt +
                       vendor/ripgrep/: the four binaries, NOTICE.md and the licence files),
                       release/ the packed .mcpb files and SHA256SUMS
 ```
@@ -116,7 +119,7 @@ Nothing bumps the version for you. Images are published for every commit on main
 
 `tests/release/version-consistency.test.ts` fails on a half-made release. A running server reports `X.Y.Z+<commit>` (`brainstem_ping`, `/health`), so what is deployed can always be told from what is released.
 
-**Moving to a newer ripgrep:** change `RIPGREP_VERSION` and the four archive names and hashes in `scripts/ripgrep-vendor.ts` together (download each asset, hash it, compare with the `.sha256` published next to it on the release page), update the pinned-table test `tests/scripts/ripgrep-vendor.test.ts`, and release. The version is also written out by hand in `README.md` (the ripgrep paragraph, the benchmark table header, the "ripgrep is included" paragraph and the `vendor:ripgrep` line under *For developers*) and `SECURITY.md` (*Bundled ripgrep*); `CHANGELOG.md` entries are history and stay as they were. The bundle's own README text in `scripts/bundle-pack.ts` is derived from `RIPGREP_VERSION`.
+**Moving to a newer ripgrep:** change `RIPGREP_VERSION` and the four archive names and hashes in `scripts/ripgrep-vendor.ts` together (download each asset, hash it, compare with the `.sha256` published next to it on the release page), update `RIPGREP_PCRE2_VERSION` and `scripts/licenses/PCRE2-LICENCE.md` from the matching PCRE2 tag, update the pinned-table test `tests/scripts/ripgrep-vendor.test.ts`, and release. The version is also written out by hand in `README.md` (the ripgrep paragraph, the benchmark table header, the "ripgrep is included" paragraph and the `vendor:ripgrep` line under *For developers*) and `SECURITY.md` (*Bundled ripgrep*); `CHANGELOG.md` entries are history and stay as they were. The bundle's own README text in `scripts/bundle-pack.ts` is derived from `RIPGREP_VERSION`.
 
 ## When you finish
 

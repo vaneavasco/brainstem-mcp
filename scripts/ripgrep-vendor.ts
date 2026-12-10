@@ -22,6 +22,9 @@ import { gunzipSync, unzipSync } from 'fflate';
 
 export const RIPGREP_VERSION = '16.0.0';
 
+/** What `rg --pcre2-version` prints for the pinned release (its binaries statically include PCRE2). */
+export const RIPGREP_PCRE2_VERSION = '10.45';
+
 export interface RipgrepAsset {
   /** `${process.platform}-${process.arch}` */
   target: string;

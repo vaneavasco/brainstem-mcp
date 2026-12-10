@@ -12,10 +12,12 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { unzipSync } from 'fflate';
 import { bundleBuild } from './bundle-build.ts';
+import { collectThirdPartyLicenses, renderThirdPartyLicenses } from './bundle-licenses.ts';
 import { writeIcon, writeManifest } from './bundle-manifest.ts';
 import {
   RIPGREP_ASSETS,
   RIPGREP_LICENSE_FILES,
+  RIPGREP_PCRE2_VERSION,
   RIPGREP_VERSION,
   type RipgrepAsset,
   vendorRipgrep,
@@ -41,6 +43,9 @@ binaries for Windows x64, macOS arm64 and x64, Linux x64; see \`vendor/ripgrep/N
 cannot run, the server uses \`rg\` from \`PATH\` if there is one, else its builtin engine (a reduced
 regex syntax) — \`brainstem_ping\`'s \`search\` block says which.
 
+The licence texts of the npm packages built into the server, and of PCRE2 (which the ripgrep
+binaries include), are in \`THIRD-PARTY-LICENSES.txt\`.
+
 Full documentation, source and the changelog: <https://github.com/vaneavasco/brainstem-mcp>.
 `;
 
@@ -51,6 +56,30 @@ interface PackageJson {
 async function copyLicenseAndReadme(): Promise<void> {
   await fs.copyFile(path.join(repoRoot, 'LICENSE'), path.join(bundleDir, 'LICENSE'));
   await fs.writeFile(path.join(bundleDir, 'README.md'), BUNDLE_README, 'utf8');
+}
+
+/** Packages the generated text must name; if one is missing, the package detection broke. */
+const EXPECTED_PACKAGES = ['@modelcontextprotocol/server', 'zod'];
+
+async function writeThirdPartyLicenses(packageDirs: string[]): Promise<void> {
+  const packages = await collectThirdPartyLicenses(packageDirs);
+  for (const name of EXPECTED_PACKAGES) {
+    if (!packages.some((p) => p.name === name)) {
+      throw new Error(
+        `THIRD-PARTY-LICENSES.txt would have no entry for ${name}: the build's package list is wrong`,
+      );
+    }
+  }
+  const pcre2LicenceText = await fs.readFile(
+    path.join(repoRoot, 'scripts', 'licenses', 'PCRE2-LICENCE.md'),
+    'utf8',
+  );
+  const text = renderThirdPartyLicenses(packages, {
+    version: RIPGREP_VERSION,
+    pcre2Version: RIPGREP_PCRE2_VERSION,
+    pcre2LicenceText,
+  });
+  await fs.writeFile(path.join(bundleDir, 'THIRD-PARTY-LICENSES.txt'), text, 'utf8');
 }
 
 async function copyVendoredRipgrep(): Promise<void> {
@@ -72,7 +101,7 @@ async function copyVendoredRipgrep(): Promise<void> {
 
 /**
  * Reads the packed archive's entry names and throws, naming every missing one, unless it holds
- * the server, the manifest, the ripgrep notice and one binary per asset.
+ * the server, the manifest, the third-party licence texts, the ripgrep notice and one binary per asset.
  */
 export async function verifyPackedBundle(
   mcpbPath: string,
@@ -90,6 +119,7 @@ export async function verifyPackedBundle(
   const required = [
     'dist/stdio-main.js',
     'manifest.json',
+    'THIRD-PARTY-LICENSES.txt',
     'vendor/ripgrep/NOTICE.md',
     ...RIPGREP_LICENSE_FILES.map((f) => `vendor/ripgrep/${f}`),
     ...assets.map((a) => `vendor/ripgrep/${a.target}/${a.binary}`),
@@ -114,10 +144,11 @@ export interface BundlePackResult {
 }
 
 export async function bundlePack(): Promise<BundlePackResult> {
-  const { version } = await bundleBuild();
+  const { version, packageDirs } = await bundleBuild();
   await writeManifest(path.join(bundleDir, 'manifest.json'));
   await writeIcon(path.join(bundleDir, 'icon.png'));
   await copyLicenseAndReadme();
+  await writeThirdPartyLicenses(packageDirs);
   await copyVendoredRipgrep();
 
   // Fails loudly (non-zero exit, thrown by execFileSync) on a manifest the schema rejects —

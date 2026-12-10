@@ -22,7 +22,27 @@ interface PackageJson {
   version: string;
 }
 
-export async function bundleBuild(): Promise<{ version: string; outfile: string }> {
+/**
+ * The package folder a metafile input path belongs to: everything up to and including the
+ * package name (`@scope/name` when scoped) after the LAST `node_modules/`; null when the path is
+ * not under `node_modules/`.
+ */
+export function packageRootOf(metafileKey: string): string | null {
+  const marker = 'node_modules/';
+  const at = metafileKey.lastIndexOf(marker);
+  if (at === -1 || (at > 0 && metafileKey[at - 1] !== '/')) return null;
+  const rest = metafileKey.slice(at + marker.length).split('/');
+  const nameParts = rest[0]?.startsWith('@') ? 2 : 1;
+  if (rest.length <= nameParts) return null;
+  return metafileKey.slice(0, at + marker.length) + rest.slice(0, nameParts).join('/');
+}
+
+export async function bundleBuild(): Promise<{
+  version: string;
+  outfile: string;
+  /** Absolute folder of every npm package that contributes bytes to the output. */
+  packageDirs: string[];
+}> {
   const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as PackageJson;
   const outfile = path.join(repoRoot, 'bundle', 'dist', 'stdio-main.js');
 
@@ -66,7 +86,14 @@ export async function bundleBuild(): Promise<{ version: string; outfile: string 
     for (const w of result.warnings) console.warn(w.text);
   }
 
-  return { version: pkg.version, outfile };
+  const output = Object.values(result.metafile.outputs).find((o) => o.entryPoint !== undefined);
+  const roots = new Set<string>();
+  for (const [key, input] of Object.entries(output?.inputs ?? {})) {
+    if (input.bytesInOutput <= 0) continue;
+    const root = packageRootOf(key);
+    if (root !== null) roots.add(path.resolve(repoRoot, root));
+  }
+  return { version: pkg.version, outfile, packageDirs: [...roots].sort() };
 }
 
 const isMain =

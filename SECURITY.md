@@ -45,7 +45,8 @@ the vault folder as its working directory and only the vault folder as its
 search path, and is always started by absolute path and with `--no-config`, so a ripgrep
 config file of the user cannot widen the search or change its regex engine. A ripgrep release that fixes
 a security issue means a new brainstem-mcp release: the bundled copy does not
-update itself.
+update itself. The binaries statically include PCRE2; the server never enables it
+(it does not pass `-P`).
 
 ## Design notes for reviewers
 
