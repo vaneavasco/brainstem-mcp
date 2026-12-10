@@ -6,9 +6,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { sha256hex } from '../../src/auth/hash.ts';
 import { splitFrontmatter } from '../../src/storage/frontmatter.ts';
 import { LocalFSAdapter } from '../../src/storage/local-fs.ts';
+import { type MovePlan, planMove, replanInLock } from '../../src/tools/move.ts';
+import type { ToolContext } from '../../src/tools/register.ts';
 import { FrontmatterIndex, type IndexEntry } from '../../src/vault/frontmatter-index.ts';
 import { INTERN_FLOOR, MAX_INCREMENTAL_CHANGES, VaultGraph } from '../../src/vault/graph.ts';
 import { parseNote } from '../../src/vault/note-parse.ts';
+import type { VaultRuntime } from '../../src/vault/runtime.ts';
 
 function entry(p: string, content: string): IndexEntry {
   const { frontmatter, body, hasFrontmatter } = splitFrontmatter(content);
@@ -509,4 +512,109 @@ describe('memory held between two queries', () => {
     expect([...held.seen.values()].filter((e) => index.get(e.path) !== e)).toHaveLength(0);
     expect(inc.stats()).toEqual({ rebuilds: 1, updates: 1 });
   });
+});
+
+// vault_move plans its link rewrites from the incremental graph as it stands (no full rebuild
+// first, ADR 0010 decision 7). This is the belt that replaced the rebuild: after random churn with
+// no graph query in between, the complete plan (every source, its hash, every link with its
+// offsets, every new path, the lock set, what is refused) equals the plan after a full rebuild.
+describe('the move planner reads the incremental graph as a full rebuild would', () => {
+  /** What a plan decides, in a comparable form. */
+  function shape(first: MovePlan, plan: MovePlan) {
+    return {
+      lockPaths: [...first.lockPaths].sort(),
+      moved: plan.moved,
+      singleFile: plan.singleFile,
+      failed: plan.failed,
+      rewrites: [...plan.rewritesBySource].map(([source, { hash, rewrites }]) => ({
+        source,
+        hash,
+        rewrites,
+      })),
+    };
+  }
+
+  /** The folder's content, as manage.ts's entriesUnder reads it. */
+  function under(prefix: string): { path: string; kind: 'note' | 'asset' }[] {
+    const inside = (p: string) => p.startsWith(`${prefix}/`);
+    return [
+      ...index
+        .all()
+        .filter((e) => inside(e.path))
+        .map((e) => ({ path: e.path, kind: 'note' as const })),
+      ...[...index.assets()].filter(inside).map((p) => ({ path: p, kind: 'asset' as const })),
+    ];
+  }
+
+  for (const seed of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]) {
+    it(`seed ${seed}`, async () => {
+      const r = prng(seed * 7919);
+      const specs = new Map<string, Spec>();
+      const put = (p: string, spec: Spec) => {
+        specs.set(p, spec);
+        index.upsert(entry(p, render(spec)));
+      };
+      while (specs.size < 60) put(randomNotePath(r), randomSpec(r));
+      for (let i = 0; i < 8; i += 1) index.addAsset(randomAssetPath(r));
+
+      const graph = new VaultGraph(index);
+      graph.orphans(); // built once; from here on nothing queries it before the plan
+      const adapter = await LocalFSAdapter.create(root, { ripgrepPath: null });
+      const warnings: unknown[] = [];
+      const tc = {
+        runtime: { index, graph, adapter } as unknown as VaultRuntime,
+        log: (e: unknown) => warnings.push(e),
+        readOnly: false,
+      } satisfies ToolContext;
+
+      const batches = 1 + Math.floor(r() * 4);
+      for (let b = 0; b < batches; b += 1) {
+        const size = 1 + Math.floor(r() * 40);
+        for (let i = 0; i < size; i += 1) randomOp(r, specs, put);
+      }
+      // Every fourth seed crosses the pending cap, so the plan reads a graph that overflowed.
+      if (seed % 4 === 0) {
+        for (let i = 0; i <= MAX_INCREMENTAL_CHANGES; i += 1) {
+          index.upsert(
+            entry(`bulk/${i}.md`, `[[${pick(r, NAMES)}]] [[a/${pick(r, NAMES)}#Intro]]`),
+          );
+        }
+      }
+
+      // The move's source is chosen among what something links to, read from a separate
+      // reference graph (querying it leaves the incremental one untouched).
+      const ref = new VaultGraph(index, { incremental: false });
+      const linked = (p: string) => ref.backlinks(p).some((b) => b.link.target !== '');
+      const notes = [...specs.keys()].sort().filter(linked);
+      const assets = [...index.assets()].sort().filter(linked);
+      const folders = ['a', 'A', 'b', 'c', 'c/d'].filter((f) =>
+        under(f).some((e) => linked(e.path)),
+      );
+      const kind = r();
+      let src: string;
+      let dst: string;
+      if ((kind < 0.5 || (folders.length === 0 && assets.length === 0)) && notes.length > 0) {
+        src = pick(r, notes);
+        dst = `moved/${src.replace(/\//g, '-')}`;
+      } else if ((kind < 0.8 || assets.length === 0) && folders.length > 0) {
+        src = pick(r, folders);
+        dst = `moved-${src.replace(/\//g, '-')}`;
+      } else {
+        src = pick(r, assets.length > 0 ? assets : [...index.assets()].sort());
+        dst = `moved/${src.replace(/\//g, '-')}`;
+      }
+
+      const incFirst = await planMove(tc, src, dst, under(src), undefined);
+      const incremental = shape(incFirst, replanInLock(tc, incFirst, under(src)));
+      const rebuildsBefore = graph.stats().rebuilds;
+      graph.refresh();
+      const refFirst = await planMove(tc, src, dst, under(src), undefined);
+      const reference = shape(refFirst, replanInLock(tc, refFirst, under(src)));
+
+      expect(incremental, `seed ${seed}: move ${src} -> ${dst}`).toEqual(reference);
+      expect(warnings).toEqual([]);
+      // The plan really came from the incremental path, except where the churn overflowed it.
+      expect(rebuildsBefore).toBe(seed % 4 === 0 ? 2 : 1);
+    });
+  }
 });

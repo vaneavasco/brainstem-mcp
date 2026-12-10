@@ -87,10 +87,12 @@ export async function planMove(
   // anchors (`[[#x]]`, target '') carry no path and are never rewritten.
   const sources = new Set<string>();
   if (effectiveUpdateLinks) {
-    // Link rewriting starts from a full rebuild, not from whatever the incremental updates
-    // accumulated (ADR 0010). Only this first plan pays it: the plan under the lock reads the
-    // graph as it stands, and checks every link it takes against the index (`replanInLock`).
-    graph.refresh();
+    // The graph as it stands, with no full rebuild first (ADR 0010, decision 7): the oracle
+    // tests hold the incremental graph equal to a rebuild, the planner's own included
+    // (tests/vault/graph-incremental.test.ts), and what a wrong answer could still do is bounded
+    // by `replanInLock` and `applyLinkRewrites`: a link the graph misses stays as it is, one that
+    // is not in its note's current entry is reported, and only text with the planned hash is
+    // ever spliced.
     for (const m of moved) {
       for (const bl of graph.backlinks(m.oldPath))
         if (bl.link.target !== '') sources.add(bl.source);

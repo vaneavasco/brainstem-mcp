@@ -150,6 +150,11 @@ const out = {
 // upsert, its query and the stats read): a background reconcile pass (the runtime answers a
 // watcher error with one) cannot remove the synthetic note in between, and nothing above
 // describes a vault that holds it. A pass during the watcher's startup is reported, not hidden.
+// The plan vault_move makes before taking its lock, for a move of hub.md (every note links to
+// it); the plan it makes under the lock is timed below, after one write.
+const { planMove, replanInLock } = await import(${fileUrl('src/tools/move.ts')});
+const tc = { runtime, log: () => {}, readOnly: false };
+const firstPlan = await planMove(tc, 'hub.md', 'moved/hub.md', [], undefined);
 const passDuringWatch = runtime.index.reconciledAt?.getTime() !== reconciledAt;
 const sample = runtime.index.all()[1234];
 const t1 = performance.now();
@@ -160,12 +165,20 @@ const t2 = performance.now();
 runtime.index.upsert({ ...sample, path: 'zz-new-note.md', links: [...sample.links] });
 runtime.graph.backlinks('hub.md');
 const backlinksAfterAddMs = performance.now() - t2;
-// A full rebuild, as vault_move pays before it rewrites links (src/tools/move.ts calls refresh()).
+// A full rebuild, as the first build and an overflow past MAX_INCREMENTAL_CHANGES pay it.
 const t3 = performance.now();
 runtime.graph.refresh();
 runtime.graph.backlinks('hub.md');
 const fullRebuildMs = performance.now() - t3;
 const graphStats = runtime.graph.stats();
+// The graph's part of a move after one write: the plan vault_move makes under its lock, which
+// reads hub.md's backlinks from the incremental graph (no full rebuild) and checks every link
+// against its note's current index entry.
+runtime.index.upsert({ ...sample, links: [...sample.links], hash: 'before-move' });
+const t4 = performance.now();
+const movePlan = replanInLock(tc, firstPlan, []);
+const planAfterWriteMs = performance.now() - t4;
+const planSources = movePlan.rewritesBySource.size;
 // Every entry replaced (an external tool or a sync client rewriting the vault) with no graph
 // query in between: what the graph keeps of the replaced entries until its next query.
 const beforeChurn = heap();
@@ -173,7 +186,7 @@ for (const e of runtime.index.all()) runtime.index.upsert({ ...structuredClone(e
 const churnGrowth = heap() - beforeChurn;
 Object.assign(out, {
   resolveAfterWriteMs, backlinksAfterAddMs, fullRebuildMs, graphStats, passDuringWatch,
-  churnGrowth,
+  churnGrowth, planAfterWriteMs, planSources,
 });
 await runtime.close();
 console.log(JSON.stringify(out));
@@ -280,6 +293,8 @@ describe(`a vault of ${NOTES} notes`, () => {
       backlinksAfterAddMs: number;
       fullRebuildMs: number;
       churnGrowth: number;
+      planAfterWriteMs: number;
+      planSources: number;
       graphStats: { rebuilds: number; updates: number };
       passDuringWatch: boolean;
       pass: { refreshed: number; removed: number; added: number; durationMs: number };
@@ -293,6 +308,7 @@ describe(`a vault of ${NOTES} notes`, () => {
         `graph: resolve after a write ${Math.round(m.resolveAfterWriteMs)} ms, ` +
         `backlinks after an added note ${Math.round(m.backlinksAfterAddMs)} ms, ` +
         `full rebuild ${Math.round(m.fullRebuildMs)} ms, ` +
+        `planning a move of hub.md after a write ${Math.round(m.planAfterWriteMs)} ms, ` +
         `${perNote(m.churnGrowth)} B/note more after every entry was replaced unqueried · ` +
         `reconcile pass during the watcher start: ${m.passDuringWatch}`,
     );
@@ -307,9 +323,17 @@ describe(`a vault of ${NOTES} notes`, () => {
     // here, build 32.7 s against 20.4 s), so about 2.4 s is expected there. The bound is meant
     // to catch a rebuild that stopped being linear, not noise.
     expect(m.fullRebuildMs).toBeLessThan(6_000);
+    // Every note links to hub.md, and every one is in the plan (zz-new-note.md, added after the
+    // first plan chose the lock set, is refused, not planned).
+    expect(m.planSources).toBe(NOTES);
+    // The plan a move of hub.md (40,000 linking notes) makes under its lock after one write,
+    // from the incremental graph: 105, 95 and 102 ms in three runs here, against about 0.8 s for
+    // the full rebuild it replaced. With CI about 2.3x slower, about 0.25 s is expected there; the
+    // bound catches a plan that started paying a rebuild again, not noise.
+    expect(m.planAfterWriteMs).toBeLessThan(600);
     // Every entry replaced with no query in between: more paths than MAX_INCREMENTAL_CHANGES,
     // so the graph releases its tables (and the old entries they held) until its next query.
-    // Measured here: -2,809 B/note in each of three runs (the clones replacing the entries cost
+    // Measured here: -3,239 B/note in each of three runs (the clones replacing the entries cost
     // a little more than the index's own compact entries; the released tables much less).
     // Without the release (and before the base-name lists were sized to fit) the same run
     // measured +3,620 B/note, one old entry kept per note; so the bound is "no growth".
