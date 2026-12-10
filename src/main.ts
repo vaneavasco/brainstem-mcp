@@ -132,11 +132,17 @@ async function main(): Promise<void> {
     'vault runtime ready',
   );
 
-  // Detected once at adapter creation; ripgrep is recommended, not required — regex search
-  // still works either way through the builtin engine (src/vault/safe-regex.ts) — so this is one
-  // info line, not a warning. The same fact reaches the model via ripgrepAbsentInstructionsNote
+  // Located once at boot by locateRipgrep and handed to the adapter; ripgrep is recommended, not
+  // required — regex search still works either way through the builtin engine
+  // (src/vault/safe-regex.ts) — so this is one info line, not a warning. The same fact reaches the model via ripgrepAbsentInstructionsNote
   // below and `brainstem_ping`'s `search.regexEngine`.
   const nativeSearch = runtime.adapter.capabilities().nativeSearch;
+  if (ripgrep.pathError) {
+    logger.warn(
+      { reason: ripgrep.pathError },
+      'an rg found on PATH could not be run; regex search uses the built-in engine',
+    );
+  }
   if (ripgrep.location) {
     logger.info(
       { source: ripgrep.location.source, version: ripgrep.location.version, ms: ripgrepMs },

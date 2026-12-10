@@ -6,6 +6,7 @@ import win32 from 'node:path/win32';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   bundledRipgrepCandidates,
+  bundledRipgrepWarning,
   isUsablePathEntry,
   locateRipgrep,
   resolveOnPath,
@@ -178,7 +179,38 @@ describe('locateRipgrep deadline and results', () => {
         throw new Error('x');
       },
     });
+    expect(res).toEqual({ location: null, pathError: 'unknown' });
+  });
+
+  it('reports pathError (a code, never a path) when an rg on PATH cannot be run', async () => {
+    const onPath = await put(path.join(root, 'bin'), exe);
+    const res = await locateRipgrep({
+      env: { PATH: path.dirname(onPath), Path: path.dirname(onPath) },
+      probe: async () => {
+        throw Object.assign(new Error(onPath), { code: 'EACCES' });
+      },
+    });
+    expect(res).toEqual({ location: null, pathError: 'EACCES' });
+  });
+
+  it('sets no pathError when there is no rg on PATH', async () => {
+    const res = await locateRipgrep({ env: { PATH: path.join(root, 'empty') }, probe: ok });
     expect(res).toEqual({ location: null });
+  });
+
+  it('sets no pathError when PATH was never tried (bundled timeout)', async () => {
+    const vendorDir = path.join(root, 'vendor');
+    await put(path.join(vendorDir, `${process.platform}-${process.arch}`), exe);
+    const onPath = await put(path.join(root, 'bin'), exe);
+    const res = await locateRipgrep({
+      vendorDir,
+      env: { PATH: path.dirname(onPath), Path: path.dirname(onPath) },
+      probe: async () => {
+        throw Object.assign(new Error('x'), { killed: true });
+      },
+    });
+    expect(res.bundledError).toBe('timeout');
+    expect(res.pathError).toBeUndefined();
   });
 
   // Two bundled candidates exist only for Windows on ARM, and only there are the candidate names
@@ -209,6 +241,19 @@ describe('locateRipgrep deadline and results', () => {
       expect(res.bundledError).toBeUndefined();
     },
   );
+});
+
+describe('bundledRipgrepWarning', () => {
+  it('does not claim PATH is tried after a timeout', () => {
+    expect(bundledRipgrepWarning('timeout')).toBe(
+      'the bundled ripgrep did not answer in time; regex search uses the built-in engine',
+    );
+  });
+  it('says PATH is tried for any other reason', () => {
+    expect(bundledRipgrepWarning('EACCES')).toBe(
+      'the bundled ripgrep could not be run; trying PATH, then the built-in engine',
+    );
+  });
 });
 
 describe('locateRipgrep', () => {

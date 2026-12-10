@@ -26,6 +26,8 @@ export interface RipgrepProbe {
   location: RipgrepLocation | null;
   /** Only when a bundled binary for this platform exists on disk and could not be used. */
   bundledError?: string;
+  /** Only when a file named `rg` was found on PATH and could not be used (a short code, never a path). */
+  pathError?: string;
 }
 export interface LocateRipgrepOptions {
   /** Folder holding `<platform>-<arch>/rg[.exe]`. Absent: no bundled candidate is tried. */
@@ -71,7 +73,7 @@ async function isFile(file: string): Promise<boolean> {
 
 /**
  * Whether a PATH entry may be searched. On Windows only a fully qualified one: a drive letter and
- * a separator (`C:\x`, `C:/x`) or a UNC root. A rooted entry without a drive (`\\tools`) passes
+ * a separator (`C:\x`, `C:/x`) or a UNC root. A rooted entry without a drive (`\tools`) passes
  * `isAbsolute` but means "this drive" to whichever process resolves it, so the file probed and
  * the file later run (with the vault as working directory) could differ.
  */
@@ -192,6 +194,13 @@ async function restoreExecuteBit(file: string): Promise<void> {
   }
 }
 
+/** The log line for a bundled ripgrep that could not be run; a timeout never reaches PATH. */
+export function bundledRipgrepWarning(reason: string): string {
+  return reason === 'timeout'
+    ? 'the bundled ripgrep did not answer in time; regex search uses the built-in engine'
+    : 'the bundled ripgrep could not be run; trying PATH, then the built-in engine';
+}
+
 export async function locateRipgrep(opts: LocateRipgrepOptions = {}): Promise<RipgrepProbe> {
   const env = opts.env ?? process.env;
   const platform = opts.platform ?? process.platform;
@@ -199,8 +208,12 @@ export async function locateRipgrep(opts: LocateRipgrepOptions = {}): Promise<Ri
   const probe = opts.probe ?? defaultProbe;
   const deadline = Date.now() + (opts.timeoutMs ?? RIPGREP_PROBE_TIMEOUT_MS);
   let bundledError: string | undefined;
-  const result = (location: RipgrepLocation | null): RipgrepProbe =>
-    bundledError === undefined ? { location } : { location, bundledError };
+  let pathError: string | undefined;
+  const result = (location: RipgrepLocation | null): RipgrepProbe => ({
+    location,
+    ...(bundledError === undefined ? {} : { bundledError }),
+    ...(pathError === undefined ? {} : { pathError }),
+  });
 
   try {
     if (opts.vendorDir !== undefined) {
@@ -222,6 +235,7 @@ export async function locateRipgrep(opts: LocateRipgrepOptions = {}): Promise<Ri
     if (onPath !== null) {
       const res = await tryProbe(probe, onPath, deadline);
       if ('version' in res) return result({ path: onPath, source: 'path', version: res.version });
+      pathError = res.code;
     }
   } catch {
     // Never throws: whatever went wrong, there is simply no usable ripgrep.

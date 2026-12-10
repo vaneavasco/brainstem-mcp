@@ -22,7 +22,7 @@ import {
   realpathOrClosestAncestor,
   resolveLocalStateDir,
 } from './storage/local-state.ts';
-import { locateRipgrep } from './storage/ripgrep-locate.ts';
+import { bundledRipgrepWarning, locateRipgrep } from './storage/ripgrep-locate.ts';
 import { scanLeftoverJournals } from './storage/transaction.ts';
 import {
   createInstructionsProvider,
@@ -308,7 +308,8 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
     }
   }
 
-  // Once, at boot: a ripgrep shipped next to this entry (the Claude Desktop bundle) first, then PATH.
+  // Once, at boot: a ripgrep shipped next to this entry (the Claude Desktop bundle) first, then
+  // PATH.
   const probeStarted = Date.now();
   const ripgrep = await locateRipgrep({
     vendorDir: path.join(import.meta.dirname, '..', 'vendor', 'ripgrep'),
@@ -353,7 +354,13 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
   if (ripgrep.bundledError) {
     logger.warn(
       { reason: ripgrep.bundledError, ms: ripgrepMs },
-      'the bundled ripgrep could not be run; trying PATH, then the built-in engine',
+      bundledRipgrepWarning(ripgrep.bundledError),
+    );
+  }
+  if (ripgrep.pathError) {
+    logger.warn(
+      { reason: ripgrep.pathError },
+      'an rg found on PATH could not be run; regex search uses the built-in engine',
     );
   }
   if (ripgrep.location) {
