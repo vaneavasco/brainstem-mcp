@@ -373,6 +373,53 @@ describe('watch', () => {
     30_000,
   );
 
+  it.skipIf(CI_DARWIN_NATIVE_WATCH_BROKEN)(
+    'a link into the reserved folder is not watched',
+    async () => {
+      await fs.mkdir(path.join(root, '_brainstem'));
+      await fs.mkdir(path.join(root, 'notes'), { recursive: true });
+      await fs.symlink(
+        path.join(root, '_brainstem'),
+        path.join(root, 'notes', 'alias'),
+        'junction',
+      );
+      const events: ChangeEvent[] = [];
+      const unsubscribe = vault.watch((e) => events.push(e));
+      try {
+        // Same canary as above: retried until the watcher proves its first scan is behind it.
+        const canaryDeadline = Date.now() + 5_000;
+        let canarySeen = false;
+        for (let attempt = 0; Date.now() < canaryDeadline && !canarySeen; attempt += 1) {
+          const name = `canary-${attempt}.md`;
+          await fs.writeFile(path.join(root, name), 'x');
+          const probeDeadline = Date.now() + 500;
+          while (Date.now() < probeDeadline && !events.some((e) => e.path === name)) {
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          canarySeen = events.some((e) => e.path === name && e.type === 'create');
+        }
+        expect(canarySeen).toBe(true);
+
+        await fs.writeFile(path.join(root, '_brainstem', 'planted.md'), 'x');
+        // An ordinary note written after it: once its event is in, the planted file's would have
+        // been too, had the watcher followed the link.
+        await fs.writeFile(path.join(root, 'notes', 'after.md'), 'x');
+        const deadline = Date.now() + 10_000;
+        while (Date.now() < deadline && !events.some((e) => e.path === 'notes/after.md')) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        expect(events.some((e) => e.path === 'notes/after.md')).toBe(true);
+        await new Promise((r) => setTimeout(r, 300));
+        expect(
+          events.filter((e) => e.path.includes('planted') || e.path.startsWith('notes/alias')),
+        ).toEqual([]);
+      } finally {
+        unsubscribe();
+      }
+    },
+    30_000,
+  );
+
   it('watch() honours watchPollMs by using chokidar polling', async () => {
     const polled = await LocalFSAdapter.create(root, { ripgrepPath: null, watchPollMs: 300 });
     const seen: string[] = [];

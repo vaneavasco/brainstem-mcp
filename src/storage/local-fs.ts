@@ -1271,6 +1271,10 @@ export class LocalFSAdapter implements StorageAdapter {
   watch(onChange: (event: ChangeEvent) => void, onError?: (error: unknown) => void): Unsubscribe {
     const watcher = chokidarWatch(this.root, {
       ignoreInitial: true,
+      // Links are kept out of the watch today only because the `ignored` callback below drops
+      // anything that is not a plain file or a folder; this states it outright, so a link that
+      // leads into the reserved or a hidden folder is never walked.
+      followSymlinks: false,
       ignored: (absPath: string, stats?: Stats) => {
         if (absPath === this.root) return false;
         if (path.basename(absPath).startsWith('.')) return true;

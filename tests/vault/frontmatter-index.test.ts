@@ -696,3 +696,37 @@ describe('a refresh started by a watcher event never resurrects a note a tool re
     }
   });
 });
+
+describe('a folder swapped for a link into the reserved folder', () => {
+  let dir: string;
+  let adapter: LocalFSAdapter;
+
+  beforeEach(async () => {
+    dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-swap-')));
+    adapter = await LocalFSAdapter.create(dir, { ripgrepPath: null });
+    await adapter.write('notes/sub/a.md', '---\ntype: x\n---\nA');
+    await adapter.writeBinary('notes/sub/pic.png', PNG_BYTES, 'image/png');
+    await fs.mkdir(path.join(dir, '_brainstem'));
+    await fs.writeFile(path.join(dir, '_brainstem', 'a.md'), '---\ntype: secret\n---\nS');
+    await fs.writeFile(path.join(dir, '_brainstem', 'pic.png'), Buffer.from(PNG_BYTES));
+  });
+
+  afterEach(async () => {
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  it('reconcile drops the entry and the asset, as removed and not as unreadable', async () => {
+    const index = await FrontmatterIndex.build(adapter);
+    expect(index.get('notes/sub/a.md')).toBeDefined();
+    expect(index.assets().has('notes/sub/pic.png')).toBe(true);
+
+    await fs.rename(path.join(dir, 'notes', 'sub'), path.join(dir, 'notes', 'sub-away'));
+    await fs.symlink(path.join(dir, '_brainstem'), path.join(dir, 'notes', 'sub'), 'junction');
+
+    const result = await index.reconcile(adapter);
+    expect(index.get('notes/sub/a.md')).toBeUndefined();
+    expect([...index.assets()].filter((p) => p.startsWith('notes/sub/'))).toEqual([]);
+    expect(index.unreadableCount()).toBe(0);
+    expect(result.removed).toBe(2);
+  });
+});

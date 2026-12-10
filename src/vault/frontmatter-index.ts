@@ -456,7 +456,11 @@ export class FrontmatterIndex {
       // ever shows those, only a watcher event can bring one here): not a note, so not counted.
       if (
         error instanceof VaultError &&
-        (error.code === 'NOT_FOUND' || error.code === 'INVALID_INPUT')
+        (error.code === 'NOT_FOUND' ||
+          error.code === 'INVALID_INPUT' ||
+          // the adapter refuses where the path now leads (a folder swapped for a link into the
+          // reserved or a hidden folder): not a note of this vault any more
+          error.code === 'INVALID_PATH')
       ) {
         this.remove(path);
         return;
@@ -549,7 +553,9 @@ export class FrontmatterIndex {
     for (const p of [...this.assetPaths]) {
       if (seenAssets.has(p)) continue;
       const gone = adapter.exists
-        ? !(await adapter.exists(p).catch(() => true))
+        ? !(await adapter
+            .exists(p)
+            .catch((e) => !(e instanceof VaultError && e.code === 'INVALID_PATH')))
         : (await adapter.hashOf(p).catch(() => undefined)) === null;
       if (gone) {
         this.removeAsset(p);
@@ -571,7 +577,17 @@ export class FrontmatterIndex {
     return adapter.watch((event) => {
       if (!isMarkdownPath(event.path)) {
         if (event.type === 'delete') this.removeAsset(event.path);
-        else this.addAsset(event.path);
+        else if (adapter.exists) {
+          // an asset event for a path the adapter refuses (a link into a protected folder) or
+          // cannot confirm adds nothing
+          const path = event.path;
+          void adapter.exists(path).then(
+            (there) => {
+              if (there) this.addAsset(path);
+            },
+            () => {},
+          );
+        } else this.addAsset(event.path);
         return;
       }
       if (event.type === 'delete') {
