@@ -27,10 +27,11 @@ export async function proveWatching(opts: {
 }
 
 /**
- * Skips the running test when its own watcher, once ready, reports folders it could not watch
- * (`failed` above 0): on a machine with no free OS watches a test that needs real `fs.watch`
- * events can only fail, which says nothing about the code. With `CI` set it runs, and fails as
- * before: a CI runner has watches to spare, so a failure there is real.
+ * Skips the running test when its own watcher reports folders it could not watch or confirm
+ * (`failed` above 0): a test that needs real `fs.watch` events can only fail then (most often
+ * the machine has no free OS watches), which says nothing about the code. Call it once the
+ * watcher is ready, and again after the test creates a folder it needs watched. With `CI` set it
+ * runs, and fails as before: a CI runner has watches to spare, so a failure there is real.
  */
 export function skipWithoutFreeWatches(
   ctx: TestContext,
@@ -38,6 +39,8 @@ export function skipWithoutFreeWatches(
 ): void {
   if (process.env.CI) return;
   if (stats && stats.failed > 0) {
-    ctx.skip(`no free OS watches on this machine: watchStats ${JSON.stringify(stats)}`);
+    ctx.skip(
+      `its watcher reports ${stats.failed} folder(s) it could not watch or confirm: watchStats ${JSON.stringify(stats)}`,
+    );
   }
 }

@@ -356,6 +356,8 @@ describe('watch', () => {
         events.some((e) => e.path === 'watched/new.md' && e.type === type);
       await vault.write('watched/new.md', 'v1');
       await until(() => seenFor('create'), 20_000);
+      // `watched/` is new: it needs a watch of its own for the steps below.
+      skipWithoutFreeWatches(ctx, vault.watchStats());
       expect(seenFor('create')).toBe(true);
       // Another size, so a comparison of stamps would see the change as well as an event does.
       await vault.write('watched/new.md', 'v2, longer');

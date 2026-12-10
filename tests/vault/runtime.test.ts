@@ -9,7 +9,7 @@ import {
   DEFAULT_VAULT_SETTINGS,
   watchErrorCode,
 } from '../../src/vault/runtime.ts';
-import { proveWatching } from '../helpers/watch-ready.ts';
+import { proveWatching, skipWithoutFreeWatches } from '../helpers/watch-ready.ts';
 
 let root: string;
 
@@ -411,7 +411,7 @@ describe('background reconcile', () => {
     }
   });
 
-  it('keeps the index while the vault folder is away, and re-reads a note changed meanwhile', async () => {
+  it('keeps the index while the vault folder is away, and re-reads a note changed meanwhile', async (ctx) => {
     await fs.writeFile(path.join(root, 'n.md'), '---\nv: 1\n---\n');
     const away = `${root}-away`;
     let reconcileErrors = 0;
@@ -433,6 +433,9 @@ describe('background reconcile', () => {
     });
     let moved = false;
     try {
+      // Native events on Linux: a machine with no free OS watches cannot run it.
+      await runtime.adapter.watchReady?.();
+      skipWithoutFreeWatches(ctx, runtime.adapter.watchStats?.());
       await proveWatching({
         write: (name) => fs.writeFile(path.join(root, name), 'x'),
         seen: (name) => runtime.index.get(name) !== undefined,
