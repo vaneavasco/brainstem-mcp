@@ -125,6 +125,11 @@ const buildMs = performance.now() - t0;
 const afterIndex = heap();
 runtime.graph.backlinks('hub.md');
 const afterGraph = heap();
+// The runtime runs one pass of its own once the watcher's first scan is done; let it finish, so
+// the idle pass timed below runs alone (reconciledAt is set when a pass ends).
+for (let i = 0; i < 2400 && runtime.index.reconciledAt === null; i += 1) {
+  await new Promise((r) => setTimeout(r, 25));
+}
 const pass = await runtime.index.reconcile(runtime.adapter);
 const reconciledAt = runtime.index.reconciledAt?.getTime();
 const { FolderWatcher } = await import(${fileUrl('src/storage/folder-watch.ts')});
