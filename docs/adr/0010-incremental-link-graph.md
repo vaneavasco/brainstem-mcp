@@ -16,6 +16,18 @@ Date: 2026-12-10 · Status: accepted
 6. Tag structures are rebuilt in full, lazily, when a note was added or removed or a changed note's tags differ.
 7. `refresh()` forces a full rebuild. The move planner calls it before reading `graph.backlinks`, so link rewriting always starts from a full rebuild: a stale backlink there would leave a link pointing at nothing, and one rebuild per move is the price. The folder move computes the bare-name uniqueness of every new path once before its rewrite loop.
 
+## Code layout
+
+Each module's opening comment says what it owns and what it must never do.
+
+- `src/vault/graph.ts` — `VaultGraph`: the public queries, the freshness decision (`ensureFresh`: nothing, an incremental update or a full rebuild) and the `stats()` counters. It builds no table itself; it calls the `LinkTables` interface and the tag tables. Every name callers import from the graph is still exported here.
+- `src/vault/graph-types.ts` — the shared shapes (`Resolution`, `ResolvedLink`, `Backlink`) and the `LinkTables` interface. Types only.
+- `src/vault/graph-lookup.ts` — what resolving a link target reads (`lookupOf`) and the tokens that depend on it (`tokensOf`, `noteTokens`, `assetTokens`).
+- `src/vault/graph-names.ts` — `NameTables`: the four name maps and the resolution rule, the one piece of logic both modes run.
+- `src/vault/graph-reference.ts` — `ReferenceLinks` (`incremental: false`): resolves every note from scratch on each rebuild and owns the authoritative backlink lists. No incremental code: it is the oracle.
+- `src/vault/graph-incremental.ts` — `IncrementalLinks` (the default): the subscription, pending paths and notification count, the per-note `seen` entries, dependency records and the intern table, backlinks by target and source (with a lazily built ordered list per target, a cache only), the members of keys several paths share, and `applyPending` with its helpers. `MAX_INCREMENTAL_CHANGES`, `INTERN_SLACK` and `INTERN_FLOOR` live here.
+- `src/vault/graph-tags.ts` — `TagTables`: always rebuilt in full, on a full graph rebuild or lazily after the incremental mode marks them stale.
+
 ## Consequences
 
 - A write costs the changed notes plus the sources depending on them; a path-set change scans every source's dependency record, which is linear in the number of sources (a reverse token index is the next step if that shows in measurements).

@@ -155,8 +155,15 @@ const t2 = performance.now();
 runtime.index.upsert({ ...sample, path: 'zz-new-note.md', links: [...sample.links] });
 runtime.graph.backlinks('hub.md');
 const backlinksAfterAddMs = performance.now() - t2;
+// A full rebuild, as vault_move pays before it rewrites links (src/tools/move.ts calls refresh()).
+const t3 = performance.now();
+runtime.graph.refresh();
+runtime.graph.backlinks('hub.md');
+const fullRebuildMs = performance.now() - t3;
 const graphStats = runtime.graph.stats();
-Object.assign(out, { resolveAfterWriteMs, backlinksAfterAddMs, graphStats, passDuringWatch });
+Object.assign(out, {
+  resolveAfterWriteMs, backlinksAfterAddMs, fullRebuildMs, graphStats, passDuringWatch,
+});
 await runtime.close();
 console.log(JSON.stringify(out));
 `;
@@ -260,6 +267,7 @@ describe(`a vault of ${NOTES} notes`, () => {
       watch: { readyMs: number; folders: number };
       resolveAfterWriteMs: number;
       backlinksAfterAddMs: number;
+      fullRebuildMs: number;
       graphStats: { rebuilds: number; updates: number };
       passDuringWatch: boolean;
       pass: { refreshed: number; removed: number; added: number; durationMs: number };
@@ -271,21 +279,27 @@ describe(`a vault of ${NOTES} notes`, () => {
         `idle reconcile ${Math.round(m.pass.durationMs)} ms · ` +
         `watcher ready in ${Math.round(m.watch.readyMs)} ms over ${m.watch.folders} folders · ` +
         `graph: resolve after a write ${Math.round(m.resolveAfterWriteMs)} ms, ` +
-        `backlinks after an added note ${Math.round(m.backlinksAfterAddMs)} ms · ` +
+        `backlinks after an added note ${Math.round(m.backlinksAfterAddMs)} ms, ` +
+        `full rebuild ${Math.round(m.fullRebuildMs)} ms · ` +
         `reconcile pass during the watcher start: ${m.passDuringWatch}`,
     );
-    // After the first build a write is an update, never a rebuild.
-    expect(m.graphStats).toEqual({ rebuilds: 1, updates: 2 });
+    // After the first build a write is an update, never a rebuild; the second rebuild is the
+    // explicit refresh() timed above.
+    expect(m.graphStats).toEqual({ rebuilds: 2, updates: 2 });
     expect(m.resolveAfterWriteMs).toBeLessThan(50);
     expect(m.backlinksAfterAddMs).toBeLessThan(200);
+    // One full rebuild (what vault_move pays before rewriting links) plus the query after it:
+    // 787, 813 and 1,042 ms in three runs on the development machine; about 3x the slowest.
+    expect(m.fullRebuildMs).toBeLessThan(3_000);
     // the generator's folders plus the vault root
     expect(m.watch.folders).toBe(FOLDERS + 1);
     expect(m.watch.readyMs).toBeLessThan(10_000);
     expect(m.notes).toBe(NOTES + 1);
     expect(m.buildMs).toBeLessThan(240_000);
     // Bounds sit about 1.4x above what this seed measures (2.0 KB serialized, 3.4 KB of heap),
-    // except the graph's: 6.9 KB with the incremental graph, so 8 KB leaves only about 1.17x. With the copy in FrontmatterIndex.fromNote disabled the same seed measures
-    // 11.4 KB and 13.9 KB, so the retention bug fails all three heap assertions.
+    // except the graph's: 6.9 KB with the incremental graph, so 8 KB leaves only about 1.17x.
+    // With the copy in FrontmatterIndex.fromNote disabled the same seed measures 11.4 KB and
+    // 13.9 KB, so the retention bug fails all three heap assertions.
     expect(perNote(m.indexBytes)).toBeLessThan(2_800);
     expect(perNote(m.indexHeap)).toBeLessThan(4_800);
     expect(perNote(m.withGraphHeap)).toBeLessThan(8_000);
