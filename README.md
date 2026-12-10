@@ -269,6 +269,8 @@ The HTTP server keeps all of its own state inside `<vault>/_brainstem/` (tokens,
 
 ## Security model
 
+- The app's port is published on `127.0.0.1` only (`BIND_ADDRESS` in `.env`, default `127.0.0.1`), so nothing on your network reaches it directly; the tunnel reaches it over the Compose network. Set `BIND_ADDRESS=0.0.0.0` only if you reach the server from another machine without a tunnel (an IPv6 address goes in brackets, e.g. `[::1]`); `./brainstem status` and `doctor` probe `127.0.0.1`, and `PORT` still picks the port.
+- The HTTP server gives a client 5 minutes to send a whole request; a slower sender is disconnected, while an open response stream (a long-lived SSE stream) is not cut.
 - The owner secret gates the consent page for every new client; five wrong attempts lock it for 15 minutes.
 - OAuth tokens are stored only as SHA-256 hashes in `_brainstem/state.json`, so a synced copy of that file leaks nothing usable.
 - Every new client goes through a consent screen that shows the redirect hostname before granting access — no client is trusted silently.

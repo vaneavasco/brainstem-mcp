@@ -28,6 +28,11 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 
 ### Changed
 
+- **Affects everyone running the Docker stack:** the app's port is now published on `127.0.0.1`
+  only (it was on every interface of the host). Through a tunnel nothing changes. If you reach the
+  server from another machine without a tunnel, set `BIND_ADDRESS=0.0.0.0` in `.env` and run
+  `./brainstem up` again; an IPv6 address is written in brackets (`[::1]`). The CLI's local health
+  probes and the Docker smoke use `127.0.0.1`.
 - **Breaking:** `vault_search` no longer returns the top-level `matches` list; every hit now comes
   once, grouped per file in `files` (`files[].matches[]` keeps `line` and `text`). The result budget
   measures what is sent, so about twice as many hits fit. A client holding the previous tool list
@@ -40,6 +45,13 @@ All notable changes to brainstem-mcp are recorded here. The format follows
   links that depend on them (on a 40,000-note vault a write used to cost a full rebuild, and moving
   a folder one per note). Backlinks, unresolved and ambiguous links come back in a stable order:
   by source path, then position in the note.
+
+### Fixed
+
+- The HTTP server had no limit on the time to receive a request (`requestTimeout` was 0, with a
+  comment claiming it protected long responses; it never did, it only limits receiving the
+  request). It is now Node's default of 5 minutes, so a client that sends a request very slowly is
+  disconnected; an open response stream (SSE) is not cut by it.
 
 ## [0.9.0] — 2026-12-10
 

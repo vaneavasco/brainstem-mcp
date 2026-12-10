@@ -16,17 +16,35 @@ export async function startServer(
   resolveRuntime: RuntimeResolver,
   auth: AuthDeps,
   listenPort: number = config.port,
-  opts: { drainMs?: number; extras?: AppExtras } = {},
+  opts: {
+    drainMs?: number;
+    extras?: AppExtras;
+    /** Time allowed to RECEIVE a whole request (Node's default: 5 minutes). */
+    requestTimeoutMs?: number;
+    /** How often Node checks for timed-out requests (Node's default: 30 s); tests shorten it. */
+    connectionsCheckingIntervalMs?: number;
+  } = {},
 ): Promise<RunningServer> {
   const drainMs = opts.drainMs ?? 7_000;
   const { app, handler } = createApp(config, logger, resolveRuntime, auth, opts.extras);
-  const httpServer = http.createServer(app);
+  const httpServer = http.createServer(
+    opts.connectionsCheckingIntervalMs === undefined
+      ? {}
+      : { connectionsCheckingInterval: opts.connectionsCheckingIntervalMs },
+    app,
+  );
 
   // Reverse proxies (cloudflared) keep idle connections for ~90 s; a shorter server-side timeout drops them mid-request.
   httpServer.keepAliveTimeout = 95_000;
-  httpServer.headersTimeout = 100_000;
-  // Long-lived SSE responses (subscriptions/listen) must not be cut by Node's 5-minute default.
-  httpServer.requestTimeout = 0;
+  // requestTimeout bounds the time to RECEIVE a whole request (headers and body), which is what
+  // stops a client that sends one very slowly. A response that stays open (an SSE stream such as
+  // subscriptions/listen) is not a request being received, so this does not cut it. It must not
+  // be lower than headersTimeout.
+  const requestTimeoutMs = opts.requestTimeoutMs ?? 300_000;
+  httpServer.requestTimeout = requestTimeoutMs;
+  // Node enforces neither limit once headersTimeout exceeds requestTimeout, so a shortened
+  // requestTimeout (tests) pulls headersTimeout down with it; the default stays at 100 s.
+  httpServer.headersTimeout = Math.min(100_000, requestTimeoutMs);
 
   await new Promise<void>((resolve, reject) => {
     httpServer.once('error', reject);

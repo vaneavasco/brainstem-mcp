@@ -116,7 +116,7 @@ export async function runUp(args: UpArgs, deps: UpDeps): Promise<number> {
   });
 
   let health = await waitForHealth(
-    `http://localhost:${deps.localPort}/health`,
+    `http://127.0.0.1:${deps.localPort}/health`,
     HEALTH_TIMEOUT_MS,
     deps.fetchImpl,
     deps.sleep,
@@ -140,7 +140,7 @@ export async function runUp(args: UpArgs, deps: UpDeps): Promise<number> {
     for (let i = 0; i < URL_SETTLE_ATTEMPTS; i++) {
       await deps.sleep(URL_SETTLE_DELAY_MS);
       const again = await waitForHealth(
-        `http://localhost:${deps.localPort}/health`,
+        `http://127.0.0.1:${deps.localPort}/health`,
         HEALTH_TIMEOUT_MS,
         deps.fetchImpl,
         deps.sleep,

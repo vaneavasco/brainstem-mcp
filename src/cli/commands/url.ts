@@ -14,7 +14,7 @@ const REMOTE_TIMEOUT_MS = 10_000;
  * confirm it's actually reachable from the outside.
  */
 export async function runUrl(deps: UrlDeps): Promise<number> {
-  const local = await fetchHealth(`http://localhost:${deps.localPort}/health`, deps.fetchImpl);
+  const local = await fetchHealth(`http://127.0.0.1:${deps.localPort}/health`, deps.fetchImpl);
   if (!local) {
     deps.print('app is not running (./brainstem up)');
     return 1;

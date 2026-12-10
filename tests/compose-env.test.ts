@@ -10,6 +10,7 @@ const NOT_FOR_THE_APP = new Set([
   'TUNNEL_TOKEN', // the tunnel container's
   'HOST_UID', // compose `user:`
   'HOST_GID',
+  'BIND_ADDRESS', // compose `ports:` (the host side of the published port), not the app's
   'BRAINSTEM_IMAGE', // image selection
   'BRAINSTEM_IMAGE_TAG',
   'BRAINSTEM_TUNNEL_IMAGE',
@@ -31,5 +32,23 @@ describe('compose.yaml passes every documented setting to the app', () => {
       (k) => !NOT_FOR_THE_APP.has(k) && !new RegExp(`^\\s+${k}:`, 'm').test(app),
     );
     expect(missing).toEqual([]);
+  });
+});
+
+describe('the published port', () => {
+  it('is published on the loopback interface unless BIND_ADDRESS says otherwise', () => {
+    const compose = readFileSync('compose.yaml', 'utf8');
+    const app = compose.slice(compose.indexOf('  app:'), compose.indexOf('  tunnel:'));
+    const ports = [...app.matchAll(/^\s+ports:\s*\n((?:\s+- .*\n)+)/gm)][0]?.[1] ?? '';
+    const entries = [...ports.matchAll(/-\s+"([^"]*)"/g)].map((m) => m[1]);
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: the literal Compose interpolation text
+    expect(entries).toEqual(['${BIND_ADDRESS:-127.0.0.1}:${PORT:-3000}:3000']);
+  });
+
+  it('documents BIND_ADDRESS in .env.example', () => {
+    const example = readFileSync('.env.example', 'utf8');
+    expect(example).toMatch(/^#\s*BIND_ADDRESS=/m);
+    expect(example).toMatch(/0\.0\.0\.0/);
+    expect(example).toMatch(/brackets/);
   });
 });

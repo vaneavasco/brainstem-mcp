@@ -171,6 +171,22 @@ describe('runDoctorChecks', () => {
     });
     expect(checks.find((c) => c.name === 'port')).toMatchObject({ ok: true });
   });
+  it('probes its own port on 127.0.0.1, where the port is published', async () => {
+    const urls: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      urls.push(String(input));
+      return new Response(JSON.stringify({ status: 'ok', name: 'brainstem-mcp' }), { status: 200 });
+    };
+    await runDoctorChecks({
+      probe: probe({ portFree: async () => false }),
+      env: goodEnv(),
+      vaultCtx,
+      print() {},
+      locateRipgrep: noRipgrep,
+      fetchImpl,
+    });
+    expect(urls).toEqual(['http://127.0.0.1:3000/health']);
+  });
   it('prerequisitesOnly returns exactly the four machine checks, even with no .env', async () => {
     const checks = await runDoctorChecks({
       probe: probe(),

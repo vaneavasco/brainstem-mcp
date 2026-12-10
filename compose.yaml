@@ -9,7 +9,7 @@ services:
     build: .
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     ports:
-      - "${PORT:-3000}:3000"
+      - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-3000}:3000"
     environment:
       PUBLIC_URL: ${PUBLIC_URL:-}
       ALLOW_INSECURE_PUBLIC_URL: ${ALLOW_INSECURE_PUBLIC_URL:-false}

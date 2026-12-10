@@ -98,7 +98,7 @@ async function portCheck(
 
 async function isOurHealthEndpoint(port: number, fetchImpl: typeof fetch): Promise<boolean> {
   try {
-    const res = await fetchImpl(`http://localhost:${port}/health`, {
+    const res = await fetchImpl(`http://127.0.0.1:${port}/health`, {
       signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
     });
     if (!res.ok) return false;

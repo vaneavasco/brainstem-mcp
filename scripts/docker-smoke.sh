@@ -2,7 +2,7 @@
 # End-to-end smoke against the compose stack: seed a bearer token, health, auth gate,
 # tool list, write → read → search → links → query → file on disk, connection note.
 set -euo pipefail
-BASE="${BASE_URL:-http://localhost:3000}"
+BASE="${BASE_URL:-http://127.0.0.1:3000}"
 VAULT="${VAULT_PATH:-./vault-dev}"
 
 echo "[0/8] seed bearer token into $VAULT/_brainstem/state.json"

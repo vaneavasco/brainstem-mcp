@@ -28,6 +28,12 @@ In scope: anything reachable through the public URL — `/mcp`, the `/oauth/*`
 endpoints and consent page, the metadata documents, `/health` — and the CLI's
 handling of `.env` and `_brainstem/state.json`.
 
+The app's port is published on the loopback interface (`127.0.0.1`) by default
+(`BIND_ADDRESS` in `.env`); only the tunnel, over the Compose network, and local
+processes reach it. `BIND_ADDRESS=0.0.0.0` opts into every interface and is the
+owner's decision. The HTTP server also bounds the time to receive a request
+(5 minutes).
+
 Out of scope: vulnerabilities in Docker, cloudflared, Node.js or Claude itself
 (report those upstream), and attacks that require the owner secret or the
 host machine.

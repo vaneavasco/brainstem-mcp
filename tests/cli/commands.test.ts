@@ -643,3 +643,47 @@ describe('secret show/rotate', () => {
     expect(lines.join('\n')).not.toContain('brand-new-secret');
   });
 });
+
+describe('local health probes', () => {
+  // The app's port is published on IPv4 loopback only, and `localhost` can resolve to ::1 first:
+  // every probe names 127.0.0.1.
+  const recording = (urls: string[]): typeof fetch =>
+    (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      urls.push(String(input));
+      return healthOk('http://localhost:3000')(input, init);
+    }) as typeof fetch;
+
+  it('runUrl probes http://127.0.0.1:<port>/health', async () => {
+    const urls: string[] = [];
+    await runUrl({ fetchImpl: recording(urls), print: () => {}, localPort: 3456 });
+    expect(urls).toEqual(['http://127.0.0.1:3456/health']);
+  });
+
+  it('runStatus probes http://127.0.0.1:<port>/health', async () => {
+    const urls: string[] = [];
+    await runStatus({
+      env: new Map([['TUNNEL_MODE', 'none']]),
+      vaultCtx: vaultCtx(),
+      compose: new FakeCompose(''),
+      fetchImpl: recording(urls),
+      print: () => {},
+      localPort: 3456,
+    });
+    expect(urls).toEqual(['http://127.0.0.1:3456/health']);
+  });
+
+  it('runUp probes http://127.0.0.1:<port>/health', async () => {
+    const urls: string[] = [];
+    await runUp(
+      {},
+      upDeps(new FakeCompose(), {
+        env: new Map([['TUNNEL_MODE', 'none']]),
+        print: () => {},
+        fetchImpl: recording(urls),
+        localPort: 3456,
+      }),
+    );
+    expect(urls.length).toBeGreaterThan(0);
+    expect(new Set(urls)).toEqual(new Set(['http://127.0.0.1:3456/health']));
+  });
+});
