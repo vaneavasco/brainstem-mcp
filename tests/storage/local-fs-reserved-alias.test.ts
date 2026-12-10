@@ -445,3 +445,67 @@ describe.each(ENGINES)('a link that leads to the vault root ($name engine)', (en
     expect(await exists('.trash/fresh/deep/new.md')).toBe(true);
   });
 });
+
+describe.each(ENGINES)(
+  'the reserved folder recognised by identity, not by name ($name engine)',
+  (engine) => {
+    let root: string;
+    const realId = async (abs: string) => {
+      const st = await fs.stat(abs, { bigint: true });
+      return { dev: st.dev, ino: st.ino };
+    };
+    /** Answers the reserved folder's identity for `mirror` as well, the way a disk that hides the
+     *  host's real names would (a Linux process over a Windows disk typing `_BRAIN~1`). */
+    const mirrorIsReserved = (ino: bigint | null) => async (abs: string) => {
+      if (abs === path.join(root, 'mirror') || abs === path.join(root, '_brainstem')) {
+        const id = await realId(path.join(root, '_brainstem'));
+        return ino === null ? id : { dev: id.dev, ino };
+      }
+      return realId(abs);
+    };
+    const exists = (p: string) =>
+      fs.lstat(path.join(root, p)).then(
+        () => true,
+        () => false,
+      );
+
+    beforeEach(async () => {
+      root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-identity-')));
+      await fs.mkdir(path.join(root, '_brainstem'));
+      await fs.writeFile(path.join(root, '_brainstem', 'instructions.md'), RESERVED_TEXT);
+      await fs.mkdir(path.join(root, 'mirror'));
+      await fs.writeFile(path.join(root, 'mirror', 'secret.md'), 'mirror needle\n');
+    });
+
+    afterEach(async () => {
+      await fs.rm(root, { recursive: true, force: true });
+    });
+
+    it('a folder with the reserved folder identity is refused by every operation', async () => {
+      const vault = await LocalFSAdapter.create(root, {
+        ripgrepPath: engine.ripgrepPath,
+        identityOf: mirrorIsReserved(null),
+      });
+      expect(await code(vault.read('mirror/secret.md'))).toBe('INVALID_PATH');
+      expect(await code(vault.write('mirror/new.md', 'x\n'))).toBe('INVALID_PATH');
+      expect(await code(vault.list('mirror'))).toBe('INVALID_PATH');
+      expect(await code(vault.search('needle', { pathPrefix: 'mirror' }))).toBe('INVALID_PATH');
+      expect(await exists('mirror/new.md')).toBe(false);
+    });
+
+    it('a file number of 0 is no identity: nothing is refused', async () => {
+      const vault = await LocalFSAdapter.create(root, {
+        ripgrepPath: engine.ripgrepPath,
+        identityOf: mirrorIsReserved(0n),
+      });
+      expect((await vault.read('mirror/secret.md')).body).toContain('mirror needle');
+      await vault.write('mirror/new.md', 'x\n');
+      expect(await exists('mirror/new.md')).toBe(true);
+    });
+
+    it('without a fake, an ordinary folder is not mistaken for the reserved one', async () => {
+      const vault = await LocalFSAdapter.create(root, { ripgrepPath: engine.ripgrepPath });
+      expect((await vault.read('mirror/secret.md')).body).toContain('mirror needle');
+    });
+  },
+);

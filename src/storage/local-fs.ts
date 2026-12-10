@@ -85,6 +85,25 @@ export interface LocalFSOptions {
   /** Replaces the `fs.realpath.native` call the case-mismatch check makes to learn a path's true
    *  on-disk spelling. For tests only, together with `caseInsensitive: true`. */
   realpathNative?: (absPath: string) => Promise<string>;
+  /** Replaces the stat that learns a folder's identity (device + file number) for the check that
+   *  recognises the reserved folder under another name. `null` means no identity. For tests only. */
+  identityOf?: (absPath: string) => Promise<FileIdentity | null>;
+}
+
+/** What makes two paths the same folder on disk. */
+export interface FileIdentity {
+  dev: bigint;
+  ino: bigint;
+}
+
+/** Device + file number from a stat; `null` when the stat fails. */
+async function defaultIdentityOf(absPath: string): Promise<FileIdentity | null> {
+  try {
+    const st = await fs.stat(absPath, { bigint: true });
+    return { dev: st.dev, ino: st.ino };
+  } catch {
+    return null;
+  }
 }
 
 /** ripgrep is only ever started by absolute path: on Windows a bare name is looked up in the
@@ -305,6 +324,7 @@ export class LocalFSAdapter implements StorageAdapter {
   private readonly watchPollMs: number | null;
   private readonly maxBinaryBytes: number;
   private readonly realpathNative: (absPath: string) => Promise<string>;
+  private readonly identityOf: (absPath: string) => Promise<FileIdentity | null>;
 
   private constructor(
     root: string,
@@ -313,6 +333,7 @@ export class LocalFSAdapter implements StorageAdapter {
     maxBinaryBytes: number,
     caseInsensitive: boolean,
     realpathNative: (absPath: string) => Promise<string>,
+    identityOf: (absPath: string) => Promise<FileIdentity | null>,
   ) {
     this.root = root;
     this.rg = rg;
@@ -320,6 +341,7 @@ export class LocalFSAdapter implements StorageAdapter {
     this.maxBinaryBytes = maxBinaryBytes;
     this.caseInsensitive = caseInsensitive;
     this.realpathNative = realpathNative;
+    this.identityOf = identityOf;
   }
 
   static async create(rootDir: string, opts: LocalFSOptions = {}): Promise<LocalFSAdapter> {
@@ -334,6 +356,7 @@ export class LocalFSAdapter implements StorageAdapter {
       opts.maxBinaryBytes ?? MAX_BINARY_BYTES,
       caseInsensitive,
       opts.realpathNative ?? defaultRealpathNative,
+      opts.identityOf ?? defaultIdentityOf,
     );
   }
 
@@ -398,6 +421,7 @@ export class LocalFSAdapter implements StorageAdapter {
         if (isPolicyForbidden(this.rel(resolved), opts)) {
           throw new VaultError('INVALID_PATH', 'Path leads to a location that is not accessible.');
         }
+        await this.assertNotReservedByIdentity(resolved);
         return;
       } catch (error) {
         if (error instanceof VaultError) throw error;
@@ -407,6 +431,24 @@ export class LocalFSAdapter implements StorageAdapter {
         tail.unshift(path.basename(probe));
         probe = parent;
       }
+    }
+  }
+
+  /** The reserved folder under a name no spelling rule can know (a Windows short name seen from
+   *  a Linux process over that disk): the first folder of the real path is compared with
+   *  `_brainstem` by device + file number. Either one without an identity means no refusal, and
+   *  so does a file number of 0: some network and FUSE filesystems report 0 for everything, and
+   *  comparing those would refuse every folder. */
+  private async assertNotReservedByIdentity(resolved: string): Promise<void> {
+    const first = this.rel(resolved).split('/')[0] ?? '';
+    if (first === '') return;
+    const [candidate, reserved] = await Promise.all([
+      this.identityOf(path.join(this.root, first)),
+      this.identityOf(path.join(this.root, RESERVED_DIR)),
+    ]);
+    if (!candidate || !reserved || candidate.ino === 0n || reserved.ino === 0n) return;
+    if (candidate.dev === reserved.dev && candidate.ino === reserved.ino) {
+      throw new VaultError('INVALID_PATH', 'Path leads to a location that is not accessible.');
     }
   }
 
