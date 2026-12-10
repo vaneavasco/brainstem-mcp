@@ -180,6 +180,94 @@ describe('vault_move rewrites only the text its link offsets came from', () => {
   });
 });
 
+describe('vault_move never splices one note at overlapping or repeated spans', () => {
+  it('a Markdown link inside a wikilink alias, both to the moved note: refused whole', async () => {
+    await h.call('vault_write', { path: 't.md', content: '# H\n' });
+    const before = 'x [[t|see [doc](t.md)]] y\n';
+    await h.call('vault_write', { path: 'a.md', content: before });
+    await h.call('vault_write', { path: 'c.md', content: 'plain [[t]]\n' });
+    const body = await move('t.md', 'moved/t2.md');
+    expect(await read('a.md')).toBe(before);
+    expect(body.failed).toEqual([
+      { path: 'a.md', error: expect.stringContaining('overlap; not updated: fix them by hand') },
+    ]);
+    expect(body.linksUpdated).toEqual([{ path: 'c.md', count: 1 }]);
+    expect(await read('c.md')).toBe('plain [[t2]]\n');
+  });
+
+  it('a graph that returns each backlink twice: refused, not spliced twice', async () => {
+    await h.call('vault_write', { path: 'b.md', content: 'B\n' });
+    const before = 'see [[b]] here and more text\n';
+    await h.call('vault_write', { path: 'a.md', content: before });
+    const graph = h.runtime.graph;
+    const backlinks = graph.backlinks.bind(graph);
+    graph.backlinks = (p: string) => backlinks(p).flatMap((b) => [b, b]);
+    const body = await move('b.md', 'notes/b2.md');
+    expect(await read('a.md')).toBe(before);
+    expect(body.failed).toEqual([
+      { path: 'a.md', error: expect.stringContaining('overlap; not updated: fix them by hand') },
+    ]);
+    expect(body.linksUpdated).toEqual([]);
+  });
+
+  it('two adjacent links that do not overlap are both rewritten', async () => {
+    await h.call('vault_write', { path: 't.md', content: '# H\n' });
+    await h.call('vault_write', { path: 'a.md', content: '[[t]][[t#H|h]][x](t.md)\n' });
+    const body = await move('t.md', 'moved/t2.md');
+    expect(body.failed).toEqual([]);
+    expect(body.linksUpdated).toEqual([{ path: 'a.md', count: 3 }]);
+    expect(await read('a.md')).toBe('[[t2]][[t2#H|h]][x](moved/t2.md)\n');
+  });
+});
+
+describe('vault_move names the notes it did not update in its text', () => {
+  async function moveText(from: string, to: string): Promise<string> {
+    const mv = await h.call('vault_move', { from, to });
+    expect(mv.isError, text(mv)).toBeFalsy();
+    return text(mv);
+  }
+
+  /** Makes the move's writes to `paths` fail with CONFLICT, as another program's edit would. */
+  function refuseWrites(paths: Set<string>): void {
+    const adapter = h.runtime.adapter;
+    const original = adapter.write.bind(adapter);
+    adapter.write = (async (...args: Parameters<typeof original>) => {
+      if (paths.has(args[0])) await fs.writeFile(path.join(h.root, args[0]), 'changed elsewhere\n');
+      return original(...args);
+    }) as typeof original;
+  }
+
+  it('says nothing more when every note was updated', async () => {
+    await h.call('vault_write', { path: 'b.md', content: 'B\n' });
+    await h.call('vault_write', { path: 'a.md', content: '[[b]]\n' });
+    expect(await moveText('b.md', 'notes/b2.md')).toBe(
+      'Moved b.md → notes/b2.md. Updated links in 1 note(s).',
+    );
+  });
+
+  it('names one note that was not updated', async () => {
+    await h.call('vault_write', { path: 'b.md', content: 'B\n' });
+    await h.call('vault_write', { path: 'a.md', content: '[[b]]\n' });
+    await h.call('vault_write', { path: 'c.md', content: '[[b]]\n' });
+    refuseWrites(new Set(['a.md']));
+    expect(await moveText('b.md', 'notes/b2.md')).toBe(
+      'Moved b.md → notes/b2.md. Updated links in 1 note(s). 1 note(s) NOT updated: a.md; ' +
+        'see `failed` for the reason.',
+    );
+  });
+
+  it('names five of seven notes that were not updated, and counts the rest', async () => {
+    await h.call('vault_write', { path: 'b.md', content: 'B\n' });
+    const names = Array.from({ length: 7 }, (_, i) => `n${i}.md`);
+    for (const n of names) await h.call('vault_write', { path: n, content: '[[b]]\n' });
+    refuseWrites(new Set(names));
+    expect(await moveText('b.md', 'notes/b2.md')).toBe(
+      'Moved b.md → notes/b2.md. 7 note(s) NOT updated: n0.md, n1.md, n2.md, n3.md, n4.md, ' +
+        'and 2 more; see `failed` for the reason.',
+    );
+  });
+});
+
 // ---------------------------------------------------------------------------------------------
 // Property: random notes, random edits at random points of the move, then the move. Every note
 // either has its links to the moved note rewritten and every other character unchanged, or is

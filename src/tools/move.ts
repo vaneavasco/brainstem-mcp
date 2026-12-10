@@ -1,7 +1,12 @@
 import { baseName, isMarkdownPath } from '../storage/path-policy.ts';
 import { failedEntryMessage, VaultError } from '../storage/types.ts';
 import { parseCanvas, rewriteFileNodes, serializeCanvas } from '../vault/canvas.ts';
-import { newTargetText, rewriteLinks, type TargetRewrite } from '../vault/link-rewrite.ts';
+import {
+  newTargetText,
+  OverlappingLinksError,
+  rewriteLinks,
+  type TargetRewrite,
+} from '../vault/link-rewrite.ts';
 import type { LinkRef } from '../vault/note-parse.ts';
 // Type-only on purpose: a value import would re-arm the register.ts import cycle (register →
 // manage → move → register) that C3 in the Phase 4 final review defused via args.ts.
@@ -286,7 +291,13 @@ export async function applyLinkRewrites(
         index.applyNote(written);
         linksUpdated.push({ path: actualPath, count: targetRewrites.length });
       } catch (error) {
-        if (error instanceof VaultError) {
+        if (error instanceof OverlappingLinksError) {
+          const to = [...new Set(rewrites.map((r) => r.newPath))].join(', ');
+          failed.push({
+            path: actualPath,
+            error: `two links to ${to} overlap; not updated: fix them by hand`,
+          });
+        } else if (error instanceof VaultError) {
           failed.push({ path: actualPath, error: failedEntryMessage(error) });
         } else {
           throw error;

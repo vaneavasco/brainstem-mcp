@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { newTargetText, rewriteLinks, type TargetRewrite } from '../../src/vault/link-rewrite.ts';
+import {
+  newTargetText,
+  OverlappingLinksError,
+  rewriteLinks,
+  type TargetRewrite,
+} from '../../src/vault/link-rewrite.ts';
 import { type LinkRef, parseNote } from '../../src/vault/note-parse.ts';
 
 function parse(content: string): LinkRef[] {
@@ -183,5 +188,28 @@ describe('rewriteLinks — untouched text and multi-link ordering', () => {
         newTarget: newTargetText(link, 'notes/c.md', { fromPath: 'a.md', basenameUnique: true }),
       }));
     expect(rewriteLinks(content, rewrites)).toBe('[[c]]\n[t](notes/c.md)\n[[other]]\n');
+  });
+});
+
+describe('rewriteLinks refuses overlapping or repeated spans', () => {
+  const all = (content: string): TargetRewrite[] =>
+    parse(content).map((link) => ({ link, newTarget: 'c' }));
+
+  it('throws, splicing nothing, for a Markdown link inside a wikilink alias', () => {
+    const content = 'x [[b|see [doc](b.md)]] y';
+    expect(parse(content)).toHaveLength(2);
+    expect(() => rewriteLinks(content, all(content))).toThrow(OverlappingLinksError);
+  });
+
+  it('throws for the same link given twice', () => {
+    const [one] = all('see [[b]] here');
+    expect(() => rewriteLinks('see [[b]] here', [one, one] as TargetRewrite[])).toThrow(
+      OverlappingLinksError,
+    );
+  });
+
+  it('rewrites adjacent links that touch but do not overlap', () => {
+    const content = '[[b]][[b|x]][t](b.md)';
+    expect(rewriteLinks(content, all(content))).toBe('[[c]][[c|x]][t](c)');
   });
 });

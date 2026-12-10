@@ -240,10 +240,17 @@ export function registerManageTools(server: McpServer, tc: ToolContext): void {
 
           // null for a moved folder; a real hash for a moved file.
           const hash = await adapter.hashOf(dst);
+          // Some clients show the model only this text: a note left as it was must be named here,
+          // not only in `failed`.
+          const shown = failed.slice(0, 5).map((f) => f.path);
+          const more =
+            failed.length > shown.length ? `, and ${failed.length - shown.length} more` : '';
           const summary =
-            linksUpdated.length > 0
-              ? `Moved ${src} → ${dst}. Updated links in ${linksUpdated.length} note(s).`
-              : `Moved ${src} → ${dst}.`;
+            `Moved ${src} → ${dst}.` +
+            (linksUpdated.length > 0 ? ` Updated links in ${linksUpdated.length} note(s).` : '') +
+            (failed.length > 0
+              ? ` ${failed.length} note(s) NOT updated: ${shown.join(', ')}${more}; see \`failed\` for the reason.`
+              : '');
           return okJson({ from: src, to: dst, hash, linksUpdated, failed }, summary);
         });
       }),
