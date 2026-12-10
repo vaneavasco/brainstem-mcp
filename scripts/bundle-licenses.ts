@@ -41,9 +41,19 @@ function licenseOf(json: RawPackageJson): string | null {
   return null;
 }
 
-function sourceOf(json: RawPackageJson): string | null {
+/**
+ * The repository field as a web address: npm's `user/repo` and `github:user/repo` shorthands and
+ * the git / ssh forms of a GitHub URL become `https://github.com/user/repo`; a trailing `.git` is
+ * dropped; anything else is kept as written.
+ */
+export function sourceOf(json: RawPackageJson): string | null {
   const repo = typeof json.repository === 'string' ? json.repository : json.repository?.url;
-  return repo ? repo.replace(/^git\+/, '') : null;
+  if (!repo) return null;
+  const shorthand = /^(?:github:)?([\w.-]+\/[\w.-]+)$/.exec(repo);
+  if (shorthand) return `https://github.com/${shorthand[1]?.replace(/\.git$/, '')}`;
+  const gitForm = /^(?:git\+)?(?:https|git|ssh):\/\/(?:git@)?(.+)$/.exec(repo);
+  if (gitForm) return `https://${gitForm[1]?.replace(/\.git$/, '')}`;
+  return repo;
 }
 
 function normalise(text: string): string {
@@ -140,10 +150,12 @@ export function renderThirdPartyLicenses(
     LIGHT,
     "The four binaries are the unmodified official release builds; ripgrep's own",
     'licence files are next to them in vendor/ripgrep/ (see NOTICE.md there).',
-    `They statically include PCRE2 ${ripgrep.pcre2Version}, whose licence follows, and Rust`,
-    'crates under their own licences as built by the ripgrep project (listed in',
-    `ripgrep's Cargo.lock at the ${ripgrep.version} tag). This extension never asks ripgrep`,
-    'to use PCRE2: it does not pass -P, and it starts ripgrep with --no-config.',
+    `They statically include PCRE2 ${ripgrep.pcre2Version}, whose licence follows. They also`,
+    'contain other components compiled in by the ripgrep project - Rust crates, the',
+    'Rust standard library and, in the Linux build, the musl C library - under',
+    "their own licences, which are not reproduced one by one here (see ripgrep's",
+    `Cargo.lock at the ${ripgrep.version} tag). This extension never asks ripgrep to use`,
+    'PCRE2: it does not pass -P, and it starts ripgrep with --no-config.',
     '',
     '[PCRE2 LICENCE.md]',
     '',

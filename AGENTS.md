@@ -119,6 +119,8 @@ Nothing bumps the version for you. Images are published for every commit on main
 
 `tests/release/version-consistency.test.ts` fails on a half-made release. A running server reports `X.Y.Z+<commit>` (`brainstem_ping`, `/health`), so what is deployed can always be told from what is released.
 
+**Moving to a newer MCP SDK:** the SDK ships some packages (ajv, fast-uri, …) already bundled inside its own files, so esbuild's metafile does not name them; `npm run bundle` finds them from the bundler markers in those files and needs a folder `scripts/licenses/embedded/<name>@<version>/` for each (`@scope+name@version` for scoped ones). If the build fails naming one, run `npm pack <name>@<version>` in a scratch folder, and add that folder with a `package.json` trimmed to name, version, license and repository, and the package's licence files verbatim (`.gitattributes` keeps their line ends untouched); remove folders the build no longer names.
+
 **Moving to a newer ripgrep:** change `RIPGREP_VERSION` and the four archive names and hashes in `scripts/ripgrep-vendor.ts` together (download each asset, hash it, compare with the `.sha256` published next to it on the release page), update `RIPGREP_PCRE2_VERSION` and `scripts/licenses/PCRE2-LICENCE.md` from the matching PCRE2 tag, update the pinned-table test `tests/scripts/ripgrep-vendor.test.ts`, and release. The version is also written out by hand in `README.md` (the ripgrep paragraph, the benchmark table header, the "ripgrep is included" paragraph and the `vendor:ripgrep` line under *For developers*) and `SECURITY.md` (*Bundled ripgrep*); `CHANGELOG.md` entries are history and stay as they were. The bundle's own README text in `scripts/bundle-pack.ts` is derived from `RIPGREP_VERSION`.
 
 ## When you finish

@@ -3,12 +3,13 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { packageRootOf } from '../../scripts/bundle-build.ts';
+import { embeddedPackagesIn, packageRootOf } from '../../scripts/bundle-build.ts';
 import {
   collectThirdPartyLicenses,
   missingExpectedPackages,
   renderThirdPartyLicenses,
 } from '../../scripts/bundle-licenses.ts';
+import { embeddedLicenseDirs } from '../../scripts/bundle-pack.ts';
 import { RIPGREP_PCRE2_VERSION } from '../../scripts/ripgrep-vendor.ts';
 import { TEST_RIPGREP } from '../helpers/ripgrep.ts';
 
@@ -106,7 +107,7 @@ describe('collectThirdPartyLicenses', () => {
     expect(p?.license).toBe('MIT');
     expect(p?.name).toBe('alpha');
     expect(p?.version).toBe('1.2.3');
-    expect(p?.source).toBe('https://example.test/alpha.git');
+    expect(p?.source).toBe('https://example.test/alpha');
   });
 
   it('accepts the legacy licence forms', async () => {
@@ -140,6 +141,29 @@ describe('collectThirdPartyLicenses', () => {
     });
     expect(text).toContain('nofile@2.0.0\nLicense: ISC\n');
     expect(text).toContain('(this package ships no licence file; see its source for the text)');
+  });
+
+  it('turns npm repository shorthands and git URLs into https addresses', async () => {
+    const forms: [unknown, string | null][] = [
+      ['user/repo', 'https://github.com/user/repo'],
+      ['github:user/repo', 'https://github.com/user/repo'],
+      [{ url: 'git+https://github.com/user/repo.git' }, 'https://github.com/user/repo'],
+      [{ url: 'git://github.com/user/repo.git' }, 'https://github.com/user/repo'],
+      [{ url: 'git+ssh://git@github.com/user/repo.git' }, 'https://github.com/user/repo'],
+      [{ url: 'ssh://git@github.com/user/repo.git' }, 'https://github.com/user/repo'],
+      ['https://example.test/x/y', 'https://example.test/x/y'],
+      ['gitlab:user/repo', 'gitlab:user/repo'],
+    ];
+    for (const [i, [repository, expected]] of forms.entries()) {
+      const root = await pkg(`r${i}`, {
+        name: `r${i}`,
+        version: '1.0.0',
+        license: 'MIT',
+        repository,
+      });
+      const [p] = await collectThirdPartyLicenses([root]);
+      expect(p?.source, JSON.stringify(repository)).toBe(expected);
+    }
   });
 
   it('sorts by name then version and keeps one entry per name@version', async () => {
@@ -181,6 +205,14 @@ describe('renderThirdPartyLicenses', () => {
     expect(text).toContain('beta@2.0.0\nLicense: ISC\n-');
     expect(text).toContain('ripgrep 16.0.0 (vendor/ripgrep/)');
     expect(text).toContain('PCRE2 10.45');
+    expect(text).toContain(
+      'They statically include PCRE2 10.45, whose licence follows. They also\n' +
+        'contain other components compiled in by the ripgrep project - Rust crates, the\n' +
+        'Rust standard library and, in the Linux build, the musl C library - under\n' +
+        "their own licences, which are not reproduced one by one here (see ripgrep's\n" +
+        'Cargo.lock at the 16.0.0 tag). This extension never asks ripgrep to use\n' +
+        'PCRE2: it does not pass -P, and it starts ripgrep with --no-config.\n',
+    );
     expect(text).toContain('[PCRE2 LICENCE.md]\n\nPCRE2 TEXT\n');
     expect(text.endsWith('PCRE2 TEXT\n'.concat('='.repeat(80), '\n'))).toBe(true);
   });
@@ -204,5 +236,67 @@ describe('missingExpectedPackages', () => {
       'zod',
       '@x/server',
     ]);
+  });
+});
+
+describe('embeddedPackagesIn', () => {
+  const marker = (dir: string, rest = 'dist/index.js') =>
+    `//#region ../../node_modules/.pnpm/${dir}/node_modules/${rest}\n`;
+
+  it('finds a plain package, a scoped one and a peer-suffixed one', () => {
+    const text = [
+      marker('alpha@1.2.3', 'alpha/lib/a.js'),
+      marker('@scope+beta@4.5.6', '@scope/beta/index.js'),
+      marker('gamma@7.0.0_peer@2.0.0', 'gamma/x.js'),
+    ].join('code;\n');
+    expect(embeddedPackagesIn(text)).toEqual([
+      { name: '@scope/beta', version: '4.5.6' },
+      { name: 'alpha', version: '1.2.3' },
+      { name: 'gamma', version: '7.0.0' },
+    ]);
+  });
+  it('lists a repeated marker once and sorts by name then version in code-unit order', () => {
+    const text = [
+      marker('b@2.0.0'),
+      marker('b@10.0.0'),
+      marker('b@2.0.0', 'b/other.js'),
+      marker('Z@1.0.0'),
+    ].join('');
+    expect(embeddedPackagesIn(text)).toEqual([
+      { name: 'Z', version: '1.0.0' },
+      { name: 'b', version: '10.0.0' },
+      { name: 'b', version: '2.0.0' },
+    ]);
+  });
+  it('is empty for text without a marker', () => {
+    expect(embeddedPackagesIn('const a = 1;\n// node_modules/alpha/index.js\n')).toEqual([]);
+  });
+});
+
+describe('embeddedLicenseDirs', () => {
+  const root = path.join(path.sep, 'repo', 'embedded');
+  it('maps each package to its pnpm-style folder under the root', () => {
+    const dirs = embeddedLicenseDirs(
+      [
+        { name: 'alpha', version: '1.0.0' },
+        { name: '@scope/beta', version: '2.0.0' },
+      ],
+      root,
+      new Set(['alpha@1.0.0', '@scope+beta@2.0.0', 'unused@9.9.9']),
+    );
+    expect(dirs).toEqual([path.join(root, 'alpha@1.0.0'), path.join(root, '@scope+beta@2.0.0')]);
+  });
+  it('fails naming the package and the folder to add when one is missing', () => {
+    const err = (() => {
+      try {
+        embeddedLicenseDirs([{ name: '@scope/beta', version: '2.0.0' }], root, new Set());
+      } catch (e) {
+        return e as Error;
+      }
+      return null;
+    })();
+    expect(err?.message).toContain('@scope/beta@2.0.0');
+    expect(err?.message).toContain('scripts/licenses/embedded/@scope+beta@2.0.0/');
+    expect(err?.message).toContain('npm tarball');
   });
 });

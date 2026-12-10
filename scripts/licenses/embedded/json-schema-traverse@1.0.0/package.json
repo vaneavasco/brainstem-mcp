@@ -1,0 +1,6 @@
+{
+  "name": "json-schema-traverse",
+  "version": "1.0.0",
+  "license": "MIT",
+  "repository": "git+https://github.com/epoberezkin/json-schema-traverse.git"
+}

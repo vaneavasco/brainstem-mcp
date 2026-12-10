@@ -47,8 +47,8 @@ binaries for Windows x64, macOS arm64 and x64, Linux x64; see \`vendor/ripgrep/N
 cannot run, the server uses \`rg\` from \`PATH\` if there is one, else its builtin engine (a reduced
 regex syntax) — \`brainstem_ping\`'s \`search\` block says which.
 
-The licence texts of the npm packages built into the server, and of PCRE2 (which the ripgrep
-binaries include), are in \`THIRD-PARTY-LICENSES.txt\`.
+The licence texts of the npm packages built into the server (including those the MCP SDK ships
+pre-bundled inside its own files), and of PCRE2 (which the ripgrep binaries include), are in \`THIRD-PARTY-LICENSES.txt\`.
 
 Full documentation, source and the changelog: <https://github.com/vaneavasco/brainstem-mcp>.
 `;
@@ -65,17 +65,51 @@ async function copyLicenseAndReadme(): Promise<void> {
 /** Packages the generated text must name; if one is missing, the package detection broke. */
 const EXPECTED_PACKAGES = ['@modelcontextprotocol/server', 'zod'];
 
-async function writeThirdPartyLicenses(packageDirs: string[]): Promise<void> {
-  const packages = await collectThirdPartyLicenses(packageDirs);
+/**
+ * The folder under `embeddedRoot` for each embedded package (pnpm's naming: `name@version`,
+ * `@scope+name@version`), given the folder names `present` there. Throws, naming the first
+ * package without one, so the pack fails instead of shipping an incomplete licence file.
+ */
+export function embeddedLicenseDirs(
+  embedded: readonly { name: string; version: string }[],
+  embeddedRoot: string,
+  present: ReadonlySet<string>,
+): string[] {
+  return embedded.map(({ name, version }) => {
+    const dir = `${name.replace('/', '+')}@${version}`;
+    if (!present.has(dir)) {
+      throw new Error(
+        `${name}@${version} is built into the server inside another package's files, but ` +
+          `has no licence folder: add scripts/licenses/embedded/${dir}/ from its npm tarball ` +
+          '(a trimmed package.json and the licence files, verbatim)',
+      );
+    }
+    return path.join(embeddedRoot, dir);
+  });
+}
+
+async function writeThirdPartyLicenses(
+  packageDirs: string[],
+  embeddedPackages: { name: string; version: string }[],
+): Promise<void> {
+  const embeddedRoot = path.join(repoRoot, 'scripts', 'licenses', 'embedded');
+  const present = new Set(
+    (await fs.readdir(embeddedRoot, { withFileTypes: true }))
+      .filter((e) => e.isDirectory())
+      .map((e) => e.name),
+  );
+  const packages = await collectThirdPartyLicenses([
+    ...packageDirs,
+    ...embeddedLicenseDirs(embeddedPackages, embeddedRoot, present),
+  ]);
   for (const name of missingExpectedPackages(packages, EXPECTED_PACKAGES)) {
     throw new Error(
       `THIRD-PARTY-LICENSES.txt would have no entry for ${name}: the build's package list is wrong`,
     );
   }
-  const pcre2LicenceText = await fs.readFile(
-    path.join(repoRoot, 'scripts', 'licenses', 'PCRE2-LICENCE.md'),
-    'utf8',
-  );
+  const pcre2LicenceText = await fs
+    .readFile(path.join(repoRoot, 'scripts', 'licenses', 'PCRE2-LICENCE.md'), 'utf8')
+    .then((t) => t.replace(/\r\n?/g, '\n'));
   const text = renderThirdPartyLicenses(packages, {
     version: RIPGREP_VERSION,
     pcre2Version: RIPGREP_PCRE2_VERSION,
@@ -146,11 +180,11 @@ export interface BundlePackResult {
 }
 
 export async function bundlePack(): Promise<BundlePackResult> {
-  const { version, packageDirs } = await bundleBuild();
+  const { version, packageDirs, embeddedPackages } = await bundleBuild();
   await writeManifest(path.join(bundleDir, 'manifest.json'));
   await writeIcon(path.join(bundleDir, 'icon.png'));
   await copyLicenseAndReadme();
-  await writeThirdPartyLicenses(packageDirs);
+  await writeThirdPartyLicenses(packageDirs, embeddedPackages);
   await copyVendoredRipgrep();
 
   // Fails loudly (non-zero exit, thrown by execFileSync) on a manifest the schema rejects —

@@ -37,11 +37,34 @@ export function packageRootOf(metafileKey: string): string | null {
   return metafileKey.slice(0, at + marker.length) + rest.slice(0, nameParts).join('/');
 }
 
+/**
+ * The `name@version` of every package the text carries a pnpm bundler marker for
+ * (`node_modules/.pnpm/<dir>/node_modules/`, `<dir>` = `name@version` or `@scope+name@version`,
+ * optionally with a `_peer` suffix). Some packages (the MCP SDK's) ship other packages already
+ * inlined in their own dist files; esbuild's metafile names only the shipper, these markers name
+ * the rest. Unique, sorted by name then version in code-unit order.
+ */
+export function embeddedPackagesIn(sourceText: string): { name: string; version: string }[] {
+  const found = new Map<string, { name: string; version: string }>();
+  for (const m of sourceText.matchAll(/node_modules\/\.pnpm\/([^/\s]+)\/node_modules\//g)) {
+    const dir = (m[1] ?? '').replace(/_.*$/, '');
+    const at = dir.lastIndexOf('@');
+    if (at <= 0) continue;
+    const name = dir.slice(0, at).replace('+', '/');
+    const version = dir.slice(at + 1);
+    found.set(`${name}@${version}`, { name, version });
+  }
+  const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  return [...found.values()].sort((a, b) => cmp(a.name, b.name) || cmp(a.version, b.version));
+}
+
 export async function bundleBuild(): Promise<{
   version: string;
   outfile: string;
   /** Absolute folder of every npm package that contributes bytes to the output. */
   packageDirs: string[];
+  /** Packages inlined inside those packages' own files, not already in `packageDirs`. */
+  embeddedPackages: { name: string; version: string }[];
 }> {
   const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as PackageJson;
   const outfile = path.join(repoRoot, 'bundle', 'dist', 'stdio-main.js');
@@ -91,12 +114,31 @@ export async function bundleBuild(): Promise<{
 
   const output = Object.values(result.metafile.outputs).find((o) => o.entryPoint !== undefined);
   const roots = new Set<string>();
+  const embedded = new Map<string, { name: string; version: string }>();
   for (const [key, input] of Object.entries(output?.inputs ?? {})) {
     if (input.bytesInOutput <= 0) continue;
     const root = packageRootOf(key);
-    if (root !== null) roots.add(path.resolve(repoRoot, root));
+    if (root === null) continue;
+    roots.add(path.resolve(repoRoot, root));
+    for (const e of embeddedPackagesIn(readFileSync(path.join(repoRoot, key), 'utf8'))) {
+      embedded.set(`${e.name}@${e.version}`, e);
+    }
   }
-  return { version: pkg.version, outfile, packageDirs: [...roots].sort() };
+  const packageDirs = [...roots].sort();
+  const direct = new Set(
+    packageDirs.map((dir) => {
+      const json = JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8')) as {
+        name?: string;
+        version?: string;
+      };
+      return `${json.name}@${json.version}`;
+    }),
+  );
+  const embeddedPackages = [...embedded.entries()]
+    .filter(([id]) => !direct.has(id))
+    .map(([, e]) => e)
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.version < b.version ? -1 : 1));
+  return { version: pkg.version, outfile, packageDirs, embeddedPackages };
 }
 
 const isMain =

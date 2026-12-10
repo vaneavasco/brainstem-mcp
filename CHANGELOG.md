@@ -34,7 +34,8 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 ### Added
 
 - **The Claude Desktop bundle carries `THIRD-PARTY-LICENSES.txt`**, generated when it is packed
-  from the npm packages the build inlined (their licence texts and licences) plus ripgrep's
+  from the npm packages the build inlined, including those the MCP SDK ships pre-bundled inside
+  its own files (their licence texts and licences), plus ripgrep's
   section with the PCRE2 10.45 licence text; the pack check requires it.
 - **The Claude Desktop bundle carries ripgrep 16.0.0** (unmodified official release assets for
   Windows x64, macOS Apple silicon and Intel, Linux x64; licence files and a `NOTICE.md` packed
