@@ -202,3 +202,22 @@ describe('the index-readiness gate on vault tools (deferIndex: true)', () => {
     expect(msg.toLowerCase()).toContain('index');
   });
 });
+
+describe('brainstem_ping and the vault watcher', () => {
+  type Watch = { mode: string; folders: number; failed: number };
+  const watchOf = (result: { structuredContent?: unknown }): Watch | undefined =>
+    (result.structuredContent as { index: { watch?: Watch } }).index.watch;
+
+  it('reports the watcher mode and folder count', async () => {
+    h = await startHarness(undefined, null, await seededRoot());
+    const watch = watchOf(await h.call('brainstem_ping'));
+    expect(watch?.mode).toBe('events');
+    expect(watch?.folders).toBeGreaterThanOrEqual(1);
+    expect(typeof watch?.failed).toBe('number');
+  });
+
+  it('reports polling when a poll interval is set', async () => {
+    h = await startHarness(undefined, null, await seededRoot(), { watchPollMs: 200 });
+    expect(watchOf(await h.call('brainstem_ping'))?.mode).toBe('polling');
+  });
+});

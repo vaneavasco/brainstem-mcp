@@ -6,6 +6,12 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `brainstem_ping` reports the vault watcher as `index.watch` (`mode`: `events` or `polling`,
+  `folders` watched, `failed` folders the watcher could not watch). A watcher error is now logged
+  as one warning (its `code` only, at most once per reconcile gap) before the index reconciles.
+
 ### Changed
 
 - The vault watcher now holds one OS watch per folder instead of one per file (a vault of about

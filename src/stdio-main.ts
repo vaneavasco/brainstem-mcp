@@ -343,6 +343,16 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
       onIndexCacheSaveError: (reason) => logger.warn({ reason }, 'index cache save failed'),
       onIndexError: (error) => logger.error({ err: error }, 'background index build failed'),
       onReconcileError: () => logger.warn('index reconcile failed; the next pass will retry'),
+      onWatchError: (error) =>
+        logger.warn(
+          {
+            code:
+              typeof (error as { code?: unknown } | null)?.code === 'string'
+                ? (error as { code: string }).code
+                : 'unknown',
+          },
+          'vault watcher error; the index reconciles instead',
+        ),
       onIndexOverBudget: (state) =>
         logger.warn(state, 'the vault index is over its size budget: nothing is dropped'),
     });

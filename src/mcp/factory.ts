@@ -67,6 +67,9 @@ const PingOutput = z.looseObject({
     /** Notes the background build could not read (no permission, a lock held by another program, not UTF-8). They are in
      *  neither `indexed` nor `notes`; the reconcile pass picks up the ones that become readable. */
     unreadable: z.number().optional(),
+    /** The vault watcher while one runs: `events` (one OS watch per folder) or `polling`;
+     *  `failed` counts folders the watcher could not watch (the reconcile covers them). */
+    watch: z.looseObject({ mode: z.string(), folders: z.number(), failed: z.number() }).optional(),
     /** THIS boot's use of the machine-local index cache (stdio only — see
      *  `src/storage/local-cache.ts`); absent when no cache was configured (the HTTP server, or
      *  `BRAINSTEM_INDEX_CACHE=off`). */
@@ -166,6 +169,7 @@ export async function createVaultServer(
             indexed: indexState.done,
             total: indexState.total,
             ...(indexState.unreadable ? { unreadable: indexState.unreadable } : {}),
+            ...(runtime.adapter.watchStats?.() ? { watch: runtime.adapter.watchStats() } : {}),
             ...(runtime.indexCacheStats() ? { cache: runtime.indexCacheStats() } : {}),
           },
           readOnly,

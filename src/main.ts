@@ -119,6 +119,16 @@ async function main(): Promise<void> {
           'that much heap; see brainstem_ping',
       ),
     onReconcileError: () => logger.warn('index reconcile failed; the next pass will retry'),
+    onWatchError: (error) =>
+      logger.warn(
+        {
+          code:
+            typeof (error as { code?: unknown } | null)?.code === 'string'
+              ? (error as { code: string }).code
+              : 'unknown',
+        },
+        'vault watcher error; the index reconciles instead',
+      ),
     onReconcile: (result) => {
       // Only a reconcile that actually changed something is worth a line — never paths, just
       // what moved and how long the sweep took.

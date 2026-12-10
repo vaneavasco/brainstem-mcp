@@ -122,8 +122,14 @@ const afterIndex = heap();
 runtime.graph.backlinks('hub.md');
 const afterGraph = heap();
 const pass = await runtime.index.reconcile(runtime.adapter);
+const { FolderWatcher } = await import(${JSON.stringify(path.resolve('src/storage/folder-watch.ts'))});
+const tw = performance.now();
+const watcher = new FolderWatcher({ root: process.argv[1], onChange: () => {} });
+await watcher.ready;
+const watch = { readyMs: performance.now() - tw, folders: watcher.stats().folders };
+watcher.close();
 const out = {
-  notes: runtime.index.size(), buildMs, indexBytes: runtime.index.byteSize(),
+  watch, notes: runtime.index.size(), buildMs, indexBytes: runtime.index.byteSize(),
   indexHeap: afterIndex - before, withGraphHeap: afterGraph - before, pass,
 };
 await runtime.close();
@@ -226,14 +232,19 @@ describe(`a vault of ${NOTES} notes`, () => {
       indexBytes: number;
       indexHeap: number;
       withGraphHeap: number;
+      watch: { readyMs: number; folders: number };
       pass: { refreshed: number; removed: number; added: number; durationMs: number };
     };
     const perNote = (n: number): number => Math.round(n / m.notes);
     console.log(
       `[scale] build ${Math.round(m.buildMs)} ms · index ${perNote(m.indexBytes)} B/note serialized, ` +
         `${perNote(m.indexHeap)} B/note heap, ${perNote(m.withGraphHeap)} B/note with the graph · ` +
-        `idle reconcile ${Math.round(m.pass.durationMs)} ms`,
+        `idle reconcile ${Math.round(m.pass.durationMs)} ms · ` +
+        `watcher ready in ${Math.round(m.watch.readyMs)} ms over ${m.watch.folders} folders`,
     );
+    // the generator's folders plus the vault root
+    expect(m.watch.folders).toBe(FOLDERS + 1);
+    expect(m.watch.readyMs).toBeLessThan(10_000);
     expect(m.notes).toBe(NOTES + 1);
     expect(m.buildMs).toBeLessThan(240_000);
     // Bounds sit about 1.4x above what this seed measures (2.0 KB serialized, 3.4 KB and 5.8 KB

@@ -247,6 +247,30 @@ describe('background reconcile', () => {
     }
   });
 
+  it('onWatchError gets the first error, then at most one per gap', async () => {
+    const watcher = adapterWithWatcherErrors();
+    const reported: unknown[] = [];
+    const runtime = await createLocalRuntime({
+      vaultPath: root,
+      ripgrepPath: null,
+      reconcileMs: 0,
+      reconcileMinGapMs: 150,
+      createAdapter: watcher.createAdapter,
+      onWatchError: (e) => reported.push(e),
+    });
+    try {
+      const first = new Error('overflow');
+      watcher.fail(first);
+      for (let i = 0; i < 24; i += 1) watcher.fail(new Error(`again ${i}`));
+      expect(reported).toEqual([first]);
+      await new Promise((r) => setTimeout(r, 200));
+      watcher.fail(new Error('after the gap'));
+      expect(reported.length).toBe(2);
+    } finally {
+      await runtime.close();
+    }
+  });
+
   it('the gap counts from the end of a pass: a pass longer than the gap does not run back to back', async () => {
     const watcher = adapterWithWatcherErrors();
     const runtime = await createLocalRuntime({

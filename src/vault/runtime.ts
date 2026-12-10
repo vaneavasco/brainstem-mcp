@@ -150,6 +150,10 @@ export interface LocalRuntimeOptions {
   /** Called when a background reconcile pass failed. It gets no error on purpose (an fs error
    *  carries an absolute path); log that it happened, `brainstem_ping` shows `reconciledAt` stall. */
   onReconcileError?: () => void;
+  /** Called with the watcher's error, the first time and then at most once per
+   *  `reconcileMinGapMs`, before the reconcile pass it triggers is requested. The error is the raw
+   *  object, and a file-system error carries an absolute path: callers log only its `code`. */
+  onWatchError?: (error: unknown) => void;
   /** Serialized size of the index above which `onIndexOverBudget` is called; defaults to
    *  MAX_INDEX_BYTES. A warning line, not a limit: see FrontmatterIndex.watchBudget. */
   indexBudgetBytes?: number;
@@ -366,7 +370,19 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
    *  event handled mid-fill can never be overwritten by the fill's own, older read of that file. */
   const startWatching = (): void => {
     index.watchBudget(opts.indexBudgetBytes ?? MAX_INDEX_BYTES, opts.onIndexOverBudget);
-    detach = index.attach(adapter, requestPass);
+    let lastWatchReport = Number.NEGATIVE_INFINITY;
+    detach = index.attach(adapter, (error) => {
+      const now = Date.now();
+      if (now - lastWatchReport >= minGapMs) {
+        lastWatchReport = now;
+        try {
+          opts.onWatchError?.(error);
+        } catch {
+          /* logging only: a throwing callback must not stop the pass */
+        }
+      }
+      requestPass();
+    });
     reconcileTimer = reconcileMs > 0 ? setInterval(onTick, reconcileMs) : null;
     reconcileTimer?.unref();
   };
