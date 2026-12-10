@@ -334,7 +334,8 @@ describe('incremental graph equals a full rebuild', () => {
     const stats = inc.stats();
     expect(stats.rebuilds).toBe(1);
     // The table is private; its size is the one thing this test needs from it.
-    const interned = (inc as unknown as { interned: Map<string, string> }).interned;
+    const interned = (inc as unknown as { incremental: { interned: Map<string, string> } })
+      .incremental.interned;
     // live tokens here: 2 (`b:x`, and the one `hub.md` link at the end)
     expect(interned.size).toBeLessThanOrEqual(INTERN_FLOOR);
   });
@@ -345,7 +346,8 @@ describe('incremental graph equals a full rebuild', () => {
     index.upsert(entry('small.md', '[[target-1]]'));
     const inc = new VaultGraph(index);
     inc.orphans();
-    const table = () => (inc as unknown as { interned: Map<string, string> }).interned;
+    const table = () =>
+      (inc as unknown as { incremental: { interned: Map<string, string> } }).incremental.interned;
     expect(table().size).toBeGreaterThan(INTERN_FLOOR);
     const before = table();
     for (let i = 0; i < 20; i += 1) {

@@ -83,11 +83,6 @@ export class IncrementalLinks implements LinkTables {
     return this.notifications;
   }
 
-  /** The current token intern table (read by the tests through `VaultGraph`). */
-  get internTable(): Map<string, string> {
-    return this.interned;
-  }
-
   private onChange(change: IndexChange): void {
     this.notifications += 1;
     if (this.overflow || !this.built) return;

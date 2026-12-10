@@ -289,8 +289,11 @@ describe(`a vault of ${NOTES} notes`, () => {
     expect(m.resolveAfterWriteMs).toBeLessThan(50);
     expect(m.backlinksAfterAddMs).toBeLessThan(200);
     // One full rebuild (what vault_move pays before rewriting links) plus the query after it:
-    // 787, 813 and 1,042 ms in three runs on the development machine; about 3x the slowest.
-    expect(m.fullRebuildMs).toBeLessThan(3_000);
+    // 787, 813 and 1,042 ms in three runs on the development machine. The CI runner measures
+    // this run's other timings about 2.3x slower (idle reconcile 1,801 ms there against 782 ms
+    // here, build 32.7 s against 20.4 s), so about 2.4 s is expected there. The bound is meant
+    // to catch a rebuild that stopped being linear, not noise.
+    expect(m.fullRebuildMs).toBeLessThan(6_000);
     // the generator's folders plus the vault root
     expect(m.watch.folders).toBe(FOLDERS + 1);
     expect(m.watch.readyMs).toBeLessThan(10_000);

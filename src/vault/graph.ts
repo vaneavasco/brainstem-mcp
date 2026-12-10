@@ -193,12 +193,4 @@ export class VaultGraph {
     this.builtVersion = this.index.version;
     this.rebuilds += 1;
   }
-
-  /** The incremental mode's token intern table; undefined in reference mode. Not used by this
-   *  class: `tests/vault/graph-incremental.test.ts` reads its size and identity by this name,
-   *  as it did when the table was a field of this class. */
-  // biome-ignore lint/correctness/noUnusedPrivateClassMembers: read by graph-incremental.test.ts
-  private get interned(): Map<string, string> | undefined {
-    return this.incremental?.internTable;
-  }
 }
