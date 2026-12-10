@@ -1454,6 +1454,24 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     expect(fileLstats).toBe(0);
   });
 
+  it('a same-size edit a fraction of a millisecond later is seen by its stamp', async (ctx) => {
+    await write('bad/b.md', 'one');
+    const b = path.join(root, 'bad', 'b.md');
+    const base = Math.floor(Date.now() / 1000) - 100;
+    await fs.utimes(b, base + 0.1001, base + 0.1001);
+    const st = await fs.lstat(b, { bigint: true });
+    if (st.mtimeNs % 1_000_000n === 0n) {
+      ctx.skip('this disk keeps whole milliseconds of a modification time, no finer');
+    }
+    const f = start({ retryMs: BY_HAND }, ['bad']);
+    await f.watcher.ready;
+    // The same size, 0.3 ms later: the same whole millisecond.
+    await fs.writeFile(b, 'two');
+    await fs.utimes(b, base + 0.1004, base + 0.1004);
+    await tick(f.watcher);
+    expect(f.events).toEqual([{ type: 'update', path: 'bad/b.md' }]);
+  });
+
   it('a folder that loses its watch records its stamps then: an edit before the next tick is reported', async () => {
     await write('keep/a.md', 'one');
     const failFor: string[] = [];

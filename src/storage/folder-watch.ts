@@ -106,8 +106,8 @@ interface Folder {
    *  buys at most one, so a folder that can never be listed (a name the system cannot open
    *  again, a stale cached listing) costs nothing more. */
   listed: boolean;
-  /** Regular files by name; the value is the file's stamp (`size:mtime`) when the folder is
-   *  stamped (`stamping`), else `NO_STAMP`. */
+  /** Regular files by name; the value is the file's stamp (size and modification time) when
+   *  the folder is stamped (`stamping`), else `NO_STAMP`. */
   files: Map<string, string>;
   /** Events mode: `files` holds stamps recorded while the folder had no watch, not yet compared
    *  since its watch opened again. The tick that reopens the watch compares them, then drops
@@ -669,7 +669,9 @@ export class FolderWatcher {
       return {
         state: 'found',
         kind: kindOf(st),
-        stamp: `${st.size}:${st.mtimeMs}`,
+        // A `bigint` lstat (events mode) gives the modification time to the nanosecond where the
+        // disk keeps it; its `mtimeMs` is whole milliseconds.
+        stamp: `${st.size}:${'mtimeNs' in st ? st.mtimeNs : st.mtimeMs}`,
         identity: identityOf(st),
       };
     } catch (error) {
