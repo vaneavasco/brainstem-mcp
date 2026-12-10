@@ -162,7 +162,8 @@ jobs:
   # Proves the packed file's own ripgrep runs after an unpack on each system: the artifact built
   # by `bundle` is unpacked and the tests/stdio/** suite runs against it. (Not `npm run
   # test:bundle`: that rebuilds the JavaScript and would test something other than the artifact.)
-  # It does not prove Claude Desktop's own unpack or macOS quarantine handling.
+  # It does not prove Claude Desktop's own unpack or macOS quarantine handling, nor that the Intel
+  # macOS binary runs on Intel hardware (it is run once through Rosetta instead).
   bundle-platforms:
     needs: [bundle]
     strategy:
@@ -184,6 +185,20 @@ jobs:
           name: brainstem-mcp-bundle
           path: release
       - run: npx mcpb unpack release/brainstem-mcp.mcpb bundle
+      # GitHub has no Intel macOS runner in this matrix: the x64 binary is run through Rosetta,
+      # which proves it is a valid x86_64 program that starts and searches.
+      - name: The Intel macOS ripgrep runs (through Rosetta)
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
+        run: |
+          set -euo pipefail
+          rg=bundle/vendor/ripgrep/darwin-x64/rg
+          file "$rg" | grep -q 'x86_64'
+          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+          arch -x86_64 "$rg" --version
+          printf 'one\nneedle here\n' > "$RUNNER_TEMP/hay.txt"
+          test "$(arch -x86_64 "$rg" --no-config -c needle "$RUNNER_TEMP/hay.txt")" = "1"
       - run: npx vitest run --config vitest.bundle.config.ts
         env:
           BRAINSTEM_EXPECT_BUNDLED_RIPGREP: '1'

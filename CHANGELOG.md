@@ -42,6 +42,8 @@ All notable changes to brainstem-mcp are recorded here. The format follows
   919-984 ms to 11-13 ms, a search matching nothing 4,703 ms to 60 ms. The packed bundle grows
   from about 0.43 MB to about 7.8 MB. The server looks for ripgrep once at start: bundled, then
   `rg` on `PATH`, then the builtin engine; a candidate must answer `--version` within 10 seconds.
+  CI runs each binary where a runner exists; the Intel macOS one is run once through Rosetta on
+  the Apple silicon runner, which is not Intel hardware.
 - `brainstem_ping` gains `search.ripgrep` (`source`: `bundled` or `path`, and `version`) when
   ripgrep is in use, and `search.bundledRipgrepError` (a short code, never a path) when a bundled
   binary exists for the platform but could not be run.
