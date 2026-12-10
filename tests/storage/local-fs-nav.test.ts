@@ -6,7 +6,7 @@ import { LocalFSAdapter } from '../../src/storage/local-fs.ts';
 import type { ChangeEvent, StorageAdapter } from '../../src/storage/types.ts';
 import { VaultError } from '../../src/storage/types.ts';
 import { TEST_RIPGREP } from '../helpers/ripgrep.ts';
-import { proveWatching } from '../helpers/watch-ready.ts';
+import { proveWatching, skipWithoutFreeWatches } from '../helpers/watch-ready.ts';
 
 async function until(condition: () => boolean, ms: number): Promise<void> {
   const deadline = Date.now() + ms;
@@ -285,12 +285,14 @@ describe('reserved _brainstem directory', () => {
     expect(entries.some((e) => e.path.startsWith('_brainstem'))).toBe(false);
   });
 
-  it('watch() never reports anything inside the reserved _brainstem folder', async () => {
+  it('watch() never reports anything inside the reserved _brainstem folder', async (ctx) => {
     await fs.mkdir(path.join(root, '_brainstem'), { recursive: true });
     await fs.writeFile(path.join(root, '_brainstem', 'state.json'), '{}');
     const seen: ChangeEvent[] = [];
     const stop = vault.watch((ev) => seen.push(ev));
     try {
+      await vault.watchReady();
+      skipWithoutFreeWatches(ctx, vault.watchStats());
       await proveWatching({
         write: (name) => fs.writeFile(path.join(root, name), 'x'),
         seen: (name) => seen.some((e) => e.path === name),
@@ -317,7 +319,7 @@ describe('reserved _brainstem directory', () => {
 });
 
 describe('watch', () => {
-  it('emits create/update/delete events with vault-relative paths', async () => {
+  it('emits create/update/delete events with vault-relative paths', async (ctx) => {
     const adapter: StorageAdapter = vault;
     const events: ChangeEvent[] = [];
     const unsubscribe = adapter.watch?.((e) => events.push(e));
@@ -330,6 +332,8 @@ describe('watch', () => {
     // the whole job just sat there until GitHub's own 6 h ceiling killed it. `unsubscribe()`
     // now runs unconditionally, first, in `finally`, however this test ends.
     try {
+      await vault.watchReady();
+      skipWithoutFreeWatches(ctx, vault.watchStats());
       // A fixed sleep to "let the watcher finish its first scan" is exactly the kind of race
       // that showed up on CI as flat-out missing events (docs/plans/2026-09-21-claude-desktop
       // -integration.md phase 6 triage, item H). The watcher's first scan is asynchronous and
@@ -352,13 +356,16 @@ describe('watch', () => {
         events.some((e) => e.path === 'watched/new.md' && e.type === type);
       await vault.write('watched/new.md', 'v1');
       await until(() => seenFor('create'), 20_000);
-      await vault.write('watched/new.md', 'v2');
+      expect(seenFor('create')).toBe(true);
+      // Another size, so a comparison of stamps would see the change as well as an event does.
+      await vault.write('watched/new.md', 'v2, longer');
       await until(() => seenFor('update'), 20_000);
+      expect(seenFor('update')).toBe(true);
       await fs.rm(path.join(root, 'watched/new.md'));
       await until(() => seenFor('delete'), 20_000);
+      expect(seenFor('delete')).toBe(true);
       const types = events.filter((e) => e.path === 'watched/new.md').map((e) => e.type);
       expect(types[0]).toBe('create');
-      // Events mode reports an update for a write whatever its size (v1 and v2 are equal).
       expect(types.slice(1, -1)).toContain('update');
       expect(types.slice(1, -1).every((t) => t === 'update')).toBe(true);
       expect(types.at(-1)).toBe('delete');
@@ -367,13 +374,15 @@ describe('watch', () => {
     }
   }, 30_000);
 
-  it('a link into the reserved folder is not watched', async () => {
+  it('a link into the reserved folder is not watched', async (ctx) => {
     await fs.mkdir(path.join(root, '_brainstem'));
     await fs.mkdir(path.join(root, 'notes'), { recursive: true });
     await fs.symlink(path.join(root, '_brainstem'), path.join(root, 'notes', 'alias'), 'junction');
     const events: ChangeEvent[] = [];
     const unsubscribe = vault.watch((e) => events.push(e));
     try {
+      await vault.watchReady();
+      skipWithoutFreeWatches(ctx, vault.watchStats());
       // Same canary as above: retried until the watcher proves its first scan is behind it.
       await proveWatching({
         write: (name) => fs.writeFile(path.join(root, name), 'x'),
@@ -433,7 +442,7 @@ describe('watch', () => {
     expect(native.watchStats()).toBeNull();
   });
 
-  it('holds one watch per folder: 300 files in 3 folders make 4 folders', async () => {
+  it('holds one watch per folder: 300 files in 3 folders make 4 folders', async (ctx) => {
     const big = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-watch-300-')));
     try {
       for (const folder of ['a', 'b', 'c']) {
@@ -447,6 +456,8 @@ describe('watch', () => {
       const adapter = await LocalFSAdapter.create(big, { ripgrepPath: null });
       const stop = adapter.watch(() => {});
       try {
+        await adapter.watchReady();
+        skipWithoutFreeWatches(ctx, adapter.watchStats());
         await until(() => adapter.watchStats()?.folders === 4, 10_000);
         expect(adapter.watchStats()).toEqual({ mode: 'events', folders: 4, failed: 0 });
       } finally {

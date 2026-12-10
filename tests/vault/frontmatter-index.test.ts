@@ -11,7 +11,7 @@ import {
   INDEX_CACHE_SCHEMA,
   type IndexEntry,
 } from '../../src/vault/frontmatter-index.ts';
-import { proveWatching } from '../helpers/watch-ready.ts';
+import { proveWatching, skipWithoutFreeWatches } from '../helpers/watch-ready.ts';
 
 const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -338,10 +338,12 @@ async function canary(
 }
 
 describe('attach', () => {
-  it('follows filesystem changes through the adapter watcher', async () => {
+  it('follows filesystem changes through the adapter watcher', async (ctx) => {
     const index = await FrontmatterIndex.build(vault);
     const detach = index.attach(vault);
     try {
+      await vault.watchReady();
+      skipWithoutFreeWatches(ctx, vault.watchStats());
       // A file created before the watcher's first scan ends counts as already there: write a
       // fresh canary until the index sees one, which proves new files are tracked.
       await canary(
