@@ -1,6 +1,10 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { Client } from '@modelcontextprotocol/client';
+import { InMemoryTransport, type McpRequestContext } from '@modelcontextprotocol/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Logger } from '../../src/logger.ts';
+import { createVaultServer } from '../../src/mcp/factory.ts';
 import { applyLinkRewrites, planMove, replanInLock } from '../../src/tools/move.ts';
 import type { ToolContext } from '../../src/tools/register.ts';
 import { FrontmatterIndex, type IndexEntry } from '../../src/vault/frontmatter-index.ts';
@@ -132,13 +136,16 @@ describe('vault_move rewrites only the text its link offsets came from', () => {
       backlinks(p).map((b) => (b.source === 'a.md' ? { ...b, link: { ...b.link } } : b));
 
     const log = vi.fn();
-    const tc: ToolContext = { runtime: h.runtime, log, readOnly: false };
+    const warn = vi.fn();
+    const tc: ToolContext = { runtime: h.runtime, log, warn, readOnly: false };
     const first = await planMove(tc, 'b.md', 'notes/b2.md', [], undefined);
     const plan = replanInLock(tc, first, []);
     expect([...plan.rewritesBySource.keys()]).toEqual(['c.md']);
     expect(plan.failed).toEqual([{ path: 'a.md', error: expect.stringContaining(CHANGED) }]);
-    expect(log).toHaveBeenCalledTimes(1);
-    const warned = String((log.mock.calls[0]?.[0] as Error | undefined)?.message);
+    // A warning, not a failed call: the move itself succeeds.
+    expect(log).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledTimes(1);
+    const warned = String(warn.mock.calls[0]?.[0]);
     expect(warned).toMatch(/^vault_move: 1 link/);
     expect(warned).not.toContain('a.md');
 
@@ -183,6 +190,43 @@ describe('vault_move rewrites only the text its link offsets came from', () => {
   });
 });
 
+describe('the server logs a stale backlink as a warning', () => {
+  it('one path-free warning line, no error line, and the move succeeds', async () => {
+    await h.call('vault_write', { path: 'b.md', content: 'B\n' });
+    await h.call('vault_write', { path: 'a.md', content: 'see [[b]] here\n' });
+    const graph = h.runtime.graph;
+    const backlinks = graph.backlinks.bind(graph);
+    graph.backlinks = (p: string) => backlinks(p).map((b) => ({ ...b, link: { ...b.link } }));
+    const logger = { warn: vi.fn(), error: vi.fn(), info: vi.fn(), debug: vi.fn() };
+    const server = await createVaultServer({} as McpRequestContext, {
+      resolveRuntime: async () => h.runtime,
+      logger: logger as unknown as Logger,
+    });
+    const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverSide);
+    const client = new Client(
+      { name: 't', version: '0' },
+      { versionNegotiation: { mode: 'auto' } },
+    );
+    await client.connect(clientSide);
+    try {
+      const mv = await client.callTool({
+        name: 'vault_move',
+        arguments: { from: 'b.md', to: 'notes/b2.md' },
+      });
+      expect(mv.isError, text(mv)).toBeFalsy();
+      expect(logger.error).not.toHaveBeenCalled();
+      expect(logger.warn).toHaveBeenCalledTimes(1);
+      const line = String(logger.warn.mock.calls[0]?.[0]);
+      expect(line).toMatch(/^vault_move: 1 link/);
+      expect(line).not.toMatch(/a\.md|b\.md|notes\/b2/);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+});
+
 describe('vault_move: what the index held when the move planned', () => {
   it('a moved note that left the index between the two plans is moved and reported', async () => {
     await h.call('vault_write', { path: 'b.md', content: 'B\n' });
@@ -220,6 +264,7 @@ describe('vault_move: what the index held when the move planned', () => {
     const tc: ToolContext = {
       runtime: { ...h.runtime, index, graph } as VaultRuntime,
       log: (e) => logged.push(e),
+      warn: (m) => logged.push(m),
       readOnly: false,
     };
     const first = await planMove(tc, 't.md', 'm/t2.md', [], undefined);

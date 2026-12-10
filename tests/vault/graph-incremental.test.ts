@@ -569,6 +569,7 @@ describe('the move planner reads the incremental graph as a full rebuild would',
     const tc = {
       runtime: { index, graph, adapter } as unknown as VaultRuntime,
       log: (e: unknown) => warnings.push(e),
+      warn: (m: string) => warnings.push(m),
       readOnly: false,
     } satisfies ToolContext;
 

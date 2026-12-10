@@ -245,11 +245,10 @@ export function replanInLock(tc: ToolContext, first: MovePlan, under: Under): Mo
     if (planned.rewrites.length === 0) rewritesBySource.delete(source);
   }
   if (staleLinks > 0) {
-    tc.log(
-      new Error(
-        `vault_move: ${staleLinks} link(s) from the link graph were not in their note's current ` +
-          'index entry; those notes were reported in failed[], not rewritten',
-      ),
+    tc.warn?.(
+      `vault_move: ${staleLinks} link(s) from the link graph were not in their note's current ` +
+        'index entry or did not resolve to the moved path; those notes were reported in ' +
+        'failed[], not rewritten',
     );
   }
 

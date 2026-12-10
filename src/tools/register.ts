@@ -18,6 +18,10 @@ import { registerWriteTools } from './write.ts';
 export interface ToolContext {
   runtime: VaultRuntime;
   log: (e: unknown) => void;
+  /** A warning line for something a tool handled but an operator should know about (the call
+   *  itself succeeded). Never give it a vault path or note text. Optional so a context built
+   *  outside the server (the bundle's manifest generator) needs none; the server always sets it. */
+  warn?: (message: string) => void;
   /** When true, `withIndexGate` below registers only tools whose annotations declare
    *  `readOnlyHint: true` — the one place this decision is made, from the annotation every tool
    *  already carries (src/tools/annotations.ts), so it cannot drift from a hand-written list. */

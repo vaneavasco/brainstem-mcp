@@ -224,6 +224,7 @@ export async function createVaultServer(
   registerVaultTools(server, {
     runtime,
     log: (error) => deps.logger.error({ err: error }, 'tool failure'),
+    warn: (message) => deps.logger.warn(message),
     readOnly,
   });
   registerVaultPrompts(server, { readOnly });
