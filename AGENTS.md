@@ -40,7 +40,7 @@ scripts/              ripgrep-vendor.ts (pinned ripgrep release assets + `npm ru
                       docker-smoke.sh, mcp-call.ts (headless OAuth + tool calls),
                       bundle-build.ts/bundle-manifest.ts/bundle-icon.ts/bundle-pack.ts (the
                       Claude Desktop .mcpb — esbuild bundle, generated manifest, packed release)
-vendor/                gitignored output of `npm run vendor:ripgrep`: vendor/ripgrep/<platform>-<arch>/rg[.exe];
+vendor/               gitignored output of `npm run vendor:ripgrep`: vendor/ripgrep/<platform>-<arch>/rg[.exe];
                       the stdio entry and the bundle both look in vendor/ripgrep next to the entry's folder
 bundle/, release/     gitignored output of `npm run bundle`: bundle/ is the unpacked extension
                       (dist/stdio-main.js + manifest.json + icon + LICENSE/README excerpt +
@@ -93,7 +93,7 @@ CI (`.github/workflows/ci.yml`) runs typecheck, lint, tests, the 40,000-note sca
 - OAuth tokens are stored **only as SHA-256 hashes**; the store is safe to sync.
 - No client is trusted silently: every new client passes the consent page, gated by the owner secret (constant-time compare, 5 failures ⇒ 15-minute lockout).
 - Client ID Metadata Documents are fetched only from the allowlist (`CIMD_ALLOWED_HOSTS`, default `claude.ai,claude.com`) through the pinned, redirect-free, size- and time-capped fetch in `src/auth/as/net.ts`. Do not "simplify" it with plain `fetch`.
-- The server spawns ripgrep by absolute path only, never a bare command name: on Windows a bare name is looked up in the child's working directory (the vault) before `PATH`, so a file called `rg.exe` in the vault could be run instead. (`./brainstem doctor`, `src/cli/commands/doctor.ts`, still asks the host for `rg --version` by name, from the repository folder, never with a vault as working directory.) ripgrep is always started with `--no-config`, so a user's ripgrep config file cannot widen a search past the vault (for example `--follow`) or switch the regex engine.
+- The server spawns ripgrep by absolute path only, never a bare command name: on Windows a bare name is looked up in the child's working directory (the vault) before `PATH`, so a file called `rg.exe` in the vault could be run instead. (`./brainstem doctor` uses the same locator, `src/storage/ripgrep-locate.ts`.) ripgrep is always started with `--no-config`, so a user's ripgrep config file cannot widen a search past the vault (for example `--follow`) or switch the regex engine.
 - The bundled ripgrep binaries are the unmodified official release assets, with the archive SHA-256 pinned in `scripts/ripgrep-vendor.ts` and checked before anything is unpacked.
 - `/mcp` order is fixed: unauthenticated limiter → bearer shape gate → main limiter → handler.
 - Consent page: `Referrer-Policy: same-origin` (a `no-referrer` policy makes the form POST arrive with `Origin: null`) and a per-request CSP `form-action` that includes the client's redirect origin (Chrome enforces `form-action` on the post-submit redirect). Both were found by real-browser testing; keep them.

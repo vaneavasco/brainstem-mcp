@@ -78,7 +78,8 @@ export async function verifyPackedBundle(
   mcpbPath: string,
   assets: readonly RipgrepAsset[] = RIPGREP_ASSETS,
 ): Promise<void> {
-  // The filter sees every entry's name and keeps none, so no entry is inflated.
+  // The filter sees every entry's name and keeps none, so no entry is inflated. The names are
+  // collected here, as a side effect: this relies on fflate calling the filter for every entry.
   const names = new Set<string>();
   unzipSync(await fs.readFile(mcpbPath), {
     filter: (file) => {

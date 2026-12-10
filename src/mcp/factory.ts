@@ -91,9 +91,9 @@ const PingOutput = z.looseObject({
   localPeers: z.number().optional(),
   search: z.looseObject({
     /** Which engine `vault_search({ regex: true })` runs on: ripgrep (full syntax, faster) when
-     *  a runnable ripgrep was found at boot (bundled, or on PATH), otherwise the builtin linear-time engine (a reduced
-     *  syntax — see `src/vault/safe-regex.ts`). Detected once, at adapter creation; installing or
-     *  removing ripgrep takes effect on the next boot, not the next call. */
+     *  a runnable ripgrep was found at boot (bundled, or on PATH), otherwise the builtin
+     *  linear-time engine (a reduced syntax — see `src/vault/safe-regex.ts`). Located once, at
+     *  boot; installing or removing ripgrep takes effect on the next boot, not the next call. */
     regexEngine: z.enum(['ripgrep', 'builtin']),
     /** Which ripgrep runs the search, when the entry point found one: bundled with the install,
      *  or the one on PATH. */

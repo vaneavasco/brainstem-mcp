@@ -130,10 +130,8 @@ describe.skipIf(process.platform === 'win32')(
      *  without touching the real PATH or requiring Docker to actually be absent on this machine. */
     function nodeOnlyPath(): string {
       const dir = mkdtempSync(path.join(os.tmpdir(), 'brainstem-node-only-'));
-      for (const bin of ['node']) {
-        const real = execFileSync('which', [bin]).toString().trim();
-        symlinkSync(real, path.join(dir, bin));
-      }
+      const real = execFileSync('which', ['node']).toString().trim();
+      symlinkSync(real, path.join(dir, 'node'));
       return dir;
     }
 
