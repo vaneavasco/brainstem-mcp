@@ -1,3 +1,4 @@
+import type { Readable } from 'node:stream';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import type { TestMachineHomeEnv } from './state-home.ts';
@@ -26,6 +27,25 @@ export interface StdioClientSession {
    * and the child's last stderr. A call that succeeds is returned as it is.
    */
   guard<T>(call: Promise<T>): Promise<T>;
+}
+
+const STDERR_END_WAIT_MS = 2_000;
+
+/** Resolves when the child's stderr stream has ended, or after STDERR_END_WAIT_MS. */
+function stderrEnded(transport: StdioClientTransport): Promise<void> {
+  const stream = transport.stderr as Readable | null;
+  if (!stream || stream.readableEnded || stream.destroyed) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = (): void => {
+      clearTimeout(timer);
+      stream.off('end', done);
+      stream.off('close', done);
+      resolve();
+    };
+    const timer = setTimeout(done, STDERR_END_WAIT_MS);
+    stream.once('end', done);
+    stream.once('close', done);
+  });
 }
 
 /** The original error, plus the last words of the child, as one error with `cause`. */
@@ -67,11 +87,19 @@ export async function startStdioClient(opts: StdioClientOptions): Promise<StdioC
     try {
       return await call;
     } catch (error) {
-      // the child's last bytes can still be in flight when the connection closes
-      await new Promise((r) => setTimeout(r, 50));
+      // the child's last bytes can still be in flight when the connection closes: wait for its
+      // stderr stream to end, but never longer than STDERR_END_WAIT_MS (a child that is still
+      // alive keeps it open)
+      await stderrEnded(transport);
       throw explained(error, collected);
     }
   };
-  await guard(client.connect(transport));
+  try {
+    await guard(client.connect(transport));
+  } catch (error) {
+    // a child that is alive but hung must not outlive the failed start
+    await transport.close().catch(() => {});
+    throw error;
+  }
   return { client, transport, stderr, guard };
 }
