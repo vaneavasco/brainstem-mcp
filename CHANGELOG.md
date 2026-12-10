@@ -18,7 +18,7 @@ All notable changes to brainstem-mcp are recorded here. The format follows
   refused: the name is reserved in every spelling, and every path operation checks where the
   whole path really leads, including the part that does not exist yet; a link that leads to the
   vault root itself is refused too, and the reserved folder is also recognised by its identity
-  (device and file number) on disks that do not report real names (confirmed on an NTFS disk mounted on Linux; Docker Desktop on Windows itself was not run). A name that opens an entry but is not in its folder's listing (a Windows short name) is refused, for folders and files, on any disk. Affects every earlier version. Behaviour that changes: a top-level folder named
+  (device and file number) on disks that do not report real names (confirmed on an NTFS disk mounted on Linux; Docker Desktop on Windows itself was not run). A name that opens an entry but is not in its folder's listing (a Windows short name, the `NAME~1` shape) is refused, for folders and files, on any disk, typed or reached through a link; it was run on a real NTFS disk mounted on Linux, and the Windows cases are in the CI suite. Affects every earlier version. Behaviour that changes: on Windows a path typed by a short name is refused even when it names an ordinary folder or file; a top-level folder named
   like `_brainstem` in any letter case is invisible to the tools; a link inside the vault that
   leads into a hidden folder no longer works through the tools (a link to an ordinary folder works
   as before).

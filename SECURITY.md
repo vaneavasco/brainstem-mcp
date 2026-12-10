@@ -55,7 +55,7 @@ update itself. The binaries statically include PCRE2; the server never enables i
 adversarial reviews that shaped the implementation are in `docs/reviews/`.
 
 The reserved folder `_brainstem/` and hidden (dot) folders are protected so that no spelling of a
-path and no link reaches them. The name rule (`isReservedName`, `src/storage/path-policy.ts`)
+path and no link reaches them, within the limits listed under "Not covered" below. The name rule (`isReservedName`, `src/storage/path-policy.ts`)
 covers another letter case or Unicode form of the name. `assertInsideRoot`
 (`src/storage/local-fs.ts`), which every path operation passes (named search paths and
 `vault_transaction` included), resolves where the path really leads, the whole path and not only
@@ -64,7 +64,9 @@ points there is refused; a link that leads to the vault root itself is refused a
 reserved folder is also recognised by identity (same device and file number), for disks that do not
 report real names; this was confirmed on an NTFS disk mounted on Linux (Docker Desktop on Windows
 itself was not run). A name that opens an entry but is not in its folder's listing (a Windows short
-name) is refused, for folders and files, on any disk. Listing, search, the index and the file
+name, the `NAME~1` shape) is refused, for folders and files, on any disk, whether it is typed or is
+the target of a link. The rule was run on a real NTFS disk mounted on Linux during the review
+(typed names and link targets); the Windows cases are in the CI suite. Listing, search, the index and the file
 watcher do not walk into links; a link named as the base folder or inside a named path is followed
 only when it leads to an ordinary place inside the vault (the watcher and
 the index's own events do not pass `assertInsideRoot`: the watcher's `ignored` rule and
@@ -74,6 +76,9 @@ Not covered:
 
 - A short name set by hand that does not have the usual `NAME~1` shape (this needs prior access
   to the disk).
+- A refused short name tells the caller that an entry with that name exists (`INVALID_PATH`
+  rather than `NOT_FOUND`).
+- A real name of the `NAME~1` shape inside a folder that can be entered but not listed is refused.
 - Hard links to a file inside `_brainstem/` or inside a hidden folder.
 - The window between the check and the write.
 
