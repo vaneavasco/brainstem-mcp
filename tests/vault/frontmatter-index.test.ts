@@ -10,6 +10,7 @@ import {
   INDEX_CACHE_SCHEMA,
   type IndexEntry,
 } from '../../src/vault/frontmatter-index.ts';
+import { proveWatching } from '../helpers/watch-ready.ts';
 
 const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -319,20 +320,20 @@ async function waitUntil(condition: () => boolean, ms: number): Promise<void> {
   while (Date.now() < deadline && !condition()) await new Promise((r) => setTimeout(r, 25));
 }
 
-// A file created before a watcher's first scan ends counts as already there and raises no event,
-// so write a fresh canary until the index sees one: that proves new files are tracked.
 async function canary(
+  adapter: LocalFSAdapter,
   write: (name: string) => Promise<unknown>,
   seen: (name: string) => boolean,
   ext = '.md',
 ): Promise<void> {
-  for (let i = 0; i < 40; i += 1) {
-    const name = `canary-${i}${ext}`;
-    await write(name);
-    await waitUntil(() => seen(name), 250);
-    if (seen(name)) return;
-  }
-  throw new Error('the watcher never reported a new file');
+  await proveWatching({
+    write,
+    seen,
+    stats: () => adapter.watchStats(),
+    ext,
+    probeMs: 250,
+    totalMs: 10_000,
+  });
 }
 
 describe('attach', () => {
@@ -343,6 +344,7 @@ describe('attach', () => {
       // A file created before the watcher's first scan ends counts as already there: write a
       // fresh canary until the index sees one, which proves new files are tracked.
       await canary(
+        vault,
         (name) => vault.write(name, '---\ntype: canary\n---\n'),
         (name) => index.get(name) !== undefined,
       );
@@ -447,6 +449,7 @@ describe('assets via watch', () => {
     const detach = index.attach(wVault);
     try {
       await canary(
+        wVault,
         (name) => wVault.writeBinary(name, PNG_BYTES, 'image/png'),
         (name) => index.assets().has(name),
         '.png',

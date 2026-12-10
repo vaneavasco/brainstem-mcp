@@ -6,6 +6,7 @@ import { LocalFSAdapter } from '../../src/storage/local-fs.ts';
 import type { ChangeEvent, StorageAdapter } from '../../src/storage/types.ts';
 import { VaultError } from '../../src/storage/types.ts';
 import { TEST_RIPGREP } from '../helpers/ripgrep.ts';
+import { proveWatching } from '../helpers/watch-ready.ts';
 
 async function until(condition: () => boolean, ms: number): Promise<void> {
   const deadline = Date.now() + ms;
@@ -275,24 +276,39 @@ describe.skipIf(TEST_RIPGREP === null)('search (ripgrep)', () => {
 });
 
 describe('reserved _brainstem directory', () => {
-  it('list() and watch() never expose the reserved _brainstem folder', async () => {
+  it('list() never exposes the reserved _brainstem folder', async () => {
     await fs.mkdir(path.join(root, '_brainstem'), { recursive: true });
     await fs.writeFile(path.join(root, '_brainstem', 'state.json'), '{}');
     await fs.writeFile(path.join(root, 'visible.md'), '# v');
     const entries = await vault.list('', { depth: Number.POSITIVE_INFINITY });
     expect(entries.map((e) => e.path)).toContain('visible.md');
     expect(entries.some((e) => e.path.startsWith('_brainstem'))).toBe(false);
-
-    const seen: string[] = [];
-    const stop = vault.watch((ev) => seen.push(ev.path));
-    await new Promise((r) => setTimeout(r, 300));
-    await fs.writeFile(path.join(root, '_brainstem', 'public-url'), 'https://x');
-    await fs.writeFile(path.join(root, 'other.md'), '# o');
-    await new Promise((r) => setTimeout(r, 700));
-    stop();
-    expect(seen).toContain('other.md');
-    expect(seen.some((p) => p.startsWith('_brainstem'))).toBe(false);
   });
+
+  it.skipIf(CI_DARWIN_NATIVE_WATCH_BROKEN)(
+    'watch() never reports anything inside the reserved _brainstem folder',
+    async () => {
+      await fs.mkdir(path.join(root, '_brainstem'), { recursive: true });
+      await fs.writeFile(path.join(root, '_brainstem', 'state.json'), '{}');
+      const seen: ChangeEvent[] = [];
+      const stop = vault.watch((ev) => seen.push(ev));
+      try {
+        await proveWatching({
+          write: (name) => fs.writeFile(path.join(root, name), 'x'),
+          seen: (name) => seen.some((e) => e.path === name),
+          stats: () => vault.watchStats(),
+        });
+        await fs.writeFile(path.join(root, '_brainstem', 'public-url'), 'https://x');
+        await fs.writeFile(path.join(root, 'other.md'), '# o');
+        await until(() => seen.some((e) => e.path === 'other.md'), 10_000);
+        expect(seen.map((e) => e.path)).toContain('other.md');
+        expect(seen.some((e) => e.path.startsWith('_brainstem'))).toBe(false);
+      } finally {
+        stop();
+      }
+    },
+    30_000,
+  );
 
   it('search() never returns matches from inside the reserved _brainstem folder (JS fallback)', async () => {
     const needle = 'xyzzybrainstemneedle';
@@ -343,18 +359,11 @@ describe('watch', () => {
         // fresh one — a real, escalating wait, not a hope — until the watcher proves, by actually
         // emitting a create for a file created after this loop starts probing, that its scan is
         // behind it and new files are being tracked for real.
-        const canaryDeadline = Date.now() + 5_000;
-        let canarySeen = false;
-        for (let attempt = 0; Date.now() < canaryDeadline && !canarySeen; attempt += 1) {
-          const name = `canary-${attempt}.md`;
-          await fs.writeFile(path.join(root, name), 'x');
-          const probeDeadline = Date.now() + 500;
-          while (Date.now() < probeDeadline && !events.some((e) => e.path === name)) {
-            await new Promise((r) => setTimeout(r, 25));
-          }
-          canarySeen = events.some((e) => e.path === name && e.type === 'create');
-        }
-        expect(canarySeen).toBe(true);
+        await proveWatching({
+          write: (name) => fs.writeFile(path.join(root, name), 'x'),
+          seen: (name) => events.some((e) => e.path === name && e.type === 'create'),
+          stats: () => vault.watchStats(),
+        });
 
         // One step at a time, each waited for: a file created and removed again before the
         // watcher has listed its new folder is never seen, by design.
@@ -390,18 +399,11 @@ describe('watch', () => {
       const unsubscribe = vault.watch((e) => events.push(e));
       try {
         // Same canary as above: retried until the watcher proves its first scan is behind it.
-        const canaryDeadline = Date.now() + 5_000;
-        let canarySeen = false;
-        for (let attempt = 0; Date.now() < canaryDeadline && !canarySeen; attempt += 1) {
-          const name = `canary-${attempt}.md`;
-          await fs.writeFile(path.join(root, name), 'x');
-          const probeDeadline = Date.now() + 500;
-          while (Date.now() < probeDeadline && !events.some((e) => e.path === name)) {
-            await new Promise((r) => setTimeout(r, 25));
-          }
-          canarySeen = events.some((e) => e.path === name && e.type === 'create');
-        }
-        expect(canarySeen).toBe(true);
+        await proveWatching({
+          write: (name) => fs.writeFile(path.join(root, name), 'x'),
+          seen: (name) => events.some((e) => e.path === name && e.type === 'create'),
+          stats: () => vault.watchStats(),
+        });
 
         await fs.writeFile(path.join(root, '_brainstem', 'planted.md'), 'x');
         // An ordinary note written after it: once its event is in, the planted file's would have

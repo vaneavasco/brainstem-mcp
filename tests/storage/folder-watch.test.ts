@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   type DirWatchHandle,
   FolderWatcher,
@@ -407,6 +407,34 @@ describe('FolderWatcher (events, fake watches)', () => {
     expect(f.watcher.stats().folders).toBe(1);
   });
 
+  it('an lstat error on one queued name leaves the others to be reported, and is reported once', async () => {
+    await write('a.md');
+    await write('b.md');
+    await write('c.md');
+    const f = start();
+    await f.watcher.ready;
+    const real = fs.lstat.bind(fs);
+    const spy = vi
+      .spyOn(fs, 'lstat')
+      .mockImplementation(((p: string, ...rest: unknown[]) =>
+        path.basename(String(p)) === 'b.md'
+          ? Promise.reject(Object.assign(new Error('denied'), { code: 'EACCES' }))
+          : (real as (...a: unknown[]) => Promise<unknown>)(p, ...rest)) as typeof fs.lstat);
+    try {
+      await write('a.md', 'changed');
+      await write('c.md', 'changed');
+      for (const n of ['a.md', 'b.md', 'c.md']) f.fire('', n);
+      await f.watcher.whenIdle();
+      f.fire('', 'b.md');
+      await f.watcher.whenIdle();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(sorted(f.events)).toEqual(['update a.md', 'update c.md']);
+    expect(f.errors).toHaveLength(1);
+    expect((f.errors[0] as NodeJS.ErrnoException).code).toBe('EACCES');
+  });
+
   it('closes every handle on close() and emits nothing afterwards', async () => {
     await write('a/b.md');
     const f = start();
@@ -526,6 +554,79 @@ describe('FolderWatcher (native)', () => {
         await waitFor(has('delete'), 10_000);
       } finally {
         watcher.close();
+      }
+    },
+    30_000,
+  );
+
+  /** Starts a real watcher and waits, with a retried canary, until it delivers events. */
+  async function startNative(events: ChangeEvent[]): Promise<FolderWatcher> {
+    const watcher = new FolderWatcher({ root, onChange: (e) => events.push(e) });
+    watchers.push(watcher);
+    await watcher.ready;
+    const deadline = Date.now() + 5_000;
+    let seen = false;
+    for (let i = 0; Date.now() < deadline && !seen; i++) {
+      const name = `canary-${i}.md`;
+      await write(name);
+      const probe = Date.now() + 500;
+      while (Date.now() < probe && !events.some((e) => e.path === name)) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      seen = events.some((e) => e.path === name);
+    }
+    if (!seen) {
+      throw new Error(
+        `the watcher never reported a new file; stats ${JSON.stringify(watcher.stats())}`,
+      );
+    }
+    return watcher;
+  }
+
+  it.skipIf(CI_DARWIN_NATIVE_WATCH_BROKEN)(
+    'reports every file of a folder removed from disk while its watches are open',
+    async () => {
+      await write('gone/a.md');
+      await write('gone/deep/b.md');
+      const events: ChangeEvent[] = [];
+      let watcher: FolderWatcher | undefined;
+      try {
+        watcher = await startNative(events);
+        expect(watcher.stats().folders).toBe(3);
+        await fs.rm(path.join(root, 'gone'), { recursive: true });
+        const has = (p: string) => () => events.some((e) => e.type === 'delete' && e.path === p);
+        await waitFor(has('gone/a.md'), 10_000);
+        await waitFor(has('gone/deep/b.md'), 10_000);
+        await waitFor(() => watcher?.stats().folders === 1, 10_000);
+        expect(watcher.stats().folders).toBe(1);
+      } finally {
+        watcher?.close();
+      }
+    },
+    30_000,
+  );
+
+  it.skipIf(CI_DARWIN_NATIVE_WATCH_BROKEN)(
+    'watches a tree renamed into the vault from outside it',
+    async () => {
+      const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'folder-watch-outside-'));
+      const events: ChangeEvent[] = [];
+      let watcher: FolderWatcher | undefined;
+      try {
+        await fs.mkdir(path.join(outside, 'in', 'sub'), { recursive: true });
+        await fs.writeFile(path.join(outside, 'in', 'x.md'), 'x');
+        await fs.writeFile(path.join(outside, 'in', 'sub', 'y.md'), 'y');
+        watcher = await startNative(events);
+        await fs.rename(path.join(outside, 'in'), path.join(root, 'in'));
+        const has = (p: string) => () => events.some((e) => e.type === 'create' && e.path === p);
+        await waitFor(has('in/x.md'), 10_000);
+        await waitFor(has('in/sub/y.md'), 10_000);
+        expect(watcher.stats().folders).toBe(3);
+        await write('in/sub/z.md');
+        await waitFor(has('in/sub/z.md'), 10_000);
+      } finally {
+        watcher?.close();
+        await fs.rm(outside, { recursive: true, force: true });
       }
     },
     30_000,

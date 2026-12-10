@@ -126,23 +126,29 @@ describe('the index-readiness gate on vault tools (deferIndex: true)', () => {
   });
 
   it('vault_query { countOnly: true } waits for the fill and answers the FULL count, never a partial one', async () => {
+    const fill = heldAdapter();
     h = await startHarness(undefined, null, await seededRoot(), {
       deferIndex: true,
-      createAdapter: slowAdapter(150),
+      createAdapter: fill.create,
     });
-    // Written directly to disk (bypassing the gate) while the fill is still busy with the seed
-    // note: the fill's own directory listing predates these, so only the post-fill settling
-    // reconcile can find them.
-    for (let i = 0; i < 5; i += 1) {
-      await h.runtime.adapter.write(`n${i}.md`, '---\nkind: x\n---\nbody');
+    try {
+      // Written directly to disk (bypassing the gate) while the fill is held: the fill's own
+      // directory listing predates these, so only the post-fill settling reconcile finds them.
+      for (let i = 0; i < 5; i += 1) {
+        await h.runtime.adapter.write(`n${i}.md`, '---\nkind: x\n---\nbody');
+      }
+      const pending = h.call('vault_query', {
+        where: [{ field: 'kind', op: 'eq', value: 'x' }],
+        countOnly: true,
+      });
+      setTimeout(fill.release, 100); // the call is parked at the gate by then
+      const r = await pending;
+      expect(r.isError).toBeFalsy();
+      expect((r.structuredContent as { total: number }).total).toBe(5);
+      expect(h.runtime.indexState().ready).toBe(true); // the call only returned once ready
+    } finally {
+      fill.release();
     }
-    const r = await h.call('vault_query', {
-      where: [{ field: 'kind', op: 'eq', value: 'x' }],
-      countOnly: true,
-    });
-    expect(r.isError).toBeFalsy();
-    expect((r.structuredContent as { total: number }).total).toBe(5);
-    expect(h.runtime.indexState().ready).toBe(true); // the call only returned once ready
   });
 
   it('with a tiny indexWaitMs, a gated tool answers the building error naming "N of M"', async () => {
@@ -177,16 +183,22 @@ describe('the index-readiness gate on vault tools (deferIndex: true)', () => {
   it('a note changed on disk during the fill is correct in the index once ready (the post-fill reconcile)', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-index-gate-reconcile-'));
     await fs.writeFile(path.join(root, 'existing.md'), '---\nv: 1\n---\nold');
+    const fill = heldAdapter();
     h = await startHarness(undefined, null, root, {
       deferIndex: true,
-      createAdapter: slowAdapter(150),
+      createAdapter: fill.create,
     });
-    // Changed on disk after the fill's read of it already ran (slowAdapter captures the disk
-    // snapshot at call time, then delays only the return), before the fill becomes ready: only
-    // the post-fill settling reconcile can pick this up.
-    await h.runtime.adapter.write('existing.md', '---\nv: 2\n---\nnew');
-    await h.runtime.indexReady;
-    expect(h.runtime.index.get('existing.md')?.frontmatter).toMatchObject({ v: 2 });
+    try {
+      // Changed on disk after the fill's read of it already ran (heldAdapter captures the disk
+      // snapshot at call time, then holds only the return), before the fill becomes ready: only
+      // the post-fill settling reconcile can pick this up.
+      await h.runtime.adapter.write('existing.md', '---\nv: 2\n---\nnew');
+      fill.release();
+      await h.runtime.indexReady;
+      expect(h.runtime.index.get('existing.md')?.frontmatter).toMatchObject({ v: 2 });
+    } finally {
+      fill.release();
+    }
   });
 
   it('a fill that throws: gated tools answer a clear error, forever', async () => {

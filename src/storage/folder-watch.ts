@@ -435,12 +435,15 @@ export class FolderWatcher {
     if (allKnown) {
       const kinds = new Map<string, Kind | null>();
       for (const name of names as Set<string>) {
+        const childRel = this.childRel(folder.rel, name);
         try {
           const st = await fs.lstat(path.join(folder.abs, name));
+          this.failing.delete(childRel);
           kinds.set(name, st.isFile() ? 'file' : st.isDirectory() ? 'dir' : null);
         } catch (error) {
-          if (!isGone(error)) throw error;
-          kinds.set(name, null);
+          // Any other error concerns this name only: report it once, leave its state, go on.
+          if (!isGone(error)) this.failOnce(childRel, error);
+          else kinds.set(name, null);
         }
         if (this.closed || this.folders.get(folder.rel) !== folder) return;
       }
