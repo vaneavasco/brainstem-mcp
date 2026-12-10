@@ -186,7 +186,14 @@ export async function vendorRipgrep(opts: VendorRipgrepOptions): Promise<Vendore
     const stamp = path.join(targetDir, '.archive-sha256');
 
     const recorded = await fs.readFile(stamp, 'utf8').catch(() => '');
-    if (recorded.trim() === asset.sha256 && (await fs.stat(file).catch(() => null))?.isFile()) {
+    const present = async (f: string) => (await fs.stat(f).catch(() => null))?.isFile() === true;
+    const shared = ['NOTICE.md', ...RIPGREP_LICENSE_FILES].map((n) => path.join(opts.vendorDir, n));
+    // Up to date: the stamp matches and the binary, the licences and the notice are all in place.
+    if (
+      recorded.trim() === asset.sha256 &&
+      (await present(file)) &&
+      (await Promise.all(shared.map(present))).every(Boolean)
+    ) {
       results.push({ target: asset.target, file, fetched: false });
       continue;
     }

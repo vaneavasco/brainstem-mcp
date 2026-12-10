@@ -148,6 +148,9 @@ describe('ripgrep vendor script', () => {
     const attempt = vendorRipgrep({ vendorDir: dir, assets: tampered, fetchArchive });
     await expect(attempt).rejects.toThrow(/sha256/i);
     await expect(attempt).rejects.toThrow(linuxAsset.archive);
+    // The message carries both the pinned and the actual hash.
+    await expect(attempt).rejects.toThrow('a'.repeat(64));
+    await expect(attempt).rejects.toThrow(linuxAsset.sha256);
     await expect(fs.stat(path.join(dir, 'linux-x64'))).rejects.toThrow();
   });
 
@@ -181,6 +184,28 @@ describe('ripgrep vendor script', () => {
     const second = await vendorRipgrep({ vendorDir: dir, assets, fetchArchive });
     expect(calls).toHaveLength(2);
     expect(second.map((r) => r.fetched)).toEqual([false, false]);
+  });
+
+  it('restores a missing licence or notice file on a re-run', async () => {
+    const { assets, calls, fetchArchive } = fixtures();
+    await vendorRipgrep({ vendorDir: dir, assets, fetchArchive });
+    await fs.rm(path.join(dir, 'COPYING'));
+    await fs.rm(path.join(dir, 'NOTICE.md'));
+    const again = await vendorRipgrep({ vendorDir: dir, assets, fetchArchive });
+    expect(again.some((r) => r.fetched)).toBe(true);
+    expect(calls.length).toBeGreaterThan(2);
+    expect(await fs.readFile(path.join(dir, 'COPYING'), 'utf8')).toBe('licence COPYING');
+    expect(await fs.readFile(path.join(dir, 'NOTICE.md'), 'utf8')).toContain('ripgrep 16.0.0');
+  });
+
+  it('leaves no temporary file in vendor/ when writing a licence file fails', async () => {
+    const { assets, fetchArchive } = fixtures();
+    // A folder where a licence file should go: the final rename cannot succeed.
+    await fs.mkdir(path.join(dir, 'COPYING'), { recursive: true });
+    await expect(
+      vendorRipgrep({ vendorDir: dir, targets: ['linux-x64'], assets, fetchArchive }),
+    ).rejects.toThrow();
+    expect((await fs.readdir(dir)).filter((n) => n.endsWith('.tmp'))).toEqual([]);
   });
 
   it('removes its temporary file when writing the binary fails', async () => {
