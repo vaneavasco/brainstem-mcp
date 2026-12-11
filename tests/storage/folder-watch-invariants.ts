@@ -1,4 +1,4 @@
-import type { FolderWatcher } from '../../src/storage/folder-watch.ts';
+import { type FolderWatcher, isWatchIgnoredPath } from '../../src/storage/folder-watch.ts';
 
 /** `NO_STAMP` in folder-watch.ts: a known file's value while no stamp is kept for it. */
 const NO_STAMP = '';
@@ -36,11 +36,24 @@ const parentOf = (rel: string): [string, string] => {
   return slash < 0 ? ['', rel] : [rel.slice(0, slash), rel.slice(slash + 1)];
 };
 
+/** What a fake `watchDir` counted, per vault-relative folder path: watches opened and closed. */
+export interface WatchCounts {
+  opens: Map<string, number>;
+  closes: Map<string, number>;
+}
+
 /**
  * The invariants listed at `Folder` in `src/storage/folder-watch.ts` that `watcher` breaks
- * right now, one line each (empty: none). Call it only while the watcher is open and idle.
+ * right now, one line each (empty: none), and three more checked here only:
+ * - P1. No tracked folder and no known file has a path the watcher ignores (`isWatchIgnoredPath`:
+ *   a dot name at any depth, the reserved name at the root).
+ * - P2. With the fake watch's `counts`: for every path, the watches opened minus those closed is
+ *   1 exactly when that folder is tracked with a handle, else 0 (no watch handle leaks).
+ * - P3. `stats().failed` is what the flags say: every folder while `rootLost`, else the folders
+ *   that are `failed` or `unconfirmed`.
+ * Call it only while the watcher is open and idle.
  */
-export function invariantViolations(watcher: FolderWatcher): string[] {
+export function invariantViolations(watcher: FolderWatcher, counts?: WatchCounts): string[] {
   const w = watcher as unknown as WatcherState;
   const out: string[] = [];
   const bad = (rule: string, detail: string) => out.push(`${rule}: ${detail}`);
@@ -90,6 +103,30 @@ export function invariantViolations(watcher: FolderWatcher): string[] {
       const rel = f.rel === '' ? name : `${f.rel}/${name}`;
       if (!w.folders.has(rel)) bad('W6', `"${rel}" is in "${f.rel}"'s subs, not tracked`);
     }
+  }
+  // P1
+  for (const f of folders) {
+    if (f.rel !== '' && isWatchIgnoredPath(f.rel)) bad('P1', `"${f.rel}" is tracked, ignored`);
+    for (const name of f.files.keys()) {
+      const rel = f.rel === '' ? name : `${f.rel}/${name}`;
+      if (isWatchIgnoredPath(rel)) bad('P1', `"${rel}" is known, ignored`);
+    }
+  }
+  // P2
+  if (counts) {
+    const paths = new Set([...counts.opens.keys(), ...counts.closes.keys()]);
+    for (const rel of paths) {
+      const live = (counts.opens.get(rel) ?? 0) - (counts.closes.get(rel) ?? 0);
+      const want = w.folders.get(rel)?.handle ? 1 : 0;
+      if (live !== want) bad('P2', `"${rel}": ${live} watch(es) open, ${want} expected`);
+    }
+  }
+  // P3
+  const failed = w.rootLost
+    ? folders.length
+    : folders.filter((f) => f.failed || f.unconfirmed).length;
+  if (watcher.stats().failed !== failed) {
+    bad('P3', `stats().failed is ${watcher.stats().failed}, the flags say ${failed}`);
   }
   if (!events) return out;
   for (const f of folders) {

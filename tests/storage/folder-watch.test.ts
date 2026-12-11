@@ -13,10 +13,12 @@ import {
 } from '../../src/storage/folder-watch.ts';
 import type { ChangeEvent } from '../../src/storage/types.ts';
 import { proveWatching, skipWithoutFreeWatches } from '../helpers/watch-ready.ts';
-import { invariantViolations } from './folder-watch-invariants.ts';
+import { invariantViolations, type WatchCounts } from './folder-watch-invariants.ts';
 
 let root: string;
 const watchers: FolderWatcher[] = [];
+/** The fake watch's counts of each watcher `start()` made, for the invariants' leak check. */
+const watchCounts = new WeakMap<FolderWatcher, WatchCounts>();
 
 beforeEach(async () => {
   root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'folder-watch-')));
@@ -30,11 +32,11 @@ afterEach(async () => {
     for (const w of open) {
       if ((w as unknown as { closed: boolean }).closed) continue;
       const idle = await Promise.race([
-        w.whenIdle().then(() => true),
+        FolderWatcher.prototype.whenIdle.call(w).then(() => true),
         new Promise<boolean>((r) => setTimeout(() => r(false), 5_000)),
       ]);
       expect(idle, 'the watcher became idle after the test').toBe(true);
-      expect(invariantViolations(w)).toEqual([]);
+      expect(invariantViolations(w, watchCounts.get(w))).toEqual([]);
     }
   } finally {
     for (const w of open) w.close();
@@ -110,11 +112,14 @@ function start(extra: Partial<FolderWatcherOptions> = {}, failFor: string[] = []
   watchers.push(watcher);
   // Each time a fake-watch scenario waits for the watcher to be idle, the invariants listed at
   // `Folder` in folder-watch.ts are checked as well.
+  // A wait raced against a timeout (`idleWithin`, the file's `afterEach`) uses the unwrapped
+  // `FolderWatcher.prototype.whenIdle`, so a check never runs after its test has moved on.
+  watchCounts.set(watcher, { opens, closes });
   const whenIdle = watcher.whenIdle.bind(watcher);
   watcher.whenIdle = async () => {
     await whenIdle();
     if (!(watcher as unknown as { closed: boolean }).closed) {
-      expect(invariantViolations(watcher)).toEqual([]);
+      expect(invariantViolations(watcher, { opens, closes })).toEqual([]);
     }
   };
   const fire = (folder: string, name: string | null, type: 'rename' | 'change' = 'change') => {
@@ -1220,7 +1225,7 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
   /** Whether `whenIdle()` resolves within `ms`: false for a watcher that keeps itself busy. */
   const idleWithin = (w: FolderWatcher, ms = 2_000) =>
     Promise.race([
-      w.whenIdle().then(() => true),
+      FolderWatcher.prototype.whenIdle.call(w).then(() => true),
       new Promise<boolean>((r) => setTimeout(() => r(false), ms)),
     ]);
   /** Counts `fs.readdir` calls of the vault folder itself until `restore()`. */
