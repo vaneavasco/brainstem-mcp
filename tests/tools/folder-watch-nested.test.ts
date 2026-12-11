@@ -8,7 +8,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, type TestContext } from 'vitest';
-import { proveWatching, skipWithoutFreeWatches } from '../helpers/watch-ready.ts';
+import { proveWatching, renameFolder, skipWithoutFreeWatches } from '../helpers/watch-ready.ts';
 import { type Harness, startHarness, text } from './harness.ts';
 
 let root: string;
@@ -42,22 +42,6 @@ async function waitFor(cond: () => boolean, what: string, timeoutMs = 20_000): P
   }
 }
 
-/** A folder rename made by another program, retried for a moment on the errors Windows gives
- *  while something holds a handle: a few tries within a fraction of a second cannot outlast a
- *  handle held open (the watch on a sub-folder, at 9e1e8c3), so a refusal still fails the test. */
-async function renameFolder(from: string, to: string): Promise<void> {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      await fs.rename(from, to);
-      return;
-    } catch (error) {
-      const code = (error as { code?: string }).code;
-      if (attempt >= 5 || !['EPERM', 'EBUSY', 'EACCES'].includes(code ?? '')) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 10 * attempt));
-    }
-  }
-}
-
 /** The harness on `root`, watching with OS events, its timed reconcile off; resolves once the
  *  watcher is proven to deliver events and the first pass is done. */
 async function start(ctx: TestContext): Promise<Harness> {
@@ -78,13 +62,27 @@ async function start(ctx: TestContext): Promise<Harness> {
 
 const failed = (harness: Harness): number | undefined =>
   harness.runtime.adapter.watchStats?.()?.failed;
+
+/** Waits until the watcher reports no failed folder, after the test made a folder it needs
+ *  watched. When some are still failed at the end, the test skips itself as
+ *  `skipWithoutFreeWatches` says (most often no free OS watches for the new folders); with `CI`
+ *  set it fails. */
+async function noFailedFolder(ctx: TestContext, harness: Harness, what: string): Promise<void> {
+  try {
+    await waitFor(() => failed(harness) === 0, what, 10_000);
+  } catch (error) {
+    skipWithoutFreeWatches(ctx, harness.runtime.adapter.watchStats?.());
+    throw error;
+  }
+}
 const under = (harness: Harness, prefix: string): string[] =>
   harness.runtime.index
     .all()
     .map((e) => e.path)
     .filter((p) => p.startsWith(prefix));
 
-// Each test's waits are bounded (proving the watcher: 10 s; each condition: 20 s).
+// Each test's waits are bounded (proving the watcher: 10 s; no failed folder: 10 s; each other
+// condition: 20 s).
 describe('a folder holding a watched sub-folder, while the watcher runs (events mode)', () => {
   it('vault_move moves it, rewrites the link, and the moved note is then followed through events', {
     timeout: 60_000,
@@ -102,9 +100,10 @@ describe('a folder holding a watched sub-folder, while the watcher runs (events 
       'See [[renamed/inner/deep]].\n',
     );
     await waitFor(
-      () => under(harness, 'outer/').length === 0 && failed(harness) === 0,
-      'the old folder gone from the index and no failed folder',
+      () => under(harness, 'outer/').length === 0,
+      'the old folder gone from the index',
     );
+    await noFailedFolder(ctx, harness, 'the moved folders watched');
     expect(under(harness, 'renamed/').sort()).toEqual(['renamed/inner/deep.md', 'renamed/top.md']);
     // The moved sub-folder is watched: a new file in it is seen (retried until its watch is open).
     await proveWatching({
@@ -154,9 +153,11 @@ describe('a folder holding a watched sub-folder, while the watcher runs (events 
         harness.runtime.index.get('elsewhere/top.md') !== undefined,
       'the index to follow the rename',
     );
+    // Before the reconcile check: a folder that could not be watched is reported, and a report
+    // starts a reconcile.
+    await noFailedFolder(ctx, harness, 'the renamed folders watched');
     expect(harness.runtime.index.reconciledAt, 'followed through events, not a reconcile').toBe(
       reconciledAt,
     );
-    await waitFor(() => failed(harness) === 0, 'no failed folder');
   });
 });

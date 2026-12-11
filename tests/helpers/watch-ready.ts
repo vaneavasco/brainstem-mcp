@@ -1,3 +1,4 @@
+import { promises as fs } from 'node:fs';
 import type { TestContext } from 'vitest';
 
 /**
@@ -42,5 +43,25 @@ export function skipWithoutFreeWatches(
     ctx.skip(
       `its watcher reports ${stats.failed} folder(s) it could not watch or confirm: watchStats ${JSON.stringify(stats)}`,
     );
+  }
+}
+
+/**
+ * A folder rename made by a test (another program, for the server), retried a few times: on
+ * Windows a handle another program holds open for an instant (a virus scan) makes it fail with
+ * EPERM, EBUSY or EACCES for a moment. A few tries within a fraction of a second cannot outlast
+ * a handle that stays open, such as a watch on a folder below the renamed one (CI at 9e1e8c3,
+ * before the watcher shared one OS watch on Windows), so such a refusal still fails the test.
+ */
+export async function renameFolder(from: string, to: string): Promise<void> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await fs.rename(from, to);
+      return;
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      if (attempt >= 5 || !['EPERM', 'EBUSY', 'EACCES'].includes(code ?? '')) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 10 * attempt));
+    }
   }
 }

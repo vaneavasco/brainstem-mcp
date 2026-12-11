@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { WATCH_RESUMED_CODE } from '../../src/storage/folder-watch.ts';
 import { LocalFSAdapter } from '../../src/storage/local-fs.ts';
 import { createLocalRuntime } from '../../src/vault/runtime.ts';
-import { proveWatching, skipWithoutFreeWatches } from '../helpers/watch-ready.ts';
+import { proveWatching, renameFolder, skipWithoutFreeWatches } from '../helpers/watch-ready.ts';
 import { type Harness, startHarness, text } from '../tools/harness.ts';
 
 const FIELD = 'leaked_field';
@@ -61,23 +61,6 @@ async function fixture(): Promise<void> {
 
 /** A directory link: a junction on Windows (no privilege needed), a symlink elsewhere. */
 const link = (target: string, at: string): Promise<void> => fs.symlink(target, at, 'junction');
-
-/** A folder rename, retried a few times: on Windows a handle another program holds open for an
- *  instant (a virus scan) makes it fail with EPERM, EBUSY or EACCES for a moment. A few tries
- *  cannot outlast a handle that stays open, such as a watch on a folder below the renamed one
- *  (CI at 9e1e8c3, before the watcher shared one OS watch on Windows): that still fails. */
-async function renameFolder(from: string, to: string): Promise<void> {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      await fs.rename(from, to);
-      return;
-    } catch (error) {
-      const code = (error as { code?: string }).code;
-      if (attempt >= 5 || !['EPERM', 'EBUSY', 'EACCES'].includes(code ?? '')) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 10 * attempt));
-    }
-  }
-}
 
 async function removeLink(at: string): Promise<void> {
   if (process.platform === 'win32') await fs.rmdir(at);
