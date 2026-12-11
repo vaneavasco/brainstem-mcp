@@ -15,7 +15,7 @@
  */
 import type { Chain, Core, Outlet } from './folder-watch-core.ts';
 import type { Listing } from './folder-watch-listing.ts';
-import type { Gate, Sealed } from './folder-watch-look.ts';
+import type { Gate, Look } from './folder-watch-look.ts';
 import type { RetryArm, TickStart, VaultRoot } from './folder-watch-root.ts';
 import {
   aliveTick,
@@ -210,9 +210,9 @@ export class Retry implements RetryArm {
     // The vault path was no folder when its watch was to be opened: lost there (every watch
     // closed, reported unless it was lost already); the tick goes no further.
     if (opening.value === 'lost') return 'stop';
-    let refreshed: Sealed<boolean>;
+    let look: Look<boolean>;
     try {
-      refreshed = await listing.refresh(folder, new Set());
+      look = gate.open(folder, 'tracked', await listing.refresh(folder, new Set()));
     } catch (error) {
       outlet.failPass(folder, error);
       // Watched again all the same: its events say what changes from now on (the report makes
@@ -220,7 +220,6 @@ export class Retry implements RetryArm {
       if (folder.stamps && handleOf(folder.watch)) dropStamps(folder);
       return 'quiet';
     }
-    const look = gate.open(folder, 'tracked', refreshed);
     const confirmed = look.kind === 'seen' && look.value;
     const vault = root.afterRetryListing(folder, start, confirmed, episode);
     if (vault === 'stop') return 'stop';
@@ -288,6 +287,7 @@ export class Poll {
     const { core, outlet, gate, tree, root, listing } = this.#deps;
     const wasLost = root.lost;
     if (!(await root.passMayStart())) return;
+    // The polling half of the found-again rule; events mode's is `VaultRoot.afterRetryListing`.
     let resumed = wasLost;
     for (const rel of tree.rels()) {
       if (core.closed) return;

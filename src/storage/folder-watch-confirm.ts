@@ -134,7 +134,8 @@ export class Confirm {
 
   /** What was read in `folder` is not used: it keeps its watch and what is known, counts in
    *  `failed`, the error is reported once, and the next listing of it tries again. Another
-   *  reason not to trust a listing ends here too. */
+   *  reason not to trust a listing ends here too: about the folder itself, in `confirm`; about
+   *  what its listing holds, in `Listing.#survey` (where it says how). */
   markUnconfirmed(folder: Folder, error: unknown): void {
     this.#deps.outlet.failListing(folder, error);
     this.#deps.retry.arm();

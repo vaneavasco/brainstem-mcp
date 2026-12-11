@@ -80,6 +80,8 @@ export class Listing {
     const { listing, stamps, recovered } = surveyed.value;
     await gate.steps(folder, 'below', [
       () => this.#reconcile(folder, listing, stamps, queued, recovered),
+      // Its own step: the check before it stops a refresh whose reconcile found the vault folder
+      // lost (or the folder dropped) from dropping the stamps.
       () => {
         if (folder.stamps && handleOf(folder.watch)) dropStamps(folder);
       },
@@ -176,6 +178,10 @@ export class Listing {
     if (stamped.kind !== 'seen') return sealed(null);
     const confirmed = gate.open(folder, 'tracked', await confirm.confirm(folder));
     if (confirmed.kind !== 'seen' || confirmed.value !== 'real') return sealed(null);
+    // A new reason not to trust a listing, found in what it holds, is decided here, before the
+    // listing is recorded as confirmed: report it with `confirm.listFailed(folder, error)` and
+    // return `sealed(null)`. The error must not say gone: `listFailed` reads ENOENT and ENOTDIR
+    // as a folder that went away (it drops the folder, or loses the vault folder).
     folder.listing = listingConfirmed(folder.listing);
     // Added and confirmed: back, not a name to try again.
     const [parent, name] = tree.parentOf(folder.rel);
