@@ -72,7 +72,7 @@ export async function generateToolList(): Promise<ManifestTool[]> {
       stateDir: path.join(tmpDir, '_brainstem'),
     });
     const server = new McpServer({ name: 'brainstem-mcp-manifest-gen', version: '0.0.0' });
-    registerVaultTools(server, { runtime, log: () => {}, readOnly: false });
+    registerVaultTools(server, { runtime, log: () => {}, warn: () => {}, readOnly: false });
 
     const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
     const client = new Client(

@@ -153,7 +153,7 @@ const out = {
 // The plan vault_move makes before taking its lock, for a move of hub.md (every note links to
 // it); the plan it makes under the lock is timed below, after one write.
 const { planMove, replanInLock } = await import(${fileUrl('src/tools/move.ts')});
-const tc = { runtime, log: () => {}, readOnly: false };
+const tc = { runtime, log: () => {}, warn: () => {}, readOnly: false };
 const firstPlan = await planMove(tc, 'hub.md', 'moved/hub.md', [], undefined);
 const passDuringWatch = runtime.index.reconciledAt?.getTime() !== reconciledAt;
 const sample = runtime.index.all()[1234];
