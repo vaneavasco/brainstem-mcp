@@ -459,9 +459,14 @@ const FOLDER: Move = {
 /**
  * A note's text before the move, and what a correct rewrite of it reads after `mv`: `after` with
  * bare wikilinks kept bare, `afterFull` with them written as full paths. The move picks one style
- * for all of them (is the new base name unique in the index when it runs?), and a watcher event
- * still in flight from a folder rename can briefly show the old path too; either is a correct
- * link to the moved note.
+ * for all of them: bare when the new base name resolves to exactly one note in the index when it
+ * applies. Both are expected because of a measured ordering, not the generator (which makes no
+ * second note named t): the watcher's refresh of tf/t.md (from the test's own earlier write) can
+ * start before the folder rename and read after it; the read fails NOT_FOUND, so the refresh
+ * removes tf/t.md from the index, and the move's own `index.rename(tf/t.md, mf/t.md)` then finds
+ * nothing to carry. Until the watcher's event for mf/t.md (or the move's rewrite of the moved
+ * note itself) puts it back, the index holds neither path, `[[t]]` does not resolve, and the move
+ * writes the full path: still a correct link to the moved note.
  */
 function render(
   doc: Pick<Doc, 'tokens' | 'words' | 'folder' | 'eol'>,
@@ -521,6 +526,14 @@ function randomDoc(r: () => number, p: string, folder: string): Doc {
   };
 }
 
+/** Writes `content` to `abs` as an editor that saves atomically does: a hidden temp file in the
+ *  same folder (the watcher skips dot names), renamed over the note. */
+async function saveAtomically(abs: string, content: string): Promise<void> {
+  const tmp = path.join(path.dirname(abs), `.${path.basename(abs)}.save.tmp`);
+  await fs.writeFile(tmp, content);
+  await fs.rename(tmp, abs);
+}
+
 const linksToTarget = (d: Doc) => d.tokens.some((t) => TARGET_LINKS.has(t));
 
 /** The moved note links to itself: by name, by heading, and an anchor-only link (never moved). */
@@ -559,7 +572,11 @@ describe('vault_move under random edits (property)', () => {
         for (const [p, e] of edits) {
           if (e.when !== when) continue;
           const content = render(e.doc, mv).before;
-          if (e.disk) await fs.writeFile(path.join(h.root, p), content);
+          // Another program saving atomically (a temp file renamed over the note). A plain
+          // writeFile truncates first, and a watcher refresh can read the empty note in between:
+          // the index then holds a version with no links for a moment, and a move made in that
+          // moment misses them (a backlink the graph does not have is left as it is, unreported).
+          if (e.disk) await saveAtomically(path.join(h.root, p), content);
           else await toolWrite(p, content);
         }
       };
