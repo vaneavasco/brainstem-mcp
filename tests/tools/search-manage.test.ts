@@ -1,7 +1,8 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { CLIENT_SAFE_RESULT_CHARS } from '../../src/storage/limits.ts';
+import { CLIENT_SAFE_RESULT_CHARS, MAX_SEARCH_RESULTS } from '../../src/storage/limits.ts';
+import { truncatedHint } from '../../src/tools/search.ts';
 import { TEST_RIPGREP } from '../helpers/ripgrep.ts';
 import { flatHits, type Harness, startHarness, text } from './harness.ts';
 
@@ -76,6 +77,7 @@ describe('vault_search', () => {
     const limitHint = (limited as Sc).hint ?? '';
     expect(limitHint.length).toBeGreaterThan(0);
     expect(limitHint).toContain('pathPrefix');
+    expect(limitHint).toContain('raise limit'); // the caller's own small limit: raising it helps
     // cut by the result budget: the adapter answers fifty hits too big to send together (a real
     // vault needs paths past what Windows allows to get there, so the answer is injected)
     const adapter = h.runtime.adapter;
@@ -94,6 +96,7 @@ describe('vault_search', () => {
       expect(cut.total).toBeLessThan(50);
       expect((cut.hint ?? '').length).toBeGreaterThan(0);
       expect(cut.hint).toContain('did not fit');
+      expect(cut.hint).not.toContain('raise limit'); // raising limit does not help against the budget
       expect(cut.hint).toContain('pathPrefix');
       expect(JSON.stringify(cut).length).toBeLessThanOrEqual(CLIENT_SAFE_RESULT_CHARS);
     } finally {
@@ -520,5 +523,35 @@ describe('vault_move / vault_delete', () => {
 
     expect(await fs.readFile(path.join(h.root, '.trash/projG/plan.md'), 'utf8')).toBe('original\n');
     expect(text(await h.call('vault_read', { path: 'projG/plan.md' }))).toBe('concurrent\n');
+  });
+});
+
+describe('truncatedHint names what cut the result', () => {
+  it('the caller limit: raise it or narrow', () => {
+    const hint = truncatedHint(10, 'limit', 10);
+    expect(hint).toContain('your limit of 10');
+    expect(hint).toContain(`raise limit (up to ${MAX_SEARCH_RESULTS})`);
+    expect(hint).toContain('pathPrefix');
+  });
+
+  it('the caller limit already at the maximum: only narrow', () => {
+    const hint = truncatedHint(MAX_SEARCH_RESULTS, 'limit', MAX_SEARCH_RESULTS);
+    expect(hint).toContain('limit');
+    expect(hint).not.toContain('raise limit');
+    expect(hint).toContain('pathPrefix');
+  });
+
+  it('the result budget: narrow, raising limit does not help', () => {
+    const hint = truncatedHint(20, 'budget', MAX_SEARCH_RESULTS);
+    expect(hint).toContain('did not fit the result size');
+    expect(hint).not.toContain('raise limit');
+    expect(hint).toContain('pathPrefix');
+  });
+
+  it('the scan limit of a filtered search: narrow, raising limit does not help', () => {
+    const hint = truncatedHint(5, 'scan', 10);
+    expect(hint).toContain('scan limit');
+    expect(hint).not.toContain('raise limit');
+    expect(hint).toContain('pathPrefix');
   });
 });
