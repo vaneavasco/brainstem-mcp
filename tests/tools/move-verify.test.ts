@@ -352,6 +352,67 @@ describe('vault_move: what the index held when the move planned', () => {
   });
 });
 
+describe('vault_move: a source that cannot be read when it is written back', () => {
+  /** Makes the real `hashOf` (the check inside `adapter.write` with `expectedHash`) meet a raw
+   *  EBUSY once for `name`, as a file another program holds open: it stubs the read that
+   *  `hashOf` makes, nothing else. */
+  function busyOnceInHashOf(name: string): void {
+    const readFile = fs.readFile;
+    let done = false;
+    const spy = vi.spyOn(fs, 'readFile').mockImplementation(((
+      file: Parameters<typeof fs.readFile>[0],
+      ...rest: unknown[]
+    ) => {
+      const inHashOf = (new Error().stack ?? '').includes('hashOf');
+      if (!done && inHashOf && String(file).endsWith(`${path.sep}${name}`)) {
+        done = true;
+        spy.mockRestore();
+        const error = Object.assign(new Error(`EBUSY: resource busy or locked, open '${file}'`), {
+          code: 'EBUSY',
+        });
+        return Promise.reject(error);
+      }
+      return (readFile as (...a: unknown[]) => Promise<unknown>)(file, ...rest);
+    }) as typeof fs.readFile);
+  }
+
+  it('a note: reported as not readable, the other notes still rewritten', async () => {
+    await h.call('vault_write', { path: 'b.md', content: 'B\n' });
+    await h.call('vault_write', { path: 'a.md', content: 'see [[b]]\n' });
+    await h.call('vault_write', { path: 'c.md', content: 'also [[b]]\n' });
+    afterAdapterMove(async () => busyOnceInHashOf('a.md'));
+    const mv = await h.call('vault_move', { from: 'b.md', to: 'notes/b2.md' });
+    expect(mv.isError, text(mv)).toBeFalsy();
+    const body = mv.structuredContent as MoveResult;
+    expect(body.failed).toEqual([{ path: 'a.md', error: 'Could not read a.md.' }]);
+    expect(body.linksUpdated).toEqual([{ path: 'c.md', count: 1 }]);
+    expect(await read('a.md')).toBe('see [[b]]\n');
+    expect(await read('c.md')).toBe('also [[b2]]\n');
+    expect(await read('notes/b2.md')).toBe('B\n');
+  });
+
+  it('a canvas: reported as not readable, the other canvas still rewritten', async () => {
+    await h.call('vault_write', { path: 'b.md', content: 'B\n' });
+    for (const board of ['one.canvas', 'two.canvas']) {
+      await h.call('vault_canvas_add_node', {
+        path: board,
+        node: { type: 'file', file: 'b.md', x: 0, y: 0, width: 100, height: 100 },
+      });
+    }
+    const before = await fs.readFile(path.join(h.root, 'one.canvas'), 'utf8');
+    afterAdapterMove(async () => busyOnceInHashOf('one.canvas'));
+    const mv = await h.call('vault_move', { from: 'b.md', to: 'notes/b2.md' });
+    expect(mv.isError, text(mv)).toBeFalsy();
+    const body = mv.structuredContent as MoveResult;
+    expect(body.failed).toEqual([{ path: 'one.canvas', error: 'Could not read one.canvas.' }]);
+    expect(await fs.readFile(path.join(h.root, 'one.canvas'), 'utf8')).toBe(before);
+    const two = await h.call('vault_canvas_read', { path: 'two.canvas' });
+    expect((two.structuredContent as { nodes: { file?: string }[] }).nodes[0]?.file).toBe(
+      'notes/b2.md',
+    );
+  });
+});
+
 describe('vault_move: a folder move leaves no moved note missing from the index', () => {
   it('a moved note whose old entry a watcher refresh removed during the rename is read again', async () => {
     // n.md is also a source: it links to another note that moves with it.

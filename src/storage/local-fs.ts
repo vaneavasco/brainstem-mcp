@@ -726,7 +726,16 @@ export class LocalFSAdapter implements StorageAdapter {
     const stat = await this.statOrNull(abs);
     if (!stat?.isFile()) return null; // a folder, or a FIFO/socket/device that would never end
     if ((await this.findCaseMismatch(p)) !== null) return null; // case-only near-miss: not this file
-    const bytes = await fs.readFile(abs);
+    let bytes: Buffer;
+    try {
+      bytes = await fs.readFile(abs);
+    } catch (error) {
+      // As `read` does: gone between the stat and the read is "does not exist" (null here);
+      // anything else (no permission, a file another program holds locked) is an IO failure
+      // that names the vault path only, never a raw error carrying the absolute one.
+      if (isEnoent(error)) return null;
+      throw new VaultError('IO', `Could not read ${p}.`);
+    }
     return this.hashForBytes(p, bytes);
   }
 

@@ -999,3 +999,42 @@ describe('post-write results', () => {
     expect(result.updatedNotes[0]?.hash).toBe(await vault.hashOf('bfu.md'));
   });
 });
+
+describe('hashOf on a file it cannot read', () => {
+  /** The read `hashOf` makes of `name` fails once with `code` (stubbed, so the test means the
+   *  same on every system: permission bits do not make a file unreadable on Windows). */
+  function failReadOnce(name: string, code: string): void {
+    const readFile = fs.readFile;
+    const spy = vi.spyOn(fs, 'readFile').mockImplementation(((
+      file: Parameters<typeof fs.readFile>[0],
+      ...rest: unknown[]
+    ) => {
+      if (String(file).endsWith(`${path.sep}${name}`)) {
+        spy.mockRestore();
+        return Promise.reject(
+          Object.assign(new Error(`${code}: failed, open '${file}'`), { code }),
+        );
+      }
+      return (readFile as (...a: unknown[]) => Promise<unknown>)(file, ...rest);
+    }) as typeof fs.readFile);
+  }
+
+  it('rejects with IO, and the message carries no absolute path', async () => {
+    await fs.writeFile(path.join(root, 'held.md'), 'x\n');
+    failReadOnce('held.md', 'EBUSY');
+    const error = await vault.hashOf('held.md').then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(error).toBeInstanceOf(VaultError);
+    expect((error as VaultError).code).toBe('IO');
+    expect((error as VaultError).message).toBe('Could not read held.md.');
+    expect((error as VaultError).message).not.toContain(root);
+  });
+
+  it('still answers null for a file gone between its stat and its read', async () => {
+    await fs.writeFile(path.join(root, 'gone.md'), 'x\n');
+    failReadOnce('gone.md', 'ENOENT');
+    expect(await vault.hashOf('gone.md')).toBeNull();
+  });
+});
