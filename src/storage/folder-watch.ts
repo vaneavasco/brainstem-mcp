@@ -111,6 +111,11 @@ interface Queued {
   rename: boolean;
 }
 
+/** What one due folder came to in a retry tick: brought back (it counts for the tick's one
+ *  `WATCH_RESUMED` report), nothing to report, or the end of the tick (the vault folder is still
+ *  not usable). */
+type RetryOutcome = 'resumed' | 'quiet' | 'stop';
+
 /** What `confirm` decided. `handled`: nothing read may be used, and what was found (a folder
  *  gone, a link or a file in its place, a lost or replaced folder) has been dealt with. */
 type Confirmation = 'real' | 'handled' | 'unconfirmed';
@@ -811,39 +816,15 @@ export class FolderWatcher {
     for (const name of [...folder.reported.entries]) {
       if (!listing.has(name)) folder.reported.entries.delete(name);
     }
-    // Events mode: a known subfolder an event named (every one, for a nameless event) may have
-    // been replaced by another of the same name; one `lstat` each tells. A replaced one is
-    // dropped here and added again by the loop below.
     if (this.pollMs === null && queued.size > 0) {
-      for (const name of [...folder.subs]) {
-        if (listing.get(name) !== 'dir' || !(queued.has(name) || queued.has(null))) continue;
-        const probe = await this.probe(path.join(folder.abs, name));
-        if (!this.goesOn(folder)) return;
-        if (probe.state === 'found' && probe.kind === 'dir') {
-          await this.dropIfReplaced(folder, name, probe.identity);
-          if (!this.goesOn(folder)) return;
-        }
-      }
+      await this.dropReplacedSubs(folder, listing, queued);
+      if (!this.goesOn(folder)) return;
     }
     for (const [name, kind] of listing) {
       if (!this.goesOn(folder)) return;
       const rel = childRel(folder.rel, name);
       if (kind === 'file') {
-        // `stamp`: what an `lstat` of it shows now, for a stamped folder; null when none is kept.
-        const stamp = stamps ? stamps.get(name) : null;
-        if (stamps && (stamp === undefined || stamp === null)) continue;
-        const recorded = folder.stamps?.get(name);
-        if (!folder.files.has(name)) {
-          folder.files.add(name);
-          if (stamp) setStamp(folder, name, stamp);
-          this.emit('create', rel);
-        } else if (queued.has(name) || (stamp && recorded !== undefined && recorded !== stamp)) {
-          // An event named it, or its stamp moved.
-          if (stamp) setStamp(folder, name, stamp);
-          this.emit('update', rel);
-        } else if (stamp && recorded !== stamp) {
-          setStamp(folder, name, stamp); // its first stamp: recorded, not compared
-        }
+        this.reconcileFile(folder, name, stamps, queued);
       } else if (!folder.subs.has(name)) {
         folder.subs.add(name);
         await this.addSubtree(rel, true);
@@ -853,14 +834,56 @@ export class FolderWatcher {
     for (const name of [...folder.files]) {
       if (stamps?.get(name) === null) continue;
       if (listing.get(name) !== 'file' || (stamps && !stamps.has(name))) {
-        folder.files.delete(name);
-        folder.stamps?.delete(name);
-        folder.reported.entries.delete(name);
-        this.emit('delete', childRel(folder.rel, name));
+        this.forgetFile(folder, name);
       }
     }
     for (const name of [...folder.subs]) {
       if (listing.get(name) !== 'dir') this.removeSubtree(childRel(folder.rel, name));
+    }
+  }
+
+  /** Events mode: a known subfolder an event named (every one, for a nameless event) may have
+   *  been replaced by another of the same name; one `lstat` each tells. A replaced one is
+   *  dropped here and added again by `reconcile`'s listing loop. */
+  private async dropReplacedSubs(
+    folder: Folder,
+    listing: Map<string, Kind>,
+    queued: Set<string | null>,
+  ): Promise<void> {
+    for (const name of [...folder.subs]) {
+      if (listing.get(name) !== 'dir' || !(queued.has(name) || queued.has(null))) continue;
+      const probe = await this.probe(path.join(folder.abs, name));
+      if (!this.goesOn(folder)) return;
+      if (probe.state === 'found' && probe.kind === 'dir') {
+        await this.dropIfReplaced(folder, name, probe.identity);
+        if (!this.goesOn(folder)) return;
+      }
+    }
+  }
+
+  /** One listed file of a confirmed listing: new (`create`), changed (an event named it, or its
+   *  stamp moved: `update`), or unchanged (a first stamp is recorded, not compared). */
+  private reconcileFile(
+    folder: Folder,
+    name: string,
+    stamps: Map<string, string | null> | null,
+    queued: Set<string | null>,
+  ): void {
+    // `stamp`: what an `lstat` of it shows now, for a stamped folder; null when none is kept.
+    const stamp = stamps ? stamps.get(name) : null;
+    if (stamps && (stamp === undefined || stamp === null)) return;
+    const rel = childRel(folder.rel, name);
+    const recorded = folder.stamps?.get(name);
+    if (!folder.files.has(name)) {
+      folder.files.add(name);
+      if (stamp) setStamp(folder, name, stamp);
+      this.emit('create', rel);
+    } else if (queued.has(name) || (stamp && recorded !== undefined && recorded !== stamp)) {
+      // An event named it, or its stamp moved.
+      if (stamp) setStamp(folder, name, stamp);
+      this.emit('update', rel);
+    } else if (stamp && recorded !== stamp) {
+      setStamp(folder, name, stamp); // its first stamp: recorded, not compared
     }
   }
 
@@ -935,52 +958,7 @@ export class FolderWatcher {
       !unconfirmed(folder.listing) &&
       !queued.rename &&
       [...names].every((n) => n !== null && (folder.files.has(n) || folder.subs.has(n)));
-    if (allKnown) {
-      const probes = new Map<string, Probe>();
-      for (const name of names as Set<string>) {
-        probes.set(name, await this.probe(path.join(folder.abs, name)));
-        if (!this.goesOn(folder)) return;
-      }
-      // Every `lstat` above went through the folder: confirm it before anything found is used.
-      if ((await this.confirm(folder)) !== 'real') return;
-      const kinds = new Map<string, Kind | null>();
-      let relist = false;
-      for (const [name, probe] of probes) {
-        if (probe.state === 'error') {
-          // Any other error concerns this name only: report it once, leave its state, go on.
-          this.reportEntryFailure(folder, name, probe.error);
-          continue;
-        }
-        if (probe.state === 'found') folder.reported.entries.delete(name);
-        kinds.set(name, probe.state === 'found' ? probe.kind : null);
-        // A known subfolder replaced by another of the same name: the listing adds the new one.
-        if (probe.state === 'found' && probe.kind === 'dir' && folder.subs.has(name)) {
-          if (await this.dropIfReplaced(folder, name, probe.identity)) relist = true;
-          if (!this.goesOn(folder)) return;
-        }
-      }
-      // The other kind under a known name decides nothing here: the listing path picks it up.
-      const swapped = [...kinds].some(([name, kind]) =>
-        folder.files.has(name) ? kind === 'dir' : kind === 'file',
-      );
-      if (!swapped && !relist) {
-        for (const [name, kind] of kinds) {
-          const rel = childRel(folder.rel, name);
-          if (folder.files.has(name)) {
-            if (kind === 'file') this.emit('update', rel);
-            else {
-              folder.files.delete(name);
-              folder.stamps?.delete(name);
-              folder.reported.entries.delete(name);
-              this.emit('delete', rel);
-            }
-          } else if (kind !== 'dir') {
-            this.removeSubtree(rel);
-          }
-        }
-        return;
-      }
-    }
+    if (allKnown && (await this.flushKnown(folder, names as Set<string>))) return;
     try {
       await this.refresh(folder, names);
     } finally {
@@ -992,6 +970,59 @@ export class FolderWatcher {
         );
       }
     }
+  }
+
+  /** The `lstat` route of a flush: every queued name is known and every event was of the
+   *  `change` type. True when the flush is done; false when what the `lstat`s found takes a
+   *  listing to decide (a name now of the other kind, a known sub-folder replaced). */
+  private async flushKnown(folder: Folder, names: Set<string>): Promise<boolean> {
+    const probes = new Map<string, Probe>();
+    for (const name of names) {
+      probes.set(name, await this.probe(path.join(folder.abs, name)));
+      if (!this.goesOn(folder)) return true;
+    }
+    // Every `lstat` above went through the folder: confirm it before anything found is used.
+    if ((await this.confirm(folder)) !== 'real') return true;
+    const kinds = new Map<string, Kind | null>();
+    let relist = false;
+    for (const [name, probe] of probes) {
+      if (probe.state === 'error') {
+        // Any other error concerns this name only: report it once, leave its state, go on.
+        this.reportEntryFailure(folder, name, probe.error);
+        continue;
+      }
+      if (probe.state === 'found') folder.reported.entries.delete(name);
+      kinds.set(name, probe.state === 'found' ? probe.kind : null);
+      // A known subfolder replaced by another of the same name: the listing adds the new one.
+      if (probe.state === 'found' && probe.kind === 'dir' && folder.subs.has(name)) {
+        if (await this.dropIfReplaced(folder, name, probe.identity)) relist = true;
+        if (!this.goesOn(folder)) return true;
+      }
+    }
+    // The other kind under a known name decides nothing here: the listing path picks it up.
+    const swapped = [...kinds].some(([name, kind]) =>
+      folder.files.has(name) ? kind === 'dir' : kind === 'file',
+    );
+    if (swapped || relist) return false;
+    for (const [name, kind] of kinds) {
+      const rel = childRel(folder.rel, name);
+      if (folder.files.has(name)) {
+        if (kind === 'file') this.emit('update', rel);
+        else this.forgetFile(folder, name);
+      } else if (kind !== 'dir') {
+        this.removeSubtree(rel);
+      }
+    }
+    return true;
+  }
+
+  /** A known file of `folder` is gone: forgotten, with its stamp and its failure mark, and
+   *  reported deleted. */
+  private forgetFile(folder: Folder, name: string): void {
+    folder.files.delete(name);
+    folder.stamps?.delete(name);
+    folder.reported.entries.delete(name);
+    this.emit('delete', childRel(folder.rel, name));
   }
 
   /** A watch reported an error: it is closed at once (`watchBroke`), and a job handles the break
@@ -1062,72 +1093,96 @@ export class FolderWatcher {
   private async retryTick(): Promise<void> {
     const wasLost = this.rootLost;
     try {
-      if (wasLost) {
-        try {
-          if (!(await fs.lstat(this.root)).isDirectory()) return;
-        } catch {
-          return; // still gone, or not readable: the next tick looks again
-        }
-        if (this.closed) return;
-      }
+      if (wasLost && !(await this.rootIsBack())) return;
       let resumed = 0;
-      const pending = [...this.folders.values()].filter(due).sort(byRel);
-      for (const folder of pending) {
+      for (const folder of [...this.folders.values()].filter(due).sort(byRel)) {
         // The root comes first; while it is lost no other folder is looked at.
         if (this.closed || (this.rootLost && folder.rel !== '')) return;
         if (!this.live(folder)) continue;
-        const episode = inEpisode(folder.watch);
-        if (folder.watch.kind === 'back' && !unconfirmed(folder.listing)) {
-          // The watch opened again in this episode is alive: this tick only counts.
-          const step = aliveTick(folder.watch, this.settleTicks);
-          folder.watch = step.watch;
-          if (step.report === 'resume') resumed += 1;
-          continue;
-        }
-        const listingFailed = unconfirmed(folder.listing);
-        await this.watchFolder(folder);
-        if (!this.live(folder)) continue;
-        let confirmed: boolean;
-        try {
-          confirmed = await this.refresh(folder, new Set());
-        } catch (error) {
-          this.reportPassFailure(folder, error);
-          // Watched again all the same: its events say what changes from now on (the report
-          // makes the caller reconcile what this listing did not get to).
-          if (folder.stamps && handleOf(folder.watch)) this.dropStamps(folder);
-          continue;
-        }
-        if (wasLost && folder.rel === '' && (this.rootLost || !confirmed)) {
-          this.unwatchAll(); // the vault path is still no usable folder
-          return;
-        }
-        if (!confirmed || !this.live(folder)) continue;
-        folder.reported.pass = false;
-        const watched = handleOf(folder.watch) !== null;
-        // Watched again: what was recorded has just been compared; from now on, events.
-        if (watched && folder.stamps) this.dropStamps(folder);
-        if (wasLost && folder.rel === '') {
-          resumed += 1; // the vault folder found again; within an episode this is its resume
-          if (episode) folder.watch = resumeReported(folder.watch);
-        } else if (listingFailed || (watched && !episode)) {
-          // A failed listing had its own report, so its recovery counts whatever the episode;
-          // within an episode a watch opened again counts from the next tick on.
-          resumed += 1;
-        }
+        const outcome = await this.retryFolder(folder, wasLost && folder.rel === '');
+        if (outcome === 'stop') return;
+        if (outcome === 'resumed') resumed += 1;
       }
-      if (resumed > 0 && !this.rootLost) {
-        this.fail(
-          Object.assign(
-            new Error(
-              'The watcher is watching again after a gap; changes made meanwhile may have been missed, so the caller should reconcile.',
-            ),
-            { code: WATCH_RESUMED_CODE },
-          ),
-        );
-      }
+      if (resumed > 0 && !this.rootLost) this.reportResumed();
     } finally {
       if (this.rootLost || [...this.folders.values()].some(due)) this.armRetry();
     }
+  }
+
+  /** A tick while the vault folder is lost: is a real directory at its path again? Nothing is
+   *  opened or listed until one is. */
+  private async rootIsBack(): Promise<boolean> {
+    try {
+      if (!(await fs.lstat(this.root)).isDirectory()) return false;
+    } catch {
+      return false; // still gone, or not readable: the next tick looks again
+    }
+    return !this.closed;
+  }
+
+  /** One due folder in a tick. A watch opened again in an episode that is alive only counts
+   *  (`aliveTick`); any other due folder is brought back (`bringBack`). */
+  private async retryFolder(folder: Folder, rootFoundAgain: boolean): Promise<RetryOutcome> {
+    if (folder.watch.kind === 'back' && !unconfirmed(folder.listing)) {
+      const step = aliveTick(folder.watch, this.settleTicks);
+      folder.watch = step.watch;
+      return step.report === 'resume' ? 'resumed' : 'quiet';
+    }
+    return this.bringBack(folder, rootFoundAgain);
+  }
+
+  /**
+   * Brings one due folder back: opens its watch if it has none (silently within an episode),
+   * lists and reconciles it (compared by stamps while it had no watch, the tick that opens the
+   * watch included), and drops the stamps once it is watched again. `rootFoundAgain`: the folder
+   * is the vault folder, lost until this tick; if its listing is not usable, what the tick opened
+   * is closed again and the tick ends (`stop`). Counts as `resumed` when it came back: a failed
+   * listing recovered (it had its own report), a watch open again outside an episode (within one,
+   * a watch opened again counts from the next tick on), or the vault folder found again.
+   */
+  private async bringBack(folder: Folder, rootFoundAgain: boolean): Promise<RetryOutcome> {
+    const episode = inEpisode(folder.watch);
+    const wasUnconfirmed = unconfirmed(folder.listing);
+    await this.watchFolder(folder);
+    if (!this.live(folder)) return 'quiet';
+    let confirmed: boolean;
+    try {
+      confirmed = await this.refresh(folder, new Set());
+    } catch (error) {
+      this.reportPassFailure(folder, error);
+      // Watched again all the same: its events say what changes from now on (the report makes
+      // the caller reconcile what this listing did not get to).
+      if (folder.stamps && handleOf(folder.watch)) this.dropStamps(folder);
+      return 'quiet';
+    }
+    if (rootFoundAgain && (this.rootLost || !confirmed)) {
+      this.unwatchAll(); // the vault path is still no usable folder
+      return 'stop';
+    }
+    if (!confirmed || !this.live(folder)) return 'quiet';
+    folder.reported.pass = false;
+    const watched = handleOf(folder.watch) !== null;
+    // Watched again: what was recorded has just been compared; from now on, events.
+    if (watched && folder.stamps) this.dropStamps(folder);
+    if (rootFoundAgain) {
+      // Found again, with or without a watch: what changed meanwhile was missed either way;
+      // within an episode this is its resume.
+      if (episode) folder.watch = resumeReported(folder.watch);
+      return 'resumed';
+    }
+    return wasUnconfirmed || (watched && !episode) ? 'resumed' : 'quiet';
+  }
+
+  /** One report for every folder a tick brought back: the caller reconciles. */
+  private reportResumed(): void {
+    this.fail(
+      Object.assign(
+        new Error(
+          'The watcher is watching again after a gap; changes made meanwhile may have been missed, so the caller should reconcile.',
+        ),
+        { code: WATCH_RESUMED_CODE },
+      ),
+    );
   }
 
   // ---- polling mode --------------------------------------------------------
