@@ -68,9 +68,12 @@ const SEEDS = Number(process.env.FOLDER_WATCH_SEEDS ?? 12);
  *  - 118 (events): close() while a watch is being opened (after its `lstat`, before `watchDir`);
  *  - 98 (events): close() while a broken watch's job takes its stamps;
  *  - 15 (polling): the vault folder found lost by a sub-folder's listing in the middle of its
- *    parent's reconcile (the steps after it check `below`, not only that the parent is tracked).
+ *    parent's reconcile (the steps after it check `below`, not only that the parent is tracked);
+ *  - 957 (events): a known file of a folder compared by stamps, whose `lstat` failed before any
+ *    stamp of it was recorded, edited, then found again (reported updated, not taken as its first
+ *    stamp).
  */
-const EXTRA_SEEDS = [15, 77, 98, 118, 249, 668, 1177, 1379];
+const EXTRA_SEEDS = [15, 77, 98, 118, 249, 668, 1177, 1379, 957];
 const STEPS = 40;
 /** A tick or pass "by hand": the real timers never fire within a scenario. */
 const BY_HAND = 3_600_000;

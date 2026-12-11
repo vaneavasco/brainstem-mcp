@@ -34,6 +34,8 @@ interface Survey {
   /** null when the folder is not stamped (`Tree.stamping`); else a stamp per readable file, null
    *  for an unreadable one, no entry for a file that is gone or no longer a regular file. */
   stamps: Map<string, string | null> | null;
+  /** Files whose `lstat` had failed (and was reported) and that this listing found again. */
+  recovered: Set<string>;
 }
 
 export interface ListingDeps {
@@ -75,9 +77,9 @@ export class Listing {
     const { gate } = this.#deps;
     const surveyed = gate.open(folder, 'self', await this.#survey(folder));
     if (surveyed.kind !== 'seen' || !surveyed.value) return sealed(false);
-    const { listing, stamps } = surveyed.value;
+    const { listing, stamps, recovered } = surveyed.value;
     await gate.steps(folder, 'below', [
-      () => this.#reconcile(folder, listing, stamps, queued),
+      () => this.#reconcile(folder, listing, stamps, queued, recovered),
       () => {
         if (folder.stamps && handleOf(folder.watch)) dropStamps(folder);
       },
@@ -180,7 +182,8 @@ export class Listing {
     parent?.subsToRetry.delete(name);
     root.listingConfirmed(folder);
     const probes = stamped.value;
-    if (!probes) return sealed({ listing, stamps: null });
+    const recovered = new Set<string>();
+    if (!probes) return sealed({ listing, stamps: null, recovered });
     folder.stamps ??= new Map(); // stamped from now on (polling mode: always)
     const stamps = new Map<string, string | null>();
     for (const [name, probe] of probes) {
@@ -189,11 +192,11 @@ export class Listing {
         outlet.failEntry(folder, name, probe.error);
         stamps.set(name, null);
       } else if (probe.state === 'found') {
-        folder.reported.entries.delete(name);
+        if (folder.reported.entries.delete(name)) recovered.add(name);
         if (probe.kind === 'file') stamps.set(name, probe.stamp);
       }
     }
-    return sealed({ listing, stamps });
+    return sealed({ listing, stamps, recovered });
   }
 
   /**
@@ -207,6 +210,7 @@ export class Listing {
     listing: Map<string, Kind>,
     stamps: Map<string, string | null> | null,
     queued: Set<string | null>,
+    recovered: ReadonlySet<string>,
   ): Promise<void> {
     const { gate, tree, mode } = this.#deps;
     // An entry that is no longer listed has no failure left to remember, and a sub-folder to
@@ -224,7 +228,7 @@ export class Listing {
     for (const [name, kind] of listing) {
       steps.push(() => {
         if (kind === 'file') {
-          this.#reconcileFile(folder, name, stamps, queued);
+          this.#reconcileFile(folder, name, stamps, queued, recovered.has(name));
         } else if (!folder.subs.has(name)) {
           folder.subs.add(name);
           return this.#add(childRel(folder.rel, name), true);
@@ -272,12 +276,15 @@ export class Listing {
   }
 
   /** One listed file of a confirmed listing: new (`create`), changed (an event named it, or its
-   *  stamp moved: `update`), or unchanged (a first stamp is recorded, not compared). */
+   *  stamp moved: `update`), or unchanged (a first stamp is recorded, not compared). A file whose
+   *  `lstat` had failed (reported) and that is found again without a stamp recorded before the
+   *  failure counts as changed: nothing shows what it was meanwhile. */
   #reconcileFile(
     folder: Folder,
     name: string,
     stamps: Map<string, string | null> | null,
     queued: Set<string | null>,
+    recovered: boolean,
   ): void {
     // `stamp`: what an `lstat` of it shows now, for a stamped folder; null when none is kept.
     const stamp = stamps ? stamps.get(name) : null;
@@ -288,8 +295,12 @@ export class Listing {
       folder.files.add(name);
       if (stamp) setStamp(folder, name, stamp);
       this.#deps.outlet.emit('create', rel);
-    } else if (queued.has(name) || (stamp && recorded !== undefined && recorded !== stamp)) {
-      // An event named it, or its stamp moved.
+    } else if (
+      queued.has(name) ||
+      (stamp && recorded !== undefined && recorded !== stamp) ||
+      (stamp && recorded === undefined && recovered)
+    ) {
+      // An event named it, its stamp moved, or it was unreadable with no stamp to compare.
       if (stamp) setStamp(folder, name, stamp);
       this.#deps.outlet.emit('update', rel);
     } else if (stamp && recorded !== stamp) {

@@ -1506,6 +1506,37 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     expect(testView(f.watcher).lookArmed).toBe(false);
   });
 
+  it('a known file whose lstat failed, found again with no stamp to compare, is reported updated', async () => {
+    await write('bad/n.md', 'one');
+    const failFor: string[] = [];
+    const f = start({ retryMs: BY_HAND }, failFor);
+    await f.watcher.ready;
+    let deny = true;
+    const nAbs = path.join(root, 'bad', 'n.md');
+    const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi
+      .spyOn(fs, 'lstat')
+      .mockImplementation(((p: unknown, ...rest: unknown[]) =>
+        deny && path.resolve(String(p)) === nAbs ? ioError() : real(p, ...rest)) as never);
+    try {
+      failFor.push('bad'); // its watch cannot be opened again: compared by stamps from now on
+      f.handleErrors.get('bad')?.(Object.assign(new Error('broke'), { code: 'EBROKE' }));
+      await f.watcher.whenIdle(); // the break's job takes no stamp of n.md
+      await tick(f.watcher); // a stamped listing: n.md's lstat fails, reported once
+      expect(codes(f)).toEqual(['EBROKE', 'EIO']);
+      expect(testView(f.watcher).folders.get('bad')?.stamps?.has('n.md')).toBe(false);
+      deny = false;
+      await write('bad/n.md', 'one, and changed');
+      f.events.length = 0;
+      await tick(f.watcher);
+      expect(f.events).toEqual([{ type: 'update', path: 'bad/n.md' }]);
+      await tick(f.watcher); // compared from now on: nothing changed
+      expect(f.events).toEqual([{ type: 'update', path: 'bad/n.md' }]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('a vault folder found again reports once even when its watch cannot be opened yet', async () => {
     await write('a.md');
     const failFor: string[] = [];

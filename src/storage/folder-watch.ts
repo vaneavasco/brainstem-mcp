@@ -144,6 +144,7 @@ const defaultWatchDir: WatchDir = (absDir, listener) =>
  * |                           | its watch is not reported; its resume is                      |
  * | an entry in it: its       | reported once (the folder's `reported.entries`), its state    |
  * | `lstat` fails (not gone)  | left as it was; cleared when it is found, deleted or unlisted |
+ * |                           | (found again with no stamp to compare: reported updated)      |
  * | brought in line: a pass   | reported once (`reported.pass`), cleared when a pass or tick  |
  * | or tick throws            | gets through, which reports its resume                        |
  * | retried by                | the retry timer (`retryMs`; a lost vault folder's first look  |
