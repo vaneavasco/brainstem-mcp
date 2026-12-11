@@ -216,12 +216,13 @@ export function registerWriteTools(server: McpServer, tc: ToolContext): void {
         return locked(tc, [p], async () => {
           if (heading !== undefined) {
             const note = await adapter.read(p);
+            // The caller's hash is compared with what this tool read, before anything is computed.
+            assertExpectedHash(p, note.hash, expectedHash);
             const range = findSection(note.content, heading);
             if (!range) {
               throw new VaultError('NOT_FOUND', describeUnknownHeading(note.content, heading));
             }
             if (isDuplicateLine(unique, sliceSection(note.content, range), content, canon)) {
-              assertExpectedHash(p, note.hash, expectedHash);
               return okJson(
                 { path: note.path, bytes: note.meta.size, hash: note.hash, skipped: true },
                 `Skipped: "${heading}" in ${note.path} already has an equivalent line; nothing written.`,
@@ -231,7 +232,7 @@ export function registerWriteTools(server: McpServer, tc: ToolContext): void {
             // The hash of the text just read, when the caller gave none: an edit another program
             // makes between that read and this write is a CONFLICT, not overwritten.
             const after = await adapter.write(p, updated, {
-              expectedHash: expectedHash ?? note.hash,
+              expectedHash: note.hash,
             });
             applyNote(tc, after);
             return okJson(

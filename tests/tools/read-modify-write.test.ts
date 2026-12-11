@@ -104,3 +104,82 @@ describe('the canvas tools', () => {
     expect(await disk(board)).toBe(other);
   });
 });
+
+/** The file holds `a` when the caller reads it, `b` when the tool reads it, and `a` again as soon
+ *  as that read is over (so when the tool writes). The tool's own read is not what the caller saw. */
+function swapAroundTheRead(p: string, a: string, b: string): void {
+  const adapter = h.runtime.adapter;
+  const read = adapter.read.bind(adapter);
+  let done = false;
+  adapter.read = (async (...args: Parameters<typeof read>) => {
+    if (done || args[0] !== p) return read(...args);
+    done = true;
+    await fs.writeFile(path.join(h.root, p), b);
+    const note = await read(...args);
+    await fs.writeFile(path.join(h.root, p), a);
+    return note;
+  }) as typeof read;
+}
+
+const hashOfWritten = (result: Awaited<ReturnType<Harness['call']>>): string =>
+  (result.structuredContent as { hash: string }).hash;
+
+describe('a caller hash is compared with what the tool itself read', () => {
+  it('vault_append with a heading: a change to B and back to A is a CONFLICT, the file keeps A', async () => {
+    const a = '# A\none\n# B\ntwo\n';
+    const written = await h.call('vault_write', { path: 'n.md', content: a });
+    swapAroundTheRead('n.md', a, '# A\nanother program\n# B\ntwo\n');
+    await expectConflict('vault_append', {
+      path: 'n.md',
+      heading: 'A',
+      content: 'mine',
+      expectedHash: hashOfWritten(written),
+    });
+    expect(await disk('n.md')).toBe(a);
+  });
+
+  it('vault_canvas_add_edge: a change to B and back to A is a CONFLICT, the file keeps A', async () => {
+    const node = (id: string, x: number) => ({
+      id,
+      type: 'text',
+      text: id,
+      x,
+      y: 0,
+      width: 100,
+      height: 50,
+    });
+    await h.call('vault_canvas_add_node', { path: 'c.canvas', node: node('a', 0) });
+    const added = await h.call('vault_canvas_add_node', { path: 'c.canvas', node: node('b', 200) });
+    const a = await disk('c.canvas');
+    swapAroundTheRead(
+      'c.canvas',
+      a,
+      JSON.stringify({ nodes: [node('a', 0), node('b', 200), node('z', 400)], edges: [] }),
+    );
+    await expectConflict('vault_canvas_add_edge', {
+      path: 'c.canvas',
+      edge: { fromNode: 'a', toNode: 'b' },
+      expectedHash: hashOfWritten(added),
+    });
+    expect(await disk('c.canvas')).toBe(a);
+  });
+
+  it('a matching hash still writes and a stale hash is still a CONFLICT', async () => {
+    const a = '# A\none\n';
+    const written = await h.call('vault_write', { path: 'm.md', content: a });
+    await expectConflict('vault_append', {
+      path: 'm.md',
+      heading: 'A',
+      content: 'x',
+      expectedHash: 'f'.repeat(64),
+    });
+    const ok = await h.call('vault_append', {
+      path: 'm.md',
+      heading: 'A',
+      content: 'x',
+      expectedHash: hashOfWritten(written),
+    });
+    expect(ok.isError, text(ok)).not.toBe(true);
+    expect(await disk('m.md')).toContain('x');
+  });
+});
