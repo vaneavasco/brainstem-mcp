@@ -26,6 +26,9 @@ describe('the extension setting for polling', () => {
     expect(description).toMatch(/network drive/i);
     expect(description).toMatch(/0/);
     expect(description).toContain('2000');
+    // outside changes are late (the timed check, five minutes), never missing
+    expect(description).toMatch(/late/);
+    expect(description).not.toMatch(/not at all/);
   });
 
   it('reaches the server as VAULT_WATCH_POLL_MS, with the default 0 or a typed number', async () => {

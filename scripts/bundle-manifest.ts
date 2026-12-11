@@ -180,7 +180,7 @@ export function buildManifest(
         type: 'number',
         title: 'Check for changes by scanning (ms)',
         description:
-          'Only for a vault on a network drive or a cloud-synced folder, where changes made outside Claude can show up late or not at all. Then type 2000: the vault is scanned every 2 seconds (any value from 250 to 60000). 0 turns it off, which is right for a folder on this computer.',
+          'Only for a vault on a network drive or a cloud-synced folder, where changes made outside Claude can show up late (up to five minutes, at the next timed check). Then type 2000: the vault is scanned every 2 seconds (any value from 250 to 60000). 0 turns it off, which is right for a folder on this computer.',
         required: false,
         default: 0,
         min: 0,
