@@ -35,33 +35,42 @@ import { invariantViolations, type WatchCounts } from './folder-watch-invariants
  * - At the end (the vault folder back, every failure switched off, ticks or passes until nothing
  *   is due), the files the watcher reported as present (its events replayed into a set over what
  *   it knew at the start) are the files on disk it should see, nothing counts in `failed`, the
- *   retry timer is not armed, and in events mode one watch is open per folder.
+ *   retry timer is not armed, and in events mode one watch is open per folder. Every file a step
+ *   changed (overwritten, appended to, replaced by a rename) that is still there has had a
+ *   `create` or `update` emitted after its last change, except in a window ADR 0009 documents,
+ *   each named where it is decided (`edited`, `unreported`).
  * - Once `close()` has returned and the work in flight has run out, no disk call starts, nothing
  *   is emitted, no watch is open and no timer is armed (the look at the vault path's included).
  *
  * It is a net under refactors of what no type enforces: the order of a pass's steps, when stamps
- * are taken and dropped, which folders a tick looks at, and the `goesOn`/`maySee` checks after
- * each `await` (each removal it catches is listed with its seed at `EXTRA_SEEDS` or in the first
- * dozen). Decisions come from the seed only (no `Math.random`, no clock, nothing that depends on
- * the order a disk lists names in); waits are on real conditions, bounded; a held call is
- * released by the test, in a `finally` too.
+ * are taken and dropped, which folders a tick looks at, and that what follows an `await` whose
+ * result is not used is a step of `Gate.steps` (folder-watch-look.ts). Each listing the watcher
+ * gets is sorted and then shuffled by the seed (`inSeedOrder`), so it does not depend on the disk
+ * (ext4 lists in hash order, APFS and NTFS by name). A seed fixes the steps, which disk call is
+ * held, and the order of every listing; it does not fix the timing of the real disk and of the
+ * 1 ms coalescing timer against the test's own disk calls, so how events are batched into flushes
+ * can differ between two runs of one seed (of 300 seeds per mode, about one events-mode record
+ * in ten differed between two runs on one machine; none in polling mode). The oracles do not
+ * depend on that batching. Waits are on real conditions, bounded; a held call is released by the
+ * test, in a `finally` too.
  */
 
 /** A dozen seeds per mode by default; `FOLDER_WATCH_SEEDS` runs more (a deeper local search). */
 const SEEDS = Number(process.env.FOLDER_WATCH_SEEDS ?? 12);
 /** Seeds run by default besides the first `SEEDS`, each for a case the first dozen miss (found
- *  by deeper runs with the protection in question removed):
+ *  by deeper runs with the protection in question removed, with listings in seed order):
  *  - 1177, 1379 (events): a flush confirms a listing the reopening tick could not use (its stamps
  *    must go, F5);
  *  - 668 (events): a link takes the vault path between a confirmation's two re-reads of its
  *    identity;
- *  - 249, 300 (events), 77: the `lstat` before the vault folder's watch shows no folder (a
- *    one-time ENOENT; a link): lost there, nothing below it read;
- *  - 31 (events): close() while a watch is being opened (after its `lstat`, before `watchDir`);
+ *  - 77, 249 (events): the `lstat` before the vault folder's watch shows no folder (a one-time
+ *    ENOENT; a link): lost there, nothing below it read;
+ *  - 118 (events): close() while a watch is being opened (after its `lstat`, before `watchDir`);
  *  - 98 (events): close() while a broken watch's job takes its stamps;
- *  - 227 (polling): the vault folder found lost by a sub-folder's listing in the middle of its
- *    parent's reconcile. */
-const EXTRA_SEEDS = [31, 77, 98, 227, 249, 300, 668, 1177, 1379];
+ *  - 15 (polling): the vault folder found lost by a sub-folder's listing in the middle of its
+ *    parent's reconcile (the steps after it check `below`, not only that the parent is tracked).
+ */
+const EXTRA_SEEDS = [15, 77, 98, 118, 249, 668, 1177, 1379];
 const STEPS = 40;
 /** A tick or pass "by hand": the real timers never fire within a scenario. */
 const BY_HAND = 3_600_000;
@@ -210,6 +219,58 @@ function inoOf(abs: string): bigint | null {
   }
 }
 
+/**
+ * The edits (`edits`: a file's content changed by a step, where the record stood then) of files
+ * still there at the end that the watcher never reported: no `create` or `update` of the file was
+ * emitted after its last change. One line each; empty: none. Outside a window found at the edit
+ * itself, the windows of ADR 0009 that let an edit wait for the caller's reconcile, as they show
+ * in the record after the edit:
+ * - the vault path showed no folder ("A vault folder ... is lost ... what changed while it was
+ *   gone was missed either way", failure model; reported, then WATCH_RESUMED);
+ * - a listing or `lstat` of the file's folder, of a folder above it, or of the file itself failed
+ *   (injected): "events named while its listings failed are lost" (a flush batch in which such a
+ *   listing is confirmed again reports WATCH_RESUMED), and an entry whose `lstat` fails keeps its
+ *   state.
+ */
+function unreported(
+  record: readonly Entry[],
+  edits: ReadonlyMap<string, { at: number; window: string | null }>,
+  visible: ReadonlySet<string>,
+): string[] {
+  const out: string[] = [];
+  const above = (dir: string, rel: string) => dir === '' || rel.startsWith(`${dir}/`);
+  for (const [rel, { at, window }] of edits) {
+    if (!visible.has(rel) || window !== null) continue;
+    const after = record.slice(at);
+    if (after.some((e) => e.kind === 'vault' && e.note === 'not a folder')) continue;
+    if (after.some((e) => e.note === 'injected' && (e.rel === rel || above(e.rel, rel)))) continue;
+    const told = after.some(
+      (e) => e.kind === 'event' && e.rel === rel && (e.note === 'create' || e.note === 'update'),
+    );
+    if (!told) out.push(`${rel}: changed at record ${at}, never reported`);
+  }
+  return out;
+}
+
+/**
+ * A listing as the watcher gets it: sorted by name, then shuffled by a generator of its own made
+ * from the seed and the call's number. So the order is the same on every disk (ext4 lists in hash
+ * order, APFS and NTFS by name), and the watcher's independence of the order is exercised too.
+ */
+function inSeedOrder(seed: number, call: number, listing: unknown): unknown {
+  if (!Array.isArray(listing)) return listing;
+  const nameOf = (x: unknown) => (typeof x === 'string' ? x : (x as { name: string }).name);
+  const out = [...listing].sort((a, b) =>
+    nameOf(a) < nameOf(b) ? -1 : nameOf(a) > nameOf(b) ? 1 : 0,
+  );
+  const g = rng(Math.imul(seed, 2_654_435_761) ^ Math.imul(call, 40_503));
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(g() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
+
 async function scenario(seed: number, polling: boolean): Promise<void> {
   const r = rng(seed);
   const pick = <T>(xs: readonly T[]): T => xs[Math.floor(r() * xs.length)] as T;
@@ -255,8 +316,10 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
     real: () => Promise<unknown>,
   ): Promise<unknown> => {
     const rel = relOf(p);
-    record.push({ kind: op, rel });
+    const entry: Entry = { kind: op, rel };
+    record.push(entry);
     calls += 1;
+    const n = calls;
     if (holdAt === calls) {
       holdAt = null;
       holding = true;
@@ -265,7 +328,10 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
     if (holding) await new Promise<void>((go) => waiting.push(go));
     const e = injected(op, rel);
     try {
-      if (e) throw e;
+      if (e) {
+        entry.note = 'injected';
+        throw e;
+      }
       inFlight += 1;
       const result = await real().finally(() => {
         inFlight -= 1;
@@ -274,7 +340,7 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
         const isDir = (result as { isDirectory(): boolean }).isDirectory();
         record.push({ kind: 'vault', rel, note: isDir ? 'a folder' : 'not a folder' });
       }
-      return result;
+      return op === 'readdir' ? inSeedOrder(seed, n, result) : result;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (rel === '' && (code === 'ENOENT' || code === 'ENOTDIR')) {
@@ -376,6 +442,23 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
   const fire = (rel: string, name: string | null, type: 'rename' | 'change') => {
     const h = handles.get(rel);
     if (h && !h.closed) h.listener(type, name);
+  };
+  /** The last change of content of each file a step changed (overwritten, appended to, or
+   *  replaced by a rename): where the record stood then, and the documented window, if any, that
+   *  lets its report wait for the caller's reconcile. Checked at the end (`unreported`). */
+  const edits = new Map<string, { at: number; window: string | null }>();
+  /** Called right after a step changed the content of `rel`, a file that was there before, and
+   *  before the step's events: `named` says whether they name it. */
+  const edited = (rel: string, named: boolean) => {
+    const h = handles.get(rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '');
+    let window: string | null = null;
+    // ADR 0009, "When a change waits for the timed reconcile": "an event the system dropped
+    // without an error". A watched folder learns of an edit only from an event naming it.
+    if (!polling && !named && h && !h.closed) window = 'its event was dropped';
+    // ADR 0009, failure model: while the vault folder is lost nothing is emitted, and the tick
+    // that finds it again reports WATCH_RESUMED ("what changed while it was gone was missed").
+    if (internals.rootLost) window = 'the vault folder is lost';
+    edits.set(rel, { at: record.length, window });
   };
   const parentOf = (d: string) => (d.includes('/') ? d.slice(0, d.lastIndexOf('/')) : '');
   const nameOf = (d: string) => d.slice(d.lastIndexOf('/') + 1);
@@ -552,6 +635,7 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
       }
       const folder = pick(dirs);
       const at = (name: string) => path.join(root, ...folder.split('/').filter(Boolean), name);
+      const relIn = (name: string) => (folder === '' ? name : `${folder}/${name}`);
       let step: string;
       if (rootIs !== 'here' && x < 0.55) {
         step = `vault folder back from ${rootIs}`;
@@ -559,14 +643,18 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
         fire('', pick(FILES), 'rename');
       } else if (rootIs === 'here' && x < 0.16) {
         const name = pick(FILES);
+        const had = await exists(at(name));
         await fs.writeFile(at(name), 'c'.repeat(1 + Math.floor(r() * 5)));
+        if (had) edited(relIn(name), true);
         step = `create ${folder}/${name}`;
         fire(folder, name, r() < 0.8 ? 'rename' : 'change');
       } else if (rootIs === 'here' && x < 0.28) {
         const name = pick(FILES);
         // Always to another size: an edit that keeps size and time is a documented limit.
-        if (await exists(at(name)))
+        if (await exists(at(name))) {
           await fs.appendFile(at(name), 'e'.repeat(1 + Math.floor(r() * 3)));
+          edited(relIn(name), true);
+        }
         step = `edit ${folder}/${name}`;
         fire(folder, name, r() < 0.7 ? 'change' : 'rename');
       } else if (rootIs === 'here' && x < 0.36) {
@@ -577,10 +665,14 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
       } else if (rootIs === 'here' && x < 0.42) {
         const from = pick(FILES);
         const to = pick(FILES);
-        if (await exists(at(from))) await fs.rename(at(from), at(to));
+        const replaces = from !== to && (await exists(at(to)));
+        const moved = await exists(at(from));
+        if (moved) await fs.rename(at(from), at(to));
         step = `rename ${folder}/${from} -> ${to}`;
+        const namesTo = r() < 0.5;
+        if (moved && replaces) edited(relIn(to), namesTo);
         fire(folder, from, 'rename');
-        if (r() < 0.5) fire(folder, to, 'rename');
+        if (namesTo) fire(folder, to, 'rename');
       } else if (rootIs === 'here' && x < 0.5) {
         const d = pick(POOL);
         let written: string | null = null;
@@ -588,7 +680,10 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
           await fs.mkdir(path.join(root, ...d.split('/')), { recursive: true });
           if (r() < 0.6) {
             written = pick(FILES);
-            await fs.writeFile(path.join(root, ...d.split('/'), written), 'm');
+            const file = path.join(root, ...d.split('/'), written);
+            const had = await exists(file);
+            await fs.writeFile(file, 'm');
+            if (had) edited(`${d}/${written}`, true);
           }
         }
         step = `mkdir ${d}${written ? ` with ${written}` : ''}`;
@@ -698,6 +793,7 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
     );
     const detail = `${where('end')}\n${log.join('\n')}\n-- the watcher's folders\n${state.join('\n')}`;
     expect([...present].sort(), detail).toEqual(await visibleFiles(root));
+    expect(unreported(record, edits, new Set(await visibleFiles(root))), detail).toEqual([]);
     const stats = w.stats();
     expect(stats.failed, detail).toBe(0);
     if (!polling) {
