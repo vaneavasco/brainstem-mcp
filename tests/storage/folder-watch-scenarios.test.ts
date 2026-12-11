@@ -116,8 +116,9 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-/** The test's own moves and removals of the vault folder, retried for a moment on EPERM/EBUSY (a
- *  virus scanner on Windows can hold a folder that was just renamed); never the watcher's. */
+/** The test's own moves and removals of the vault folder, and its move of a staged tree, retried
+ *  for a moment on EPERM/EBUSY (a virus scanner on Windows can hold a folder that was just
+ *  renamed); never the watcher's. */
 async function settled<T>(op: () => Promise<T>): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try {
@@ -424,7 +425,7 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
     await fs.writeFile(path.join(made, 's1', 'n0.md'), 's1');
     await fs.writeFile(path.join(made, 's2', 'n1.md'), 's2');
     await fs.writeFile(path.join(made, 'n2.md'), 't');
-    await fs.rename(made, target);
+    await settled(() => fs.rename(made, target));
     // A file of the parent goes in the same moment, so the parent's listing has a deletion to
     // make after it has added the tree.
     const gone = pick3(FILES);
