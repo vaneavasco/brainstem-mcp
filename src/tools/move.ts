@@ -40,6 +40,9 @@ export interface MovePlan {
   rewritesBySource: Map<string, SourceRewrites>;
   /** Sources known at plan time not to be rewritten (see `replanInLock`), already worded. */
   failed: { path: string; error: string }[];
+  /** Paths the first plan moved that the index no longer held under the lock (see
+   *  `leftTheIndex`, which reports those the rename really carried). */
+  leftIndex: MovedPath[];
   canvasPaths: string[];
   lockPaths: string[];
   movedNewPathByOld: Map<string, string>;
@@ -146,6 +149,7 @@ export async function planMove(
     moved,
     rewritesBySource: new Map(),
     failed: [],
+    leftIndex: [],
     canvasPaths,
     lockPaths,
     movedNewPathByOld: new Map(moved.map((m) => [m.oldPath, m.newPath])),
@@ -229,20 +233,13 @@ export function replanInLock(tc: ToolContext, first: MovePlan, under: Under): Mo
   }
 
   const failed: { path: string; error: string }[] = [];
-  // A path the first plan moved that the index no longer holds (a watcher event during another
-  // program's save can drop it for a moment): the rename still carries it, but nothing here
-  // knows what links to it.
+  // A path the first plan moved that the index no longer holds: a watcher event during another
+  // program's save can drop it for a moment, or another tool call deleted or moved it while this
+  // one waited. Whether the rename carried it is known only after the rename (`leftTheIndex`).
+  const leftIndex: MovedPath[] = [];
   if (first.updateLinks ?? first.moved.length > 0) {
     const stillMoved = new Set(moved.map((m) => m.oldPath));
-    for (const m of first.moved) {
-      if (stillMoved.has(m.oldPath)) continue;
-      failed.push({
-        path: m.newPath,
-        error:
-          'left the index while the move ran (another program was changing it); it was moved, ' +
-          'but links to it were not updated: find and fix them by hand',
-      });
-    }
+    for (const m of first.moved) if (!stillMoved.has(m.oldPath)) leftIndex.push(m);
   }
   for (const [source, newPaths] of refused) {
     const planned = rewritesBySource.get(source);
@@ -270,9 +267,42 @@ export function replanInLock(tc: ToolContext, first: MovePlan, under: Under): Mo
     moved,
     rewritesBySource,
     failed,
+    leftIndex,
     movedNewPathByOld,
     movedLower: new Map(moved.map((m) => [m.oldPath.toLowerCase(), m.newPath])),
   };
+}
+
+/**
+ * After the rename: the `failed` entries for paths the first plan moved and the plan under the
+ * lock no longer saw, for each one that is at its new path now (the rename carried it, but
+ * nothing knew what links to it). One that is not there (deleted or moved away by another call
+ * while the move waited) is not reported: there is nothing to fix links to.
+ */
+export async function leftTheIndex(
+  tc: ToolContext,
+  plan: MovePlan,
+): Promise<{ path: string; error: string }[]> {
+  const { adapter } = tc.runtime;
+  const entries: { path: string; error: string }[] = [];
+  for (const m of plan.leftIndex) {
+    let there: boolean;
+    try {
+      there = adapter.exists
+        ? await adapter.exists(m.newPath)
+        : (await adapter.hashOf(m.newPath)) !== null;
+    } catch {
+      there = true; // cannot tell: say so rather than stay silent
+    }
+    if (!there) continue;
+    entries.push({
+      path: m.newPath,
+      error:
+        'left the index while the move ran (another program or another tool call was changing ' +
+        'it); it was moved, but links to it were not updated: find and fix them by hand',
+    });
+  }
+  return entries;
 }
 
 /**

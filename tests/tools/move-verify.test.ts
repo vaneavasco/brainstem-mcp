@@ -5,6 +5,7 @@ import { InMemoryTransport, type McpRequestContext } from '@modelcontextprotocol
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Logger } from '../../src/logger.ts';
 import { createVaultServer } from '../../src/mcp/factory.ts';
+import { VaultError } from '../../src/storage/types.ts';
 import { applyLinkRewrites, planMove, replanInLock } from '../../src/tools/move.ts';
 import type { ToolContext } from '../../src/tools/register.ts';
 import { FrontmatterIndex, type IndexEntry } from '../../src/vault/frontmatter-index.ts';
@@ -227,6 +228,61 @@ describe('the server logs a stale backlink as a warning', () => {
   });
 });
 
+describe('vault_move: a read that fails after the rename does not fail the move', () => {
+  /** Makes the adapter's next `read` of `p` fail once, as a file another program holds open. */
+  function failReadOnce(p: string): void {
+    const adapter = h.runtime.adapter;
+    const original = adapter.read.bind(adapter);
+    let done = false;
+    adapter.read = (async (...args: Parameters<typeof original>) => {
+      if (!done && args[0] === p) {
+        done = true;
+        throw new VaultError('IO', `Could not read ${p}.`);
+      }
+      return original(...args);
+    }) as typeof original;
+  }
+
+  it('a folder move whose lost note cannot be read at its new path still rewrites the links', async () => {
+    await h.call('vault_write', { path: 'f/n.md', content: 'N\n' });
+    await h.call('vault_write', { path: 'a.md', content: 'see [[f/n]] and [[x]]\n' });
+    await h.call('vault_write', { path: 'x.md', content: 'X [[f/n]]\n' });
+    // The index loses f/n.md during the rename (as a refresh that read after it), and the read
+    // that would put it back at g/n.md fails.
+    afterAdapterMove(async () => {
+      h.runtime.index.remove('f/n.md');
+      failReadOnce('g/n.md');
+    });
+    const mv = await h.call('vault_move', { from: 'f', to: 'g' });
+    expect(mv.isError, text(mv)).toBeFalsy();
+    const body = mv.structuredContent as MoveResult;
+    expect(body.failed).toEqual([]);
+    expect(await read('a.md')).toBe('see [[g/n]] and [[x]]\n');
+    expect(await read('x.md')).toBe('X [[g/n]]\n');
+  });
+
+  it('a single-file move whose new path cannot be read or hashed still rewrites the links', async () => {
+    await h.call('vault_write', { path: 'b.md', content: 'B\n' });
+    await h.call('vault_write', { path: 'a.md', content: 'see [[b]]\n' });
+    afterAdapterMove(async () => {
+      failReadOnce('notes/b2.md');
+      const adapter = h.runtime.adapter;
+      const hashOf = adapter.hashOf.bind(adapter);
+      adapter.hashOf = (async (p: string) => {
+        if (p === 'notes/b2.md') throw Object.assign(new Error('held'), { code: 'EBUSY' });
+        return hashOf(p);
+      }) as typeof hashOf;
+    });
+    const mv = await h.call('vault_move', { from: 'b.md', to: 'notes/b2.md' });
+    expect(mv.isError, text(mv)).toBeFalsy();
+    const body = mv.structuredContent as MoveResult & { hash: string | null };
+    expect(body.failed).toEqual([]);
+    expect(body.hash).toBeNull();
+    expect(body.linksUpdated).toEqual([{ path: 'a.md', count: 1 }]);
+    expect(await read('a.md')).toBe('see [[b2]]\n');
+  });
+});
+
 describe('vault_move: what the index held when the move planned', () => {
   it('a moved note that left the index between the two plans is moved and reported', async () => {
     await h.call('vault_write', { path: 'b.md', content: 'B\n' });
@@ -246,6 +302,22 @@ describe('vault_move: what the index held when the move planned', () => {
       { path: 'notes/b2.md', error: expect.stringContaining('links to it were not updated') },
     ]);
     expect(text(mv)).toContain('1 note(s) NOT updated: notes/b2.md');
+  });
+
+  it('a note of the folder deleted by another call while the move waited is not reported', async () => {
+    await h.call('vault_write', { path: 'f/n.md', content: 'N\n' });
+    await h.call('vault_write', { path: 'f/m.md', content: 'M\n' });
+    await h.call('vault_write', { path: 'a.md', content: 'see [[f/n]] and [[f/m]]\n' });
+    void onMoveLock('f', async () => {
+      const del = await h.call('vault_delete', { path: 'f/n.md', confirm: true });
+      expect(del.isError, text(del)).toBeFalsy();
+    });
+    const mv = await h.call('vault_move', { from: 'f', to: 'g' });
+    expect(mv.isError, text(mv)).toBeFalsy();
+    const body = mv.structuredContent as MoveResult;
+    expect(body.failed).toEqual([]);
+    expect(text(mv)).not.toContain('g/n.md');
+    expect(await read('a.md')).toBe('see [[f/n]] and [[g/m]]\n');
   });
 
   it('a move rewrites links when the index was filled from the machine-local cache', async () => {

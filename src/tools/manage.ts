@@ -10,7 +10,7 @@ import { isMarkdownPath, normalizeVaultPath, parentDir } from '../storage/path-p
 import { fitWithinBudget, roomBeside } from '../vault/budget.ts';
 import { MOVE_OR_DELETE, READ_ONLY } from './annotations.ts';
 import { ExpectedHashArg } from './args.ts';
-import { applyLinkRewrites, planMove, replanInLock } from './move.ts';
+import { applyLinkRewrites, leftTheIndex, planMove, replanInLock } from './move.ts';
 import { locked, type ToolContext, touch } from './register.ts';
 import { GUIDE_POINTER, guarded, okJson } from './results.ts';
 
@@ -234,7 +234,18 @@ export function registerManageTools(server: McpServer, tc: ToolContext): void {
             if (m.kind === 'note') index.rename(m.oldPath, m.newPath);
             else index.renameAsset(m.oldPath, m.newPath);
           }
-          if (plan.singleFile) await touch(tc, dst);
+          // From here on the move has happened: a READ that fails (a file another program holds
+          // open, no permission) must not turn it into a failed call. Such a note is read by the
+          // watcher or the reconcile later; nothing about its links went wrong.
+          let unread = 0;
+          const readQuietly = async (read: () => Promise<void>): Promise<void> => {
+            try {
+              await read();
+            } catch {
+              unread += 1;
+            }
+          };
+          if (plan.singleFile) await readQuietly(() => touch(tc, dst));
           // A watcher refresh of an old path that began before the rename and read after it
           // found nothing and removed the entry, so the rename above had nothing to carry: read
           // every moved note the index does not hold at its new path, before the rewrites (whose
@@ -242,14 +253,25 @@ export function registerManageTools(server: McpServer, tc: ToolContext): void {
           // the text its offsets index, and applyLinkRewrites splices only that text.
           for (const m of plan.moved) {
             if (m.kind === 'note' && index.get(m.newPath) === undefined) {
-              await index.refreshPath(adapter, m.newPath);
+              await readQuietly(() => index.refreshPath(adapter, m.newPath));
             }
           }
+          if (unread > 0) {
+            tc.warn(
+              `vault_move: ${unread} moved note(s) could not be read after the rename; the ` +
+                'index reads them at the next watcher event or reconcile',
+            );
+          }
 
-          const { linksUpdated, failed } = await applyLinkRewrites(tc, plan);
+          const left = await leftTheIndex(tc, plan);
+          const { linksUpdated, failed } = await applyLinkRewrites(tc, {
+            ...plan,
+            failed: [...left, ...plan.failed],
+          });
 
-          // null for a moved folder; a real hash for a moved file.
-          const hash = await adapter.hashOf(dst);
+          // null for a moved folder (or a moved file that cannot be read this instant); a real
+          // hash for a moved file.
+          const hash = await adapter.hashOf(dst).catch(() => null);
           // Some clients show the model only this text: a note left as it was must be named here,
           // not only in `failed`.
           const shown = failed.slice(0, 5).map((f) => f.path);
