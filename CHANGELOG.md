@@ -58,10 +58,39 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 - A write no longer rebuilds the whole link graph: it updates only the notes that changed and the
   links that depend on them (on a 40,000-note vault a write used to cost a full rebuild, and moving
   a folder one per note). Backlinks, unresolved and ambiguous links come back in a stable order:
-  by source path, then position in the note.
+  by source path, then position in the note. The graph costs more memory than before: about 6.7 KB
+  of heap per note with the graph on the 40,000-note scale run (5.8 KB in 0.9.0). It keeps at most
+  one previous version of a note changed since its last query, and releases its tables when more
+  than 2,000 notes changed in between (a sync client rewriting the vault while the server is idle).
+- `vault_move` no longer rebuilds the whole link graph before rewriting links (about 0.9 s on a
+  40,000-note vault, under the write lock): it plans from the graph as kept up to date, which a
+  test holds equal to a full rebuild. Planning a move of a note that 40,000 notes link to takes
+  about 0.15 s.
 
 ### Fixed
 
+- **`vault_move` could damage a note that was being written at the same moment** (every earlier
+  version): it planned its link rewrites before taking the write lock and then replaced text at
+  the planned positions in whatever the note held by then, so a note written in between (by
+  another tool call or another program) could lose text while the move reported success. A move
+  now plans again under its lock, rewrites a note only if it still holds exactly the text the
+  plan was made from, and otherwise leaves it as it is and lists it in `failed` with what to do.
+- **`vault_move` could damage a note in which one link sits inside another** (every earlier
+  version): a Markdown link written inside a wikilink's alias, both pointing at the moved note,
+  was rewritten twice over. Such a note is now left as it is and listed in `failed`.
+- `vault_move`'s text now names the notes it did not update (up to five, then a count) and points
+  at `failed`; some clients show the model only that text.
+- `vault_move` no longer rewrites a link that the link index attributes to the moved note but
+  that does not resolve to it: such a note is left as it is and listed in `failed`. A moved note
+  that another program's save or another tool call had taken out of the index while the move
+  ran, and that the move did carry to its new path, is also listed, instead of its links being
+  skipped in silence.
+- After a folder move, a moved note that a refresh still in flight had taken out of the index is
+  read again at once, instead of being missing until the watcher's next event (links to it were
+  written with the full path meanwhile).
+- `vault_append` with a heading and the canvas tools (add a node or an edge, update a node,
+  remove) no longer overwrite an edit another program made to the file in the moment between
+  reading it and writing it back: they answer `CONFLICT`, even when no `expectedHash` was given.
 - A note changed while the server was starting, after the index was filled and before the
   watcher was ready, could stay stale until the first timed check five minutes later: the server
   now checks the index once more as soon as the watcher has finished its first scan.

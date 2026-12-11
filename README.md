@@ -240,7 +240,7 @@ Every read (`vault_read`, `vault_batch_read`, `vault_daily_note_read`, `vault_ou
 
 ### Renames keep links working
 
-`vault_move` rewrites every wikilink, Markdown link and canvas file node elsewhere in the vault that points at the moved note or folder, mirroring Obsidian's "Automatically update internal links". Links whose target is ambiguous are reported, never guessed; pass `updateLinks: false` to restore a plain move with no rewriting.
+`vault_move` rewrites every wikilink, Markdown link and canvas file node elsewhere in the vault that points at the moved note or folder, mirroring Obsidian's "Automatically update internal links". Links whose target is ambiguous are reported, never guessed; pass `updateLinks: false` to restore a plain move with no rewriting. A note that changed while the move ran, or in which two links to the moved note overlap, is left exactly as it was and listed in `failed` (the tool's text names it), never half-rewritten.
 
 ### Query your notes
 
