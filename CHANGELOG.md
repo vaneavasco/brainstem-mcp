@@ -45,6 +45,14 @@ All notable changes to brainstem-mcp are recorded here. The format follows
   set, polling is a timed scan of the folders (`0` now means off, as a blank value does; before,
   `0` was refused at start). One scan of 40,000 notes takes about a quarter of a second on a
   local disk.
+  - On Windows the watcher holds one watch, on the vault folder, for the whole vault. Windows
+    refuses to rename a folder while a watch is open on a folder below it, so with a watch on
+    every folder a folder that holds sub-folders could not be moved or renamed while the server
+    ran: `vault_move` answered `IO`, and Obsidian's or Explorer's own rename was refused. 0.9.0
+    held a watch on every folder too (through chokidar), so it very likely had this as well;
+    that was not checked by running it. One watch has one event buffer for the whole vault: a
+    burst of changes overflows it sooner than a buffer per folder did, and then every folder is
+    listed again and the index reconciles. Linux and macOS keep one watch per folder.
   - A vault folder whose path is gone for a moment (renamed away and back; a drive that takes its
     path with it when it is disconnected, as on macOS and Windows) no longer empties the index:
     the watcher keeps what it knows, reports the error once, and picks the folder up again (with
@@ -86,8 +94,12 @@ All notable changes to brainstem-mcp are recorded here. The format follows
   than 2,000 notes changed in between (a sync client rewriting the vault while the server is idle).
 - `vault_move` no longer rebuilds the whole link graph before rewriting links (about 0.9 s on a
   40,000-note vault, under the write lock): it plans from the graph as kept up to date, which a
-  test holds equal to a full rebuild. Planning a move of a note that 40,000 notes link to takes
-  about 0.15 s.
+  test holds equal to a full rebuild. At each of its two plans (before the write lock, and again
+  under it) it makes one pass over the index's own links and checks that the graph listed every
+  link to what is moved; a link the graph had missed makes it rebuild the graph and plan again,
+  so the link is rewritten, and a note that then still cannot be rewritten safely is listed in
+  `failed`. On a 40,000-note vault the two plans of an ordinary move take about 0.1 s together;
+  for a note that 40,000 notes link to, about 0.45 s, of which 0.25 s under the write lock.
 
 ### Fixed
 
@@ -110,6 +122,14 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 - After a folder move, a moved note that a refresh still in flight had taken out of the index is
   read again at once, instead of being missing until the watcher's next event (links to it were
   written with the full path meanwhile).
+- `vault_move` of a note to a name that is not Markdown, or of an attachment to a `.md` name,
+  left the index as it was before the move in kind (a note entry under a name that is no note,
+  or a new note that search and the link graph did not hold) until a restart; the index now
+  holds what a fresh build holds. 0.9.0 had this too.
+- A link that `vault_move` rewrites is written with its path when its bare name would lead to
+  another note; before, it was written bare whenever the bare name led anywhere, which could
+  point it at a note of the same name elsewhere when the moved note was out of the index at
+  that moment.
 - `vault_append` with a heading and the canvas tools (add a node or an edge, update a node,
   remove) no longer overwrite an edit another program made to the file in the moment between
   reading it and writing it back: they answer `CONFLICT`, even when no `expectedHash` was given.
@@ -160,7 +180,10 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 - The token store could lose a write when a request read it between two writes (every earlier
   release), which could drop a revocation or a freshly issued token. Fixed: every read and write
   now runs through one queue, and every grant (code exchange, refresh rotation, consent approval)
-  is a single step, so two requests at once cannot undo each other.
+  is a single step, so two requests at once cannot undo each other. The price: the check of a
+  bearer token waits for the writes queued before it, so a write that hangs (a vault on a network
+  share that stopped answering) holds every `/mcp` request until it ends; `SECURITY.md` lists
+  this with the store's other limits.
 
 ## [0.9.0] — 2026-12-10
 

@@ -81,8 +81,8 @@ Limits:
   same queue as the store's writes, so it waits for the writes queued before it, and it first
   looks at the state file's stamp (`fs.stat`). A write or a stat that hangs (a vault on a
   network share that stopped answering, a scanner holding the file) holds every `/mcp` request
-  until it ends. Before 0.10.0 a check was answered from memory, which let a
-  read put an older document over a newer one.
+  until it ends. Before 0.10.0 a check was answered from memory, which let a read put an older
+  document over a newer one.
 - Whoever holds an access token can end that client's session (presented as `refresh_token`, or at
   `/oauth/revoke`).
 - A first presentation of a code with a wrong verifier spends the code; the client asks again.
