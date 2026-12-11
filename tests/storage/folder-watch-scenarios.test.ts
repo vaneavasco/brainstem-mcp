@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { DirWatchHandle, WatchDir } from '../../src/storage/folder-watch.ts';
-import { FolderWatcher } from '../../src/storage/folder-watch.ts';
+import { FolderWatcher, WATCH_RESUMED_CODE } from '../../src/storage/folder-watch.ts';
 import { testView } from '../../src/storage/folder-watch-testing.ts';
 import { invariantViolations, type WatchCounts } from './folder-watch-invariants.ts';
 
@@ -176,7 +176,7 @@ async function visibleFiles(root: string): Promise<string[]> {
  *  itself showed when it ended (`a folder` only from an `lstat`; `not a folder`: gone, a file
  *  or a link). */
 interface Entry {
-  kind: 'readdir' | 'lstat' | 'watchDir' | 'event' | 'vault';
+  kind: 'readdir' | 'lstat' | 'watchDir' | 'event' | 'vault' | 'report';
   rel: string;
   note?: string;
 }
@@ -234,7 +234,11 @@ function inoOf(abs: string): bigint | null {
  * - a listing or `lstat` of the file's own folder, or of the file itself, failed (injected):
  *   "events named while its listings failed are lost" (a flush batch in which such a listing is
  *   confirmed again reports WATCH_RESUMED), and an entry whose `lstat` fails keeps its state.
+ * The window found at the edit when its folder's listing is unconfirmed holds only if a
+ * WATCH_RESUMED follows the edit.
  */
+const UNCONFIRMED = 'its listing is unconfirmed';
+
 function unreported(
   record: readonly Entry[],
   edits: ReadonlyMap<string, { at: number; window: string | null }>,
@@ -243,8 +247,13 @@ function unreported(
   const out: string[] = [];
   const dirOf = (rel: string) => (rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '');
   for (const [rel, { at, window }] of edits) {
-    if (!visible.has(rel) || window !== null) continue;
+    if (!visible.has(rel)) continue;
     const after = record.slice(at);
+    // An unconfirmed listing is a window only when the report that covers it follows the edit:
+    // its WATCH_RESUMED (a failure still open at the end would count in `failed`, which the end
+    // already requires to be 0). The watcher's own state alone does not exempt an edit.
+    const resumed = after.some((e) => e.kind === 'report' && e.note === WATCH_RESUMED_CODE);
+    if (window !== null && (window !== UNCONFIRMED || resumed)) continue;
     if (after.some((e) => e.kind === 'vault' && e.note === 'not a folder')) continue;
     if (after.some((e) => e.note === 'injected' && (e.rel === rel || e.rel === dirOf(rel))))
       continue;
@@ -397,7 +406,11 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
       if (e.type === 'delete') present.delete(e.path);
       else present.add(e.path);
     },
-    onError: (e) => log.push(`error ${(e as NodeJS.ErrnoException).code ?? (e as Error).message}`),
+    onError: (e) => {
+      const said = (e as NodeJS.ErrnoException).code ?? (e as Error).message;
+      log.push(`error ${said}`);
+      record.push({ kind: 'report', rel: '', note: said });
+    },
   });
   const internals = testView(w);
   // Decisions about stepping into a running job come from a second stream, so the steps the
@@ -484,7 +497,9 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
     // happens in it until a listing is confirmed again, and that listing reports WATCH_RESUMED
     // ("events named while its listings failed are lost"; with no watch, no stamps were taken).
     const listing = internals.folders.get(dir)?.listing;
-    if (listing === 'stale' || listing === 'unlistedFailed') window = 'its listing is unconfirmed';
+    if (window === null && (listing === 'stale' || listing === 'unlistedFailed')) {
+      window = UNCONFIRMED;
+    }
     edits.set(rel, { at: record.length, window });
   };
   /** Appends to a file of `dir` (chosen by `r4`) and records the edit; null when `dir` holds no
