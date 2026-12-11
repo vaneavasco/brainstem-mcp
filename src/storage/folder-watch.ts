@@ -10,8 +10,9 @@
  * - folder-watch-root.ts: the vault folder's rule (lost, found again, replaced, the vault path
  *   check);
  * - folder-watch-confirm.ts: what a folder turned out to be after a read;
- * - folder-watch-watches.ts: OS watches and their breaks; folder-watch-listing.ts: listings and
- *   bringing a folder in line; folder-watch-flush.ts: events and their flush;
+ * - folder-watch-watches.ts: OS watches and their breaks; folder-watch-shared.ts: on Windows,
+ *   the one recursive OS watch every folder's watch is a registration of; folder-watch-listing.ts:
+ *   listings and bringing a folder in line; folder-watch-flush.ts: events and their flush;
  * - folder-watch-retry.ts: the retry tick and the vault path check's timer (events), the polling
  *   pass;
  * - folder-watch-testing.ts: the tests' read-only view (imported by this file only).
@@ -23,10 +24,11 @@ import { Listing } from './folder-watch-listing.ts';
 import { Gate, Identity, Reads } from './folder-watch-look.ts';
 import { Poll, Retry } from './folder-watch-retry.ts';
 import { type RetryArm, VaultRoot, WATCH_FIRST_RETRY_MS } from './folder-watch-root.ts';
+import { osWatchDir } from './folder-watch-shared.ts';
 import { countsAsFailed, type Folder } from './folder-watch-state.ts';
 import { register, type WatcherTestView } from './folder-watch-testing.ts';
 import { Tree } from './folder-watch-tree.ts';
-import { defaultWatchDir, type WatchDir, Watches } from './folder-watch-watches.ts';
+import { type WatchDir, Watches } from './folder-watch-watches.ts';
 import type { ChangeEvent, WatchStats } from './types.ts';
 
 export { WATCH_RESUMED_CODE } from './folder-watch-core.ts';
@@ -56,7 +58,9 @@ export interface FolderWatcherOptions {
   /** Receives every error the watcher meets. A throwing `onError` is swallowed: there is nowhere
    *  left to report it. */
   onError?: (error: unknown) => void;
-  /** Test seam. Default: fs.watch(absDir, { persistent: false, recursive: false }, listener). */
+  /** Test seam. Default (`osWatchDir`): on Windows a registration of one recursive OS watch on
+   *  the vault folder (folder-watch-shared.ts); elsewhere
+   *  fs.watch(absDir, { persistent: false, recursive: false }, listener). */
   watchDir?: WatchDir;
   /** Default WATCH_COALESCE_MS. */
   coalesceMs?: number;
@@ -71,7 +75,9 @@ export interface FolderWatcherOptions {
 }
 
 /**
- * Watches a vault with one non-recursive OS watch per folder (or a timed scan in polling mode).
+ * Watches a vault with one non-recursive OS watch per folder (or a timed scan in polling mode); on
+ * Windows each folder's watch is a registration of one recursive OS watch on the vault folder
+ * (folder-watch-shared.ts), so the watcher holds no handle below the vault folder.
  * It only ever lists folders and `lstat`s entries and never opens a file. It never walks into an
  * entry that is a link, and it confirms a folder with `lstat` after reading it and before using
  * what it read there (`Confirm.confirm`, which also says what that does not cover). New names enter
@@ -237,7 +243,7 @@ export class FolderWatcher {
     });
     const watches = new Watches({
       events,
-      watchDir: options.watchDir ?? defaultWatchDir,
+      watchDir: options.watchDir ?? osWatchDir(options.root),
       chain: core,
       outlet: core,
       gate,

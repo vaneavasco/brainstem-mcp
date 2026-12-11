@@ -67,7 +67,8 @@ const PingOutput = z.looseObject({
     /** Notes the background build could not read (no permission, a lock held by another program, not UTF-8). They are in
      *  neither `indexed` nor `notes`; the reconcile pass picks up the ones that become readable. */
     unreadable: z.number().optional(),
-    /** The vault watcher while one runs: `events` (one OS watch per folder) or `polling`;
+    /** The vault watcher while one runs: `events` (an OS watch per folder; on Windows they
+     *  share one recursive OS watch on the vault folder) or `polling`;
      *  `failed` counts folders without a live OS watch (events mode) or whose last listing failed
      *  or could not be confirmed (either mode, until a later one succeeds); the reconcile covers
      *  them. `failed` equal to `folders` means the vault folder itself is unreachable; the count
