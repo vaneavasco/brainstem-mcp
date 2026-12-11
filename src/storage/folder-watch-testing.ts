@@ -36,6 +36,8 @@ export interface WatcherTestView {
   readonly flushArmed: boolean;
   readonly flushing: boolean;
   readonly retryArmed: boolean;
+  /** The delay the retry timer was armed with; null when it is not armed. */
+  readonly retryDelay: number | null;
   readonly pollArmed: boolean;
   readonly folders: ReadonlyMap<string, FolderView>;
   /** Does now what the retry timer does when it fires (clearing it, if armed): one tick, queued

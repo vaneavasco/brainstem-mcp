@@ -46,6 +46,8 @@ export interface RetryDeps {
 export class Retry implements RetryArm {
   readonly #deps: RetryDeps;
   #timer: NodeJS.Timeout | null = null;
+  #delay = 0;
+  #dueAt = 0;
 
   constructor(deps: RetryDeps) {
     this.#deps = deps;
@@ -55,10 +57,21 @@ export class Retry implements RetryArm {
     return this.#timer !== null;
   }
 
+  /** The delay the timer was armed with; null when it is not armed. */
+  get delay(): number | null {
+    return this.#timer ? this.#delay : null;
+  }
+
   arm(): void {
-    if (this.#deps.chain.closed || this.#timer) return;
-    this.#timer = setTimeout(() => this.fire(), this.#deps.retryMs);
-    this.#timer.unref();
+    if (this.#timer) return;
+    this.#set(this.#deps.retryMs);
+  }
+
+  soon(ms: number): void {
+    const delay = Math.min(ms, this.#deps.retryMs);
+    if (this.#timer && this.#dueAt <= Date.now() + delay) return;
+    this.stop();
+    this.#set(delay);
   }
 
   tickNow(): void {
@@ -75,6 +88,14 @@ export class Retry implements RetryArm {
   stop(): void {
     if (this.#timer) clearTimeout(this.#timer);
     this.#timer = null;
+  }
+
+  #set(delay: number): void {
+    if (this.#deps.chain.closed) return;
+    this.#delay = delay;
+    this.#dueAt = Date.now() + delay;
+    this.#timer = setTimeout(() => this.fire(), delay);
+    this.#timer.unref();
   }
 
   /**

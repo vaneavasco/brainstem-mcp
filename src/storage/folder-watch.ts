@@ -20,7 +20,7 @@ import { Flush } from './folder-watch-flush.ts';
 import { Listing } from './folder-watch-listing.ts';
 import { Gate, Identity, Reads } from './folder-watch-look.ts';
 import { Poll, Retry } from './folder-watch-retry.ts';
-import { type RetryArm, VaultRoot } from './folder-watch-root.ts';
+import { type RetryArm, VaultRoot, WATCH_FIRST_RETRY_MS } from './folder-watch-root.ts';
 import { countsAsFailed, type Folder } from './folder-watch-state.ts';
 import { register } from './folder-watch-testing.ts';
 import { Tree } from './folder-watch-tree.ts';
@@ -29,6 +29,7 @@ import type { ChangeEvent, WatchStats } from './types.ts';
 
 export { WATCH_RESUMED_CODE } from './folder-watch-core.ts';
 export { isWatchIgnoredPath } from './folder-watch-helpers.ts';
+export { WATCH_FIRST_RETRY_MS } from './folder-watch-root.ts';
 export type { DirWatchHandle } from './folder-watch-state.ts';
 export type { WatchDir } from './folder-watch-watches.ts';
 
@@ -58,6 +59,9 @@ export interface FolderWatcherOptions {
   coalesceMs?: number;
   /** Events mode: delay of the retry timer. Default WATCH_RETRY_MS; a test seam. */
   retryMs?: number;
+  /** Events mode: delay of the first retry after the vault folder is found lost (never more than
+   *  `retryMs`). Default WATCH_FIRST_RETRY_MS; a test seam. */
+  firstRetryMs?: number;
   /** Events mode: default WATCH_SETTLE_TICKS; a test seam. */
   settleTicks?: number;
 }
@@ -77,8 +81,9 @@ const defaultWatchDir: WatchDir = (absDir, listener) =>
  * vault folder lost, and nothing below it is read until a call shows a directory there again
  * (`VaultRoot`, folder-watch-root.ts; a polling pass starts with an `lstat` of it, a retry tick
  * while it is lost with `VaultRoot.lookAgain`). One answer of gone is enough, even for an instant:
- * the vault folder is lost until the next retry (events mode: up to `retryMs`, 30 s; polling: the
- * next pass), with one report and one resume. Another error (EACCES, EIO) does not lose it.
+ * the vault folder is lost until the next retry (events mode: the first one after
+ * `firstRetryMs`, 1 s, the ones after it every `retryMs`, 30 s; polling: the next pass), with one
+ * report and one resume. Another error (EACCES, EIO) does not lose it.
  * A flush lists the folder, except when
  * all of its events since the last flush were of the `change` type and named known entries: those
  * names are `lstat`ed instead (folder-watch-flush.ts). A `rename` event is always answered by a listing.
@@ -136,9 +141,10 @@ const defaultWatchDir: WatchDir = (absDir, listener) =>
  * | `lstat` fails (not gone)  | left as it was; cleared when it is found, deleted or unlisted |
  * | brought in line: a pass   | reported once (`reported.pass`), cleared when a pass or tick  |
  * | or tick throws            | gets through                                                  |
- * | retried by                | the retry timer (`retryMs`) and its own next event; polling:  |
- * |                           | the next pass (a pass stops at a lost root, and starts with   |
- * |                           | one `lstat` of the vault path)                                |
+ * | retried by                | the retry timer (`retryMs`; a lost vault folder's first look  |
+ * |                           | after `firstRetryMs`) and its own next event; polling: the    |
+ * |                           | next pass (a pass stops at a lost root, and starts with one   |
+ * |                           | `lstat` of the vault path)                                    |
  *
  * What the watcher neither reports nor answers with an error waits for the caller's timed
  * reconcile; ADR 0009 lists those cases in one place ("When a change waits for the timed
@@ -190,12 +196,17 @@ export class FolderWatcher {
       blocks: (folder, scope) => root?.blocks(folder, scope) ?? false,
     });
     const reads = new Reads(events, () => core.closed, POLL_STAT_CONCURRENCY);
-    const later: RetryArm = { arm: () => retry?.arm(), tickNow: () => retry?.tickNow() };
+    const later: RetryArm = {
+      arm: () => retry?.arm(),
+      soon: (ms) => retry?.soon(ms),
+      tickNow: () => retry?.tickNow(),
+    };
     const enqueue = (folder: Folder, name: string | null, eventType: string) =>
       flush?.enqueue(folder, name, eventType);
     const vault = new VaultRoot({
       path: options.root,
       events,
+      firstRetryMs: options.firstRetryMs ?? WATCH_FIRST_RETRY_MS,
       chain: core,
       outlet: core,
       tree,
@@ -315,6 +326,9 @@ export class FolderWatcher {
       },
       get retryArmed() {
         return retry?.armed ?? false;
+      },
+      get retryDelay() {
+        return retry?.delay ?? null;
       },
       get pollArmed() {
         return poll?.armed ?? false;

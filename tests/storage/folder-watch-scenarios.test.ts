@@ -318,6 +318,7 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
     watchDir,
     pollMs: polling ? BY_HAND : null,
     retryMs: BY_HAND,
+    firstRetryMs: BY_HAND,
     coalesceMs: 1,
     settleTicks: 3,
     onChange: (e) => {

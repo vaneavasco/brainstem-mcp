@@ -108,6 +108,9 @@ function start(extra: Partial<FolderWatcherOptions> = {}, failFor: string[] = []
     onError: (e) => errors.push(e),
     watchDir,
     coalesceMs: 10,
+    // A test that sets the retry period gets its first retry after a lost vault folder at that
+    // period too, unless it sets that delay itself.
+    ...(extra.retryMs === undefined ? {} : { firstRetryMs: extra.retryMs }),
     ...extra,
   });
   watchers.push(watcher);
@@ -1333,6 +1336,77 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
       f.fire('notes', 'c.md');
       await f.watcher.whenIdle();
       expect(f.events).toEqual([{ type: 'create', path: 'notes/c.md' }]);
+    } finally {
+      await moveBack();
+    }
+  });
+
+  it('a vault folder lost and back at once is resumed by the first retry, long before the period', async () => {
+    await write('a.md');
+    const f = start({ retryMs: BY_HAND, firstRetryMs: 30 });
+    await f.watcher.ready;
+    const moveBack = await moveRootAway();
+    try {
+      f.fire('', 'a.md');
+      await f.watcher.whenIdle();
+      expect(codes(f)).toEqual(['ENOENT']);
+      expect(testView(f.watcher).retryDelay).toBe(30);
+      await moveBack();
+      // The period is an hour: only the first retry can find it.
+      await waitFor(() => f.errors.some(isResumed));
+      await f.watcher.whenIdle();
+      expect(codes(f)).toEqual(['ENOENT', WATCH_RESUMED_CODE]);
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 1, failed: 0 });
+      expect(retryArmed(f.watcher)).toBe(false);
+    } finally {
+      await moveBack();
+    }
+  });
+
+  it('a vault folder still lost at the first retry is looked for at the usual period after it, reported once', async () => {
+    await write('a.md');
+    const f = start({ retryMs: BY_HAND, firstRetryMs: 30 });
+    await f.watcher.ready;
+    const moveBack = await moveRootAway();
+    let looks = 0;
+    const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(fs, 'lstat').mockImplementation(((p: unknown, ...rest: unknown[]) => {
+      if (path.resolve(String(p)) === root) looks += 1;
+      return real(p, ...rest);
+    }) as never);
+    try {
+      f.fire('', 'a.md');
+      await f.watcher.whenIdle();
+      expect(codes(f)).toEqual(['ENOENT']);
+      const before = looks;
+      await waitFor(() => looks > before); // the first retry looked
+      await f.watcher.whenIdle();
+      expect(testView(f.watcher).retryDelay).toBe(BY_HAND);
+      await tick(f.watcher); // the next look, at the period: still gone
+      expect(testView(f.watcher).retryDelay).toBe(BY_HAND);
+      expect(codes(f)).toEqual(['ENOENT']);
+      await moveBack();
+      await tick(f.watcher);
+      expect(codes(f)).toEqual(['ENOENT', WATCH_RESUMED_CODE]);
+    } finally {
+      spy.mockRestore();
+      await moveBack();
+    }
+  });
+
+  it('close() between the loss of the vault folder and its first retry leaves no timer', async () => {
+    await write('a.md');
+    const f = start({ retryMs: BY_HAND, firstRetryMs: 30 });
+    await f.watcher.ready;
+    const moveBack = await moveRootAway();
+    try {
+      f.fire('', 'a.md');
+      await f.watcher.whenIdle();
+      expect(codes(f)).toEqual(['ENOENT']);
+      expect(testView(f.watcher).retryDelay).toBe(30);
+      f.watcher.close();
+      expect(retryArmed(f.watcher)).toBe(false);
+      expect(testView(f.watcher).retryDelay).toBeNull();
     } finally {
       await moveBack();
     }

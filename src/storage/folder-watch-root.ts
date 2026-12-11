@@ -5,7 +5,8 @@
  * never loses it.
  *
  * Owns: `lost`. It is set by `lose` and cleared by `listingConfirmed` (a confirmed listing of the
- * vault folder), nowhere else. The other modules ask `lost`, `blocks`, or hand a vault-folder case
+ * vault folder), nowhere else. How long a lost vault path waits for its first look is decided
+ * here too (`WATCH_FIRST_RETRY_MS`, in `lose`); the looks after it come at the retry period. The other modules ask `lost`, `blocks`, or hand a vault-folder case
  * to one of the methods below, which do nothing for a sub-folder.
  * May ask: whether the watcher is closed, to report an error, the tracked vault folder record, to
  * close every watch, to compare an identity, to arm the retry timer or run a tick now.
@@ -32,10 +33,18 @@ export type GoneVerdict = 'handled' | 'drop' | { readonly unconfirmed: unknown }
  *  at its path again. */
 export type TickStart = 'notLost' | 'foundAgain';
 
+/** Events mode: how long after the vault folder is found lost the retry timer first looks for it
+ *  again (a vault path that answered gone for an instant is back within this); the looks after
+ *  that one come at the retry period. */
+export const WATCH_FIRST_RETRY_MS = 1_000;
+
 /** The retry timer, as the modules that only arm it see it. */
 export interface RetryArm {
   /** Arms the retry timer (events mode), unless it is armed already. */
   arm(): void;
+  /** Arms the retry timer to fire within `ms` (no later than the retry period); one armed to fire
+   *  later is set again. */
+  soon(ms: number): void;
   /** Queues a retry tick on the job chain now. */
   tickNow(): void;
 }
@@ -43,6 +52,7 @@ export interface RetryArm {
 export interface VaultRootDeps {
   path: string;
   events: boolean;
+  firstRetryMs: number;
   chain: Pick<Chain, 'closed'>;
   outlet: Pick<Outlet, 'fail'>;
   tree: Pick<Tree, 'get' | 'closeEveryWatch'>;
@@ -71,16 +81,19 @@ export class VaultRoot {
     return this.#lost && (scope === 'below' || folder.rel !== '');
   }
 
-  /** The vault folder is gone: everything known is kept, every watch closed, reported once. */
+  /** The vault folder is gone: everything known is kept, every watch closed, reported once; the
+   *  first look for it comes after `firstRetryMs`. */
   lose(error: unknown): void {
     const { chain, outlet, tree, retry } = this.#deps;
     if (chain.closed) return;
-    if (!this.#lost) {
+    const found = !this.#lost;
+    if (found) {
       this.#lost = true;
       outlet.fail(error);
     }
     tree.closeEveryWatch();
-    retry.arm();
+    if (found) retry.soon(this.#deps.firstRetryMs);
+    else retry.arm();
   }
 
   /** A listing of `folder` was confirmed: for the vault folder, it is found again. */
