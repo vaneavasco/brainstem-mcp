@@ -571,10 +571,12 @@ describe('stdio lifecycle (real child process)', () => {
 describe('a boot that does not make the client wait (deferIndex end to end)', () => {
   const SLOW_CHILD_ENTRY = path.resolve(import.meta.dirname, 'helpers', 'slow-child-entry.ts');
   const NOTES = 300;
-  // 15 batches of 20 notes: a fill of ~15s, deliberately far past the cold-start cost of loading
-  // this process's own dependencies (zod, pino, the MCP SDK — measured ~1s on its own in this
-  // environment) so the comparison below is never close, however slow that fixed cost is here.
-  const SLOW_BATCH_MS = 1000;
+  // 15 batches of 20 notes, each held for 2 s: a fill of ~30 s, deliberately far past the
+  // cold-start cost of loading this process's own dependencies (zod, pino, the MCP SDK: about
+  // 2 s on a development machine, and 7.7 s seen once on a loaded macOS CI runner, which was
+  // more than half of the 15 s the fill took then) so the comparison below is never close,
+  // however slow that fixed cost is here. The test does not wait for the fill to end.
+  const SLOW_BATCH_MS = 2000;
   const EXPECTED_FILL_MS = Math.ceil(NOTES / 20) * SLOW_BATCH_MS;
 
   it('initialize + tools/list finish in a small fraction of the fill time, while ping still says building', async () => {
@@ -619,7 +621,7 @@ describe('a boot that does not make the client wait (deferIndex end to end)', ()
       await fs.rm(homes.BRAINSTEM_STATE_HOME, { recursive: true, force: true });
       await fs.rm(homes.BRAINSTEM_CACHE_HOME, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, 45_000);
 
   it('honours the vault settings it is given: a daily note goes to its folder, not to the root', async () => {
     const session = await startStdioSession(undefined, {
