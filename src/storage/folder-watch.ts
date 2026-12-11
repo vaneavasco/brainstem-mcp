@@ -40,6 +40,7 @@ import {
   watchMissing,
   watchOpened,
 } from './folder-watch-state.ts';
+import { register } from './folder-watch-testing.ts';
 import type { ChangeEvent, WatchStats } from './types.ts';
 
 export { isWatchIgnoredPath } from './folder-watch-helpers.ts';
@@ -270,6 +271,47 @@ export class FolderWatcher {
       this.settle();
       if (this.pollMs !== null) this.schedulePoll();
       else if (this.queue.size > 0) this.armFlush();
+    });
+    const self = this;
+    register(this, {
+      get closed() {
+        return self.closed;
+      },
+      get mode() {
+        return self.pollMs === null ? 'events' : 'polling';
+      },
+      settleTicks: this.settleTicks,
+      get rootLost() {
+        return self.rootLost;
+      },
+      get identityOff() {
+        return self.identityOff;
+      },
+      get active() {
+        return self.active;
+      },
+      get queued() {
+        return [...self.queue.keys()];
+      },
+      get flushArmed() {
+        return self.flushTimer !== null;
+      },
+      get flushing() {
+        return self.flushing;
+      },
+      get retryArmed() {
+        return self.retryTimer !== null;
+      },
+      get pollArmed() {
+        return self.pollTimer !== null;
+      },
+      folders: this.folders,
+      fireRetry: () => {
+        if (this.retryTimer) clearTimeout(this.retryTimer);
+        this.onRetryTimer();
+      },
+      pass: () => this.pass(),
+      drained: () => this.tail,
     });
   }
 

@@ -1,21 +1,6 @@
 import { type FolderWatcher, isWatchIgnoredPath } from '../../src/storage/folder-watch.ts';
-import type { Folder, WatchState } from '../../src/storage/folder-watch-state.ts';
-
-/** The watcher's private state the invariants are about, read the way the watcher tests read
- *  it. The folder's own type is the state module's; its watch states are read here by `kind`,
- *  not through that module's helpers, so a mistake there cannot hide from this check. */
-interface WatcherState {
-  closed: boolean;
-  pollMs: number | null;
-  settleTicks: number;
-  folders: Map<string, Folder>;
-  queue: Map<string, unknown>;
-  flushTimer: unknown;
-  flushing: boolean;
-  retryTimer: unknown;
-  rootLost: boolean;
-  identityOff: boolean;
-}
+import type { WatchState } from '../../src/storage/folder-watch-state.ts';
+import { type FolderView, testView } from '../../src/storage/folder-watch-testing.ts';
 
 const parentOf = (rel: string): [string, string] => {
   const slash = rel.lastIndexOf('/');
@@ -27,10 +12,11 @@ const liveHandle = (watch: WatchState): unknown =>
 const missing = (watch: WatchState): boolean =>
   watch.kind === 'none' || watch.kind === 'broken' || watch.kind === 'down';
 const episode = (watch: WatchState): boolean => watch.kind === 'down' || watch.kind === 'back';
-const unconfirmed = (f: Folder): boolean => f.listing === 'unlistedFailed' || f.listing === 'stale';
+const unconfirmed = (f: FolderView): boolean =>
+  f.listing === 'unlistedFailed' || f.listing === 'stale';
 /** Counts in `failed`: no watch, an unconfirmed listing, or a sub-folder to try again that is
  *  not tracked now (a tracked one counts as itself). */
-const failing = (f: Folder): boolean =>
+const failing = (f: FolderView): boolean =>
   missing(f.watch) || unconfirmed(f) || [...f.subsToRetry].some((name) => !f.subs.has(name));
 
 /** What a fake `watchDir` counted, per vault-relative folder path: watches opened and closed. */
@@ -54,19 +40,21 @@ export interface WatchCounts {
  * is open and idle.
  */
 export function invariantViolations(watcher: FolderWatcher, counts?: WatchCounts): string[] {
-  const w = watcher as unknown as WatcherState;
+  // Read through the watcher's test view; its folders' watch states are read here by `kind`,
+  // not through the state module's helpers, so a mistake there cannot hide from this check.
+  const w = testView(watcher);
   const out: string[] = [];
   const bad = (rule: string, detail: string) => out.push(`${rule}: ${detail}`);
-  const events = w.pollMs === null;
+  const events = w.mode === 'events';
   const folders = [...w.folders.values()];
 
   // W1
-  if (w.queue.size > 0) bad('W1', `queue holds ${[...w.queue.keys()].join(', ')}`);
-  if (w.flushTimer !== null) bad('W1', 'a flush timer is armed');
+  if (w.queued.length > 0) bad('W1', `queue holds ${w.queued.join(', ')}`);
+  if (w.flushArmed) bad('W1', 'a flush timer is armed');
   if (w.flushing) bad('W1', '`flushing` is set');
   // W2
   if (!events) {
-    if (w.retryTimer !== null) bad('W2', 'a retry timer is armed in polling mode');
+    if (w.retryArmed) bad('W2', 'a retry timer is armed in polling mode');
     for (const f of folders) {
       if (f.watch.kind !== 'polled') bad('W2', `"${f.rel}" has watch state in polling mode`);
       for (const name of f.files) {
@@ -80,7 +68,7 @@ export function invariantViolations(watcher: FolderWatcher, counts?: WatchCounts
   if (events) {
     // A parent holding an untracked sub-folder to try again is due as well.
     const due = folders.filter((f) => failing(f) || episode(f.watch));
-    if ((w.rootLost || due.length > 0) && w.retryTimer === null) {
+    if ((w.rootLost || due.length > 0) && !w.retryArmed) {
       bad('W3', `no retry timer, with ${w.rootLost ? 'the root lost' : `"${due[0]?.rel}" due`}`);
     }
   }

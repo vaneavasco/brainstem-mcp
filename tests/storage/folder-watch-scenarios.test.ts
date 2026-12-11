@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { DirWatchHandle, WatchDir } from '../../src/storage/folder-watch.ts';
 import { FolderWatcher } from '../../src/storage/folder-watch.ts';
-import type { Folder } from '../../src/storage/folder-watch-state.ts';
+import { testView } from '../../src/storage/folder-watch-testing.ts';
 import { invariantViolations, type WatchCounts } from './folder-watch-invariants.ts';
 
 /**
@@ -328,14 +328,7 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
     },
     onError: (e) => log.push(`error ${(e as NodeJS.ErrnoException).code ?? (e as Error).message}`),
   });
-  const internals = w as unknown as {
-    active: number;
-    flushTimer: NodeJS.Timeout | null;
-    pollTimer: NodeJS.Timeout | null;
-    retryTimer: NodeJS.Timeout | null;
-    onRetryTimer(): void;
-    pass(): Promise<void>;
-  };
+  const internals = testView(w);
   // Decisions about stepping into a running job come from a second stream, so the steps the
   // first one picks stay what they were for every seed.
   const r2 = rng(seed * 7919 + 17);
@@ -358,9 +351,7 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
    *  pass itself, which is not on the chain). */
   const tick = (): Promise<void> => {
     if (polling) return internals.pass();
-    if (internals.retryTimer) clearTimeout(internals.retryTimer);
-    internals.retryTimer = null;
-    internals.onRetryTimer();
+    internals.fireRetry();
     return Promise.resolve();
   };
   /** What the OS does for a watch whose own folder was removed, moved or replaced (its folder is
@@ -530,10 +521,10 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
       detail,
     ).toEqual([]);
     expect(openWatches(), detail).toEqual([]);
-    expect([internals.flushTimer, internals.retryTimer, internals.pollTimer], detail).toEqual([
-      null,
-      null,
-      null,
+    expect([internals.flushArmed, internals.retryArmed, internals.pollArmed], detail).toEqual([
+      false,
+      false,
+      false,
     ]);
     expect(belowLostVault(record), detail).toEqual([]);
   };
@@ -687,10 +678,10 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
     for (let k = 0; k < 6; k++) {
       await tick();
       await idle(`end ${k}`);
-      if (!polling && internals.retryTimer === null && w.stats().failed === 0) break;
+      if (!polling && !internals.retryArmed && w.stats().failed === 0) break;
       if (polling && k >= 1) break;
     }
-    const folders = (w as unknown as { folders: Map<string, Folder> }).folders;
+    const folders = internals.folders;
     const state = [...folders.values()].map(
       (f) => `${f.rel || '(vault)'}: ${f.watch.kind} ${f.listing} [${[...f.files].join(' ')}]`,
     );
@@ -699,7 +690,7 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
     const stats = w.stats();
     expect(stats.failed, detail).toBe(0);
     if (!polling) {
-      expect(internals.retryTimer, detail).toBeNull();
+      expect(internals.retryArmed, detail).toBe(false);
       const open = [...handles.values()].filter((h) => !h.closed).length;
       expect(open, detail).toBe(stats.folders);
     }
