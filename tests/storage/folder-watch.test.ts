@@ -2460,6 +2460,57 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     }
   });
 
+  /** Makes each listing of a folder named `name` answer with the next code of `plan` (its last
+   *  one from then on; 'ok' lists it), and counts the vault folder's listings. */
+  const planListings = (name: string, plan: string[]) => {
+    let roots = 0;
+    const left = [...plan];
+    const real = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(fs, 'readdir').mockImplementation(((p: unknown, ...rest: unknown[]) => {
+      if (path.resolve(String(p)) === root) roots += 1;
+      if (path.basename(String(p)) === name) {
+        const code = left.length > 1 ? left.shift() : left[0];
+        if (code && code !== 'ok') {
+          return Promise.reject(Object.assign(new Error('planned'), { code }));
+        }
+      }
+      return real(p, ...rest);
+    }) as never);
+    return { roots: () => roots, restore: () => spy.mockRestore() };
+  };
+
+  it('a remembered sub-folder is tried again by the next tick within an open episode too', async () => {
+    await write('g/in.md');
+    const failFor = [''];
+    // The vault folder's watch fails at the start (an episode opens); `g` answers gone at the
+    // scan and at the first tick, then lists.
+    const plan = planListings('g', ['ENOENT', 'ENOENT', 'ok']);
+    try {
+      const f = start({ retryMs: BY_HAND, settleTicks: 4 }, failFor);
+      await f.watcher.ready;
+      await f.watcher.whenIdle();
+      failFor.length = 0;
+      expect(codes(f)).toEqual(['ENOSPC', 'ENOENT']);
+      await tick(f.watcher); // reopens the vault folder's watch (`back`), lists it: `g` gone again
+      expect(plan.roots()).toBe(2);
+      expect(f.events).toEqual([]);
+      // The next tick counts the watch alive (its resume) and lists the vault folder once for
+      // the name it remembers, which adds `g`.
+      await tick(f.watcher);
+      expect(plan.roots()).toBe(3);
+      expect(f.events).toEqual([{ type: 'create', path: 'g/in.md' }]);
+      expect(codes(f)).toEqual(['ENOSPC', 'ENOENT', WATCH_RESUMED_CODE]);
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 0 });
+      // Nothing left to try: the ticks that end the episode list nothing and report nothing.
+      for (let i = 0; i < 3; i++) await tick(f.watcher);
+      expect(plan.roots()).toBe(3);
+      expect(codes(f)).toEqual(['ENOSPC', 'ENOENT', WATCH_RESUMED_CODE]);
+      expect(retryTimerOf(f.watcher)).toBeNull();
+    } finally {
+      plan.restore();
+    }
+  });
+
   it('a sub-folder that answers gone during its first listing is tried again by the next tick', async () => {
     await write('top.md');
     const f = start({ retryMs: BY_HAND });

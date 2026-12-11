@@ -275,7 +275,12 @@ export function due(folder: Folder): boolean {
 /** Counts in `stats().failed` (outside a lost root, when every folder does): no watch, an
  *  unconfirmed listing, or sub-folders to try again. */
 export function countsAsFailed(folder: Folder): boolean {
-  return watchMissing(folder.watch) || unconfirmed(folder.listing) || folder.subsToRetry.size > 0;
+  return watchMissing(folder.watch) || unconfirmed(folder.listing) || retriesSubs(folder);
+}
+
+/** The folder remembers sub-folders to try again (`subsToRetry`): its next listing tries them. */
+export function retriesSubs(folder: Folder): boolean {
+  return folder.subsToRetry.size > 0;
 }
 
 /** A folder just added at `rel`: nothing listed, no watch yet (`polled` in polling mode). */

@@ -32,6 +32,7 @@ import {
   listingFailed,
   newFolder,
   resumeReported,
+  retriesSubs,
   unconfirmed,
   vaultFolderReplaced,
   watchBroke,
@@ -1117,7 +1118,8 @@ export class FolderWatcher {
    *   them; nothing is reported for it unless its own watch or listing came back.
    * - A folder in a watch-failure episode whose watch is alive (`back`) only counts
    *   (`aliveTick`): the first such tick of the episode reports its resume, `settleTicks` of them
-   *   in a row end it. Any other due folder gets its identity and a watch if it has none
+   *   in a row end it; one that also holds sub-folders to try again is listed as well, the
+   *   episode or not. Any other due folder gets its identity and a watch if it has none
    *   (silently within an episode), and is listed and reconciled; one still without a watch is
    *   also compared by stamps (`stamping`: one `lstat` per file, what a polling pass costs), so
    *   an edit in it is reported at the next tick. A folder whose watch opens again in this tick
@@ -1164,7 +1166,13 @@ export class FolderWatcher {
     if (folder.watch.kind === 'back' && !unconfirmed(folder.listing)) {
       const step = aliveTick(folder.watch, this.settleTicks);
       folder.watch = step.watch;
-      return step.report === 'resume' ? 'resumed' : 'quiet';
+      const resumed = step.report === 'resume';
+      if (!retriesSubs(folder)) return resumed ? 'resumed' : 'quiet';
+      // It also remembers sub-folders to try again: one listing of it, as for any due folder.
+      // That listing earns no resume of its own (the folder is watched and its listing was
+      // confirmed); the alive tick's resume, if this was the first, stands.
+      const outcome = await this.bringBack(folder, false);
+      return resumed || outcome === 'resumed' ? 'resumed' : outcome;
     }
     return this.bringBack(folder, rootFoundAgain);
   }
