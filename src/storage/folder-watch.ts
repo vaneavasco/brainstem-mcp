@@ -24,7 +24,7 @@ import { Gate, Identity, Reads } from './folder-watch-look.ts';
 import { Poll, Retry } from './folder-watch-retry.ts';
 import { type RetryArm, VaultRoot, WATCH_FIRST_RETRY_MS } from './folder-watch-root.ts';
 import { countsAsFailed, type Folder } from './folder-watch-state.ts';
-import { register } from './folder-watch-testing.ts';
+import { register, type WatcherTestView } from './folder-watch-testing.ts';
 import { Tree } from './folder-watch-tree.ts';
 import { defaultWatchDir, type WatchDir, Watches } from './folder-watch-watches.ts';
 import type { ChangeEvent, WatchStats } from './types.ts';
@@ -184,13 +184,14 @@ export class FolderWatcher {
     const mode: Mode = options.pollMs == null ? 'events' : 'polling';
     const events = mode === 'events';
     // Three parts are asked for before they exist (the flush, the vault root, the retry timer):
-    // each such edge is a closure that runs only once construction is over.
+    // each such edge is a closure that runs only once construction is over, and throws if it
+    // runs before (`wired`). Polling mode has no retry timer: that is `null`, not a missing part.
     let flush: Flush | undefined;
-    let root: VaultRoot | undefined; // the gate asks it
-    let retry: Retry | null = null;
+    let root: VaultRoot | undefined;
+    let retry: Retry | null | undefined;
     const core = new Core(options, {
-      pending: () => flush?.pending() ?? false,
-      afterJob: () => flush?.afterJob(),
+      pending: () => wired(flush, 'flush').pending(),
+      afterJob: () => wired(flush, 'flush').afterJob(),
     });
     const tree = new Tree(options.root, events, core);
     const identity = new Identity(
@@ -200,16 +201,16 @@ export class FolderWatcher {
     const gate = new Gate({
       closed: () => core.closed,
       holds: (folder) => tree.holds(folder),
-      blocks: (folder, scope) => root?.blocks(folder, scope) ?? false,
+      blocks: (folder, scope) => wired(root, 'vault root').blocks(folder, scope),
     });
     const reads = new Reads(events, () => core.closed, POLL_STAT_CONCURRENCY);
     const later: RetryArm = {
-      arm: () => retry?.arm(),
-      soon: (ms) => retry?.soon(ms),
-      tickNow: () => retry?.tickNow(),
+      arm: () => wired(retry, 'retry timer')?.arm(),
+      soon: (ms) => wired(retry, 'retry timer')?.soon(ms),
+      tickNow: () => wired(retry, 'retry timer')?.tickNow(),
     };
     const enqueue = (folder: Folder, name: string | null, eventType: string) =>
-      flush?.enqueue(folder, name, eventType);
+      wired(flush, 'flush').enqueue(folder, name, eventType);
     const vault = new VaultRoot({
       path: options.root,
       events,
@@ -271,6 +272,7 @@ export class FolderWatcher {
       root: vault,
     });
     const settleTicks = options.settleTicks ?? WATCH_SETTLE_TICKS;
+    retry = null;
     if (events) {
       retry = new Retry({
         retryMs: options.retryMs ?? WATCH_RETRY_MS,
@@ -311,48 +313,10 @@ export class FolderWatcher {
         retry?.pathCheckLater();
       },
     );
-    register(this, {
-      get closed() {
-        return core.closed;
-      },
-      mode,
-      settleTicks,
-      get rootLost() {
-        return vault.lost;
-      },
-      get identityOff() {
-        return identity.off;
-      },
-      get active() {
-        return core.active;
-      },
-      get queued() {
-        return started.queued;
-      },
-      get flushArmed() {
-        return started.armed;
-      },
-      get flushing() {
-        return started.flushing;
-      },
-      get retryArmed() {
-        return retry?.armed ?? false;
-      },
-      get retryDelay() {
-        return retry?.delay ?? null;
-      },
-      get pollArmed() {
-        return poll?.armed ?? false;
-      },
-      get pathCheckArmed() {
-        return retry?.pathCheckArmed ?? false;
-      },
-      firePathCheck: () => retry?.firePathCheck(),
-      folders: tree.folders,
-      fireRetry: () => retry?.fire(),
-      pass: () => (poll ? poll.pass() : Promise.reject(new Error('not polling'))),
-      drained: () => core.drained(),
-    });
+    register(
+      this,
+      testViewOf({ core, tree, identity, vault, flush: started, retry, poll }, mode, settleTicks),
+    );
   }
 
   whenIdle(): Promise<void> {
@@ -383,4 +347,71 @@ export class FolderWatcher {
     this.#tree.clear();
     core.settle();
   }
+}
+
+/** A part asked for through a closure: present once the constructor has built it. A call that
+ *  comes earlier is a wiring mistake, and says so. */
+function wired<T>(part: T | undefined, name: string): T {
+  if (part === undefined)
+    throw new Error(`FolderWatcher: the ${name} was asked for before it was built`);
+  return part;
+}
+
+/** The test view of a watcher made of these parts (folder-watch-testing.ts). */
+function testViewOf(
+  parts: {
+    core: Core;
+    tree: Tree;
+    identity: Identity;
+    vault: VaultRoot;
+    flush: Flush;
+    retry: Retry | null;
+    poll: Poll | null;
+  },
+  mode: Mode,
+  settleTicks: number,
+): WatcherTestView {
+  const { core, tree, identity, vault, flush, retry, poll } = parts;
+  return {
+    get closed() {
+      return core.closed;
+    },
+    mode,
+    settleTicks,
+    get rootLost() {
+      return vault.lost;
+    },
+    get identityOff() {
+      return identity.off;
+    },
+    get active() {
+      return core.active;
+    },
+    get queued() {
+      return flush.queued;
+    },
+    get flushArmed() {
+      return flush.armed;
+    },
+    get flushing() {
+      return flush.flushing;
+    },
+    get retryArmed() {
+      return retry?.armed ?? false;
+    },
+    get retryDelay() {
+      return retry?.delay ?? null;
+    },
+    get pollArmed() {
+      return poll?.armed ?? false;
+    },
+    get pathCheckArmed() {
+      return retry?.pathCheckArmed ?? false;
+    },
+    firePathCheck: () => retry?.firePathCheck(),
+    folders: tree.folders,
+    fireRetry: () => retry?.fire(),
+    pass: () => (poll ? poll.pass() : Promise.reject(new Error('not polling'))),
+    drained: () => core.drained(),
+  };
 }
