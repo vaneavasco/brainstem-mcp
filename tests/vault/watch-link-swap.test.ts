@@ -278,10 +278,10 @@ describe('the vault folder itself replaced by a link while the server runs', () 
       await put(root, 'b/after.md', own('vault'));
       await waitFor(() => runtime.index.get('b/after.md') !== undefined, 'the watcher to resume');
       await runtime.index.reconcile(runtime.adapter);
-      expect(
-        reports.filter((c) => c === WATCH_RESUMED_CODE).length,
-        'resume reports',
-      ).toBeLessThanOrEqual(1);
+      // The pass that found it again reports one resume, at its end.
+      const resumes = () => reports.filter((c) => c === WATCH_RESUMED_CODE).length;
+      await waitFor(() => resumes() >= 1, 'the resume to be reported');
+      expect(resumes(), 'resume reports').toBe(1);
       expect(events.filter((e) => /secret|pic\.png|beyond/.test(e))).toEqual([]);
       for (const key of ['b/n0.md', 'a/b/n1.md', 'target.md']) {
         expect(runtime.index.get(key), key).toBeDefined();
