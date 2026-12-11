@@ -452,9 +452,26 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
   const edits = new Map<string, { at: number; window: string | null }>();
   /** Called right after a step changed the content of `rel`, a file that was there before, and
    *  before the step's events: `named` says whether they name it. */
-  const edited = (rel: string, named: boolean) => {
-    const h = handles.get(rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '');
+  const edited = async (rel: string, named: boolean) => {
+    const dir = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
+    const name = rel.slice(dir === '' ? 0 : dir.length + 1);
+    const h = handles.get(dir);
     let window: string | null = null;
+    // ADR 0009, "When a change waits for the timed reconcile": "in a folder compared by stamps
+    // (no watch, or polling mode), an edit that keeps both the size and the modification time,
+    // to the resolution the disk keeps" (two writes within one tick of the disk's clock).
+    const recorded = internals.folders.get(dir)?.stamps?.get(name);
+    if (recorded !== undefined) {
+      const abs = path.join(root, ...rel.split('/'));
+      const st = (await realLstat(abs, { bigint: !polling })) as {
+        size: unknown;
+        mtimeMs: unknown;
+        mtimeNs?: unknown;
+      };
+      if (`${st.size}:${polling ? st.mtimeMs : st.mtimeNs}` === recorded) {
+        window = 'the same size and time as recorded';
+      }
+    }
     // ADR 0009, "When a change waits for the timed reconcile": "an event the system dropped
     // without an error". A watched folder learns of an edit only from an event naming it.
     if (!polling && !named && h && !h.closed) window = 'its event was dropped';
@@ -648,7 +665,7 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
         const name = pick(FILES);
         const had = await exists(at(name));
         await fs.writeFile(at(name), 'c'.repeat(1 + Math.floor(r() * 5)));
-        if (had) edited(relIn(name), true);
+        if (had) await edited(relIn(name), true);
         step = `create ${folder}/${name}`;
         fire(folder, name, r() < 0.8 ? 'rename' : 'change');
       } else if (rootIs === 'here' && x < 0.28) {
@@ -656,7 +673,7 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
         // Always to another size: an edit that keeps size and time is a documented limit.
         if (await exists(at(name))) {
           await fs.appendFile(at(name), 'e'.repeat(1 + Math.floor(r() * 3)));
-          edited(relIn(name), true);
+          await edited(relIn(name), true);
         }
         step = `edit ${folder}/${name}`;
         fire(folder, name, r() < 0.7 ? 'change' : 'rename');
@@ -673,7 +690,7 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
         if (moved) await fs.rename(at(from), at(to));
         step = `rename ${folder}/${from} -> ${to}`;
         const namesTo = r() < 0.5;
-        if (moved && replaces) edited(relIn(to), namesTo);
+        if (moved && replaces) await edited(relIn(to), namesTo);
         fire(folder, from, 'rename');
         if (namesTo) fire(folder, to, 'rename');
       } else if (rootIs === 'here' && x < 0.5) {
@@ -686,7 +703,7 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
             const file = path.join(root, ...d.split('/'), written);
             const had = await exists(file);
             await fs.writeFile(file, 'm');
-            if (had) edited(`${d}/${written}`, true);
+            if (had) await edited(`${d}/${written}`, true);
           }
         }
         step = `mkdir ${d}${written ? ` with ${written}` : ''}`;
