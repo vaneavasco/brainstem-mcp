@@ -185,12 +185,13 @@ export function resumeReported(watch: WatchState): WatchState {
  * One tracked folder. Its state, and the watcher's own, obey these invariants whenever the
  * watcher is open and idle (`whenIdle()` has resolved); `tests/storage/folder-watch-invariants.ts`
  * checks every one of them each time a fake-watch scenario waits for the watcher to be idle.
- * What the types already rule out is not listed (see `WatchState`).
+ * What the types already rule out is not listed (see `WatchState`; a stamp of a folder that is
+ * not compared by stamps has no place to be).
  *
  * The watcher:
  * - W1. Nothing is queued or pending: `queue` is empty, no flush timer, `flushing` is false.
- * - W2. Polling mode: no retry timer; every folder's watch is `polled`, none is `stamped`; every
- *   known file has a stamp (not `NO_STAMP`). Events mode: no folder's watch is `polled`.
+ * - W2. Polling mode: no retry timer; every folder's watch is `polled`, and every known file has
+ *   a stamp. Events mode: no folder's watch is `polled`.
  * - W3. Events mode: while `rootLost`, or any folder is due (`due`: its watch missing, its last
  *   listing unconfirmed, or an episode open), the retry timer is armed. Not the converse: it may
  *   stay armed for one tick after the last folder that was due has been dropped.
@@ -202,8 +203,8 @@ export function resumeReported(watch: WatchState): WatchState {
  * A folder, events mode:
  * - F1. Its watch is not `broken`: the job that handles a break always ends that state.
  * - F2. A `back` watch has held fewer than `settleTicks` ticks, and above 0 only once `resumed`.
- * - F4. A file's value other than `NO_STAMP` only while `stamped`.
- * - F5. `stamped` with a live watch only while its listing is unconfirmed: the tick that opened
+ * - F4. Every stamp is of a known file (`stamps` has no name `files` lacks).
+ * - F5. `stamps` kept with a live watch only while its listing is unconfirmed: the tick that opened
  *   the watch again could not use its listing, so the folder is due and the next tick compares
  *   and drops the stamps.
  * - F6. A folder other than the root that was never listed (`listedOnce`) knows no files and no
@@ -229,13 +230,15 @@ export interface Folder {
   /** Where its listings stand (`ListingState`). Assigned only from what a transition of this
    *  module returns. */
   listing: ListingState;
-  /** Regular files by name; the value is the file's stamp (size and modification time) when
-   *  the folder is stamped (`stamping`), else `NO_STAMP`. */
-  files: Map<string, string>;
-  /** Events mode: `files` holds stamps recorded while the folder had no watch, not yet compared
-   *  since its watch opened again. The tick that reopens the watch compares them, then drops
-   *  them (`dropStamps`). */
-  stamped: boolean;
+  /** Its regular files, by name. */
+  files: Set<string>;
+  /** The stamps (size and modification time) of its files, when the folder is compared by them;
+   *  null when it is not. Polling mode: always kept. Events mode: kept from the moment the
+   *  folder has no watch (its first listing without one, or the job that handles a break) until
+   *  the tick that opens its watch again has compared them (`dropStamps`); with a watch, its
+   *  events say what changed. A known file without an entry has no stamp recorded yet: its next
+   *  stamped listing records one without comparing. */
+  stamps: Map<string, string> | null;
   subs: Set<string>;
   /** Which of this folder's other failures have been reported (a failed listing is its `listing`
    *  itself, a failed watch is its `watch` episode): each is reported once, when it starts, not
@@ -273,8 +276,8 @@ export function newFolder(rel: string, abs: string, eventsMode: boolean): Folder
     watch: eventsMode ? { kind: 'none' } : { kind: 'polled' },
     identity: null,
     listing: 'unlisted',
-    files: new Map(),
-    stamped: false,
+    files: new Set(),
+    stamps: eventsMode ? null : new Map(),
     subs: new Set(),
     reported: { pass: false, entries: new Set() },
   };

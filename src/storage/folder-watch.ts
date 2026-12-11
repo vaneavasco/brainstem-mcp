@@ -58,10 +58,6 @@ export const WATCH_SETTLE_TICKS = 10;
  *  from a listing, so the caller should reconcile. */
 export const WATCH_RESUMED_CODE = 'WATCH_RESUMED';
 
-/** A known file's value in `Folder.files` while no stamp is kept for it (events mode, a folder
- *  with a watch: its events say what changed). */
-const NO_STAMP = '';
-
 export type WatchDir = (
   absDir: string,
   listener: (eventType: string, filename: string | null) => void,
@@ -609,7 +605,7 @@ export class FolderWatcher {
     folder.listing = listingConfirmed(folder.listing);
     if (folder.rel === '') this.rootLost = false; // polling: the pass found the root again
     if (!probes) return { listing, stamps: null };
-    if (this.pollMs === null) folder.stamped = true;
+    folder.stamps ??= new Map(); // stamped from now on (polling mode: always)
     const stamps = new Map<string, string | null>();
     for (const [name, probe] of probes) {
       if (probe.state === 'error') {
@@ -702,9 +698,10 @@ export class FolderWatcher {
     for (const [name, kind] of survey.listing) {
       const entryRel = childRel(rel, name);
       if (kind === 'file') {
-        const stamp = survey.stamps ? survey.stamps.get(name) : NO_STAMP;
-        if (stamp === undefined || stamp === null) continue;
-        folder.files.set(name, stamp);
+        const stamp = survey.stamps ? survey.stamps.get(name) : null;
+        if (survey.stamps && (stamp === undefined || stamp === null)) continue;
+        folder.files.add(name);
+        if (stamp) setStamp(folder, name, stamp);
         if (announce) this.emit('create', entryRel);
       } else {
         folder.subs.add(name);
@@ -718,23 +715,22 @@ export class FolderWatcher {
    *  mode while it has no watch (`watchMissing`), so that an edit, which a listing alone cannot
    *  show, is found by the retry tick and not only by the timed reconcile. */
   private stamping(folder: Folder): boolean {
-    return this.pollMs !== null || watchMissing(folder.watch) || folder.stamped;
+    return this.pollMs !== null || watchMissing(folder.watch) || folder.stamps !== null;
   }
 
   /** Records what `probes` (one `stampAll`, confirmed) found for the files `folder` knows. */
   private recordStamps(folder: Folder, probes: Map<string, Probe>): void {
     for (const [name, probe] of probes) {
       if (probe.state === 'found' && probe.kind === 'file' && folder.files.has(name)) {
-        folder.files.set(name, probe.stamp);
+        setStamp(folder, name, probe.stamp);
       }
     }
-    folder.stamped = true;
+    folder.stamps ??= new Map();
   }
 
   /** Its watch is back: its events say what changes from now on, and stamps would go stale. */
   private dropStamps(folder: Folder): void {
-    for (const name of folder.files.keys()) folder.files.set(name, NO_STAMP);
-    folder.stamped = false;
+    folder.stamps = null;
   }
 
   /** One `lstat` per listed file of a stamped folder (bounded concurrency); else null. */
@@ -769,7 +765,7 @@ export class FolderWatcher {
     for (const folder of doomed) {
       closeQuietly(handleOf(folder.watch));
       this.folders.delete(folder.rel);
-      for (const name of folder.files.keys()) this.emit('delete', childRel(folder.rel, name));
+      for (const name of folder.files) this.emit('delete', childRel(folder.rel, name));
     }
     this.detachFromParent(rel);
   }
@@ -833,18 +829,20 @@ export class FolderWatcher {
       if (!this.goesOn(folder)) return;
       const rel = childRel(folder.rel, name);
       if (kind === 'file') {
-        const stamp = stamps ? stamps.get(name) : NO_STAMP;
-        if (stamp === undefined || stamp === null) continue;
-        const known = folder.files.get(name);
-        if (known === undefined) {
-          folder.files.set(name, stamp);
+        // `stamp`: what an `lstat` of it shows now, for a stamped folder; null when none is kept.
+        const stamp = stamps ? stamps.get(name) : null;
+        if (stamps && (stamp === undefined || stamp === null)) continue;
+        const recorded = folder.stamps?.get(name);
+        if (!folder.files.has(name)) {
+          folder.files.add(name);
+          if (stamp) setStamp(folder, name, stamp);
           this.emit('create', rel);
-        } else if (queued.has(name) || (stamps && known !== NO_STAMP && known !== stamp)) {
+        } else if (queued.has(name) || (stamp && recorded !== undefined && recorded !== stamp)) {
           // An event named it, or its stamp moved.
-          folder.files.set(name, stamp);
+          if (stamp) setStamp(folder, name, stamp);
           this.emit('update', rel);
-        } else if (known !== stamp) {
-          folder.files.set(name, stamp); // its first stamp: recorded, not compared
+        } else if (stamp && recorded !== stamp) {
+          setStamp(folder, name, stamp); // its first stamp: recorded, not compared
         }
       } else if (!folder.subs.has(name)) {
         folder.subs.add(name);
@@ -852,10 +850,11 @@ export class FolderWatcher {
       }
     }
     if (!this.goesOn(folder)) return;
-    for (const name of [...folder.files.keys()]) {
+    for (const name of [...folder.files]) {
       if (stamps?.get(name) === null) continue;
       if (listing.get(name) !== 'file' || (stamps && !stamps.has(name))) {
         folder.files.delete(name);
+        folder.stamps?.delete(name);
         folder.reported.entries.delete(name);
         this.emit('delete', childRel(folder.rel, name));
       }
@@ -971,6 +970,7 @@ export class FolderWatcher {
             if (kind === 'file') this.emit('update', rel);
             else {
               folder.files.delete(name);
+              folder.stamps?.delete(name);
               folder.reported.entries.delete(name);
               this.emit('delete', rel);
             }
@@ -1012,7 +1012,7 @@ export class FolderWatcher {
    *  lost or replaced, which deals with it. */
   private async handleBreak(folder: Folder, error: unknown): Promise<boolean> {
     if (!this.goesOn(folder)) return false;
-    const known = new Map<string, Kind>([...folder.files.keys()].map((name) => [name, 'file']));
+    const known = new Map<string, Kind>([...folder.files].map((name) => [name, 'file']));
     const probes = await this.stampAll(folder, known);
     if (!this.goesOn(folder)) return false;
     const confirmation = await this.confirm(folder);
@@ -1094,7 +1094,7 @@ export class FolderWatcher {
           this.reportPassFailure(folder, error);
           // Watched again all the same: its events say what changes from now on (the report
           // makes the caller reconcile what this listing did not get to).
-          if (folder.stamped && handleOf(folder.watch)) this.dropStamps(folder);
+          if (folder.stamps && handleOf(folder.watch)) this.dropStamps(folder);
           continue;
         }
         if (wasLost && folder.rel === '' && (this.rootLost || !confirmed)) {
@@ -1105,7 +1105,7 @@ export class FolderWatcher {
         folder.reported.pass = false;
         const watched = handleOf(folder.watch) !== null;
         // Watched again: what was recorded has just been compared; from now on, events.
-        if (watched && folder.stamped) this.dropStamps(folder);
+        if (watched && folder.stamps) this.dropStamps(folder);
         if (wasLost && folder.rel === '') {
           resumed += 1; // the vault folder found again; within an episode this is its resume
           if (episode) folder.watch = resumeReported(folder.watch);
@@ -1175,4 +1175,10 @@ function closeQuietly(handle: DirWatchHandle | null): void {
   } catch {
     // already closed
   }
+}
+
+/** Records the stamp of the known file `name` of a stamped folder. */
+function setStamp(folder: Folder, name: string, stamp: string): void {
+  folder.stamps ??= new Map();
+  folder.stamps.set(name, stamp);
 }

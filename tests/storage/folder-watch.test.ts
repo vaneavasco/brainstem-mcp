@@ -1516,9 +1516,13 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     await tick(f.watcher); // opens it
     expect(f.opens.get('bad')).toBe(1);
     expect(f.events).toEqual([{ type: 'update', path: 'bad/b.md' }]);
-    const files = (
-      f.watcher as unknown as { folders: Map<string, { files: Map<string, string> }> }
-    ).folders.get('bad')?.files;
+    // Each known file's stamp, '' where none is kept (the folder keeps `files` and `stamps`).
+    const folder = (
+      f.watcher as unknown as {
+        folders: Map<string, { files: Set<string>; stamps: Map<string, string> | null }>;
+      }
+    ).folders.get('bad');
+    const files = folder && new Map([...folder.files].map((n) => [n, folder.stamps?.get(n) ?? '']));
     expect([...(files?.values() ?? [])]).toEqual(['', '']);
     const badAbs = path.join(root, 'bad');
     let fileLstats = 0;
@@ -1546,12 +1550,23 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
         f.watcher as unknown as {
           folders: Map<
             string,
-            { stamped: boolean; watch: { kind: string }; files: Map<string, string> }
+            {
+              watch: { kind: string };
+              files: Set<string>;
+              stamps: Map<string, string> | null;
+            }
           >;
         }
       ).folders.get('keep');
-      // `failed`: no live watch (the watch state is neither `live` nor `back`).
-      return folder && { ...folder, failed: !['live', 'back'].includes(folder.watch.kind) };
+      // `failed`: no live watch (the watch state is neither `live` nor `back`); `stamped`: stamps
+      // are kept; `files`: each known file's stamp, '' where none is kept.
+      return (
+        folder && {
+          failed: !['live', 'back'].includes(folder.watch.kind),
+          stamped: folder.stamps !== null,
+          files: new Map([...folder.files].map((n) => [n, folder.stamps?.get(n) ?? ''])),
+        }
+      );
     };
     expect(keep()?.stamped).toBe(true);
     // The tick that opens its watch again throws while it brings the folder in line, once.

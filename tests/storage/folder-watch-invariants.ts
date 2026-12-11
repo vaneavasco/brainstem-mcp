@@ -1,9 +1,6 @@
 import { type FolderWatcher, isWatchIgnoredPath } from '../../src/storage/folder-watch.ts';
 import type { Folder, WatchState } from '../../src/storage/folder-watch-state.ts';
 
-/** `NO_STAMP` in folder-watch.ts: a known file's value while no stamp is kept for it. */
-const NO_STAMP = '';
-
 /** The watcher's private state the invariants are about, read the way the watcher tests read
  *  it. The folder's own type is the state module's; its watch states are read here by `kind`,
  *  not through that module's helpers, so a mistake there cannot hide from this check. */
@@ -67,9 +64,8 @@ export function invariantViolations(watcher: FolderWatcher, counts?: WatchCounts
     if (w.retryTimer !== null) bad('W2', 'a retry timer is armed in polling mode');
     for (const f of folders) {
       if (f.watch.kind !== 'polled') bad('W2', `"${f.rel}" has watch state in polling mode`);
-      if (f.stamped) bad('W2', `"${f.rel}" is stamped in polling mode`);
-      for (const [name, stamp] of f.files) {
-        if (stamp === NO_STAMP) bad('W2', `"${f.rel}/${name}" has no stamp in polling mode`);
+      for (const name of f.files) {
+        if (!f.stamps?.has(name)) bad('W2', `"${f.rel}/${name}" has no stamp in polling mode`);
       }
     }
   } else {
@@ -105,7 +101,7 @@ export function invariantViolations(watcher: FolderWatcher, counts?: WatchCounts
   // P1
   for (const f of folders) {
     if (f.rel !== '' && isWatchIgnoredPath(f.rel)) bad('P1', `"${f.rel}" is tracked, ignored`);
-    for (const name of f.files.keys()) {
+    for (const name of f.files) {
       const rel = f.rel === '' ? name : `${f.rel}/${name}`;
       if (isWatchIgnoredPath(rel)) bad('P1', `"${rel}" is known, ignored`);
     }
@@ -139,13 +135,11 @@ export function invariantViolations(watcher: FolderWatcher, counts?: WatchCounts
       }
     }
     // F4
-    if (!f.stamped) {
-      for (const [name, stamp] of f.files) {
-        if (stamp !== NO_STAMP) bad('F4', `"${f.rel}/${name}" has a stamp, folder not stamped`);
-      }
+    for (const name of f.stamps?.keys() ?? []) {
+      if (!f.files.has(name)) bad('F4', `"${f.rel}/${name}" has a stamp, not a known file`);
     }
     // F5
-    if (f.stamped && liveHandle(f.watch) && !unconfirmed(f)) {
+    if (f.stamps && liveHandle(f.watch) && !unconfirmed(f)) {
       bad('F5', `"${f.rel}" is stamped with a live watch and a confirmed listing`);
     }
     // F6
