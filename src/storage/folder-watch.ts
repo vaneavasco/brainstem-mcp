@@ -809,11 +809,16 @@ export class FolderWatcher {
   }
 
   /** List `folder` and, once that listing is confirmed, bring it in line. False when the listing
-   *  was not used. A throwing `reconcile` propagates. */
+   *  was not used. A throwing `reconcile` propagates. A folder that is watched again and still
+   *  kept stamps (the tick that reopened its watch could not use its listing) has had them
+   *  compared by this listing: from now on its watch says what changes, so they are dropped,
+   *  whether a tick or a flush made the listing. A folder without a watch (or polling mode) keeps
+   *  them: they are how it is compared. */
   private async refresh(folder: Folder, queued: Set<string | null>): Promise<boolean> {
     const survey = await this.survey(folder);
     if (!survey) return false;
     await this.reconcile(folder, survey.listing, survey.stamps, queued);
+    if (folder.stamps && handleOf(folder.watch) && this.goesOn(folder)) this.dropStamps(folder);
     return true;
   }
 

@@ -2542,6 +2542,52 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     }
   });
 
+  it('a flush that confirms a listing the reopening tick could not use drops the stamps', async () => {
+    await write('b/a.md', 'one');
+    await write('b/z.md', 'two');
+    const f = start({ retryMs: BY_HAND, settleTicks: 10 });
+    await f.watcher.ready;
+    const stampsOf = () =>
+      (
+        f.watcher as unknown as { folders: Map<string, { stamps: Map<string, string> | null }> }
+      ).folders.get('b')?.stamps;
+    // The watch of `b` breaks: its job records the stamps (compared by them while unwatched).
+    f.handleErrors.get('b')?.(Object.assign(new Error('broke'), { code: 'EBROKE' }));
+    await f.watcher.whenIdle();
+    expect(stampsOf()).not.toBeNull();
+    // The tick that reopens the watch cannot list `b`: the stamps stay, the folder is due.
+    const plan = planListings('b', ['EIO', 'ok']);
+    try {
+      await tick(f.watcher);
+    } finally {
+      plan.restore();
+    }
+    expect(f.opens.get('b')).toBe(2);
+    expect(stampsOf()).not.toBeNull();
+    // An event's flush lists and confirms `b`: watched, compared, the stamps are not needed.
+    await write('b/new.md');
+    f.fire('b', 'new.md', 'rename');
+    await f.watcher.whenIdle();
+    expect(f.events).toEqual([{ type: 'create', path: 'b/new.md' }]);
+    expect(stampsOf()).toBeNull();
+    // A later listing of `b` makes no `lstat` per file.
+    const looks: string[] = [];
+    const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(fs, 'lstat').mockImplementation(((p: unknown, ...rest: unknown[]) => {
+      looks.push(path.relative(root, String(p)).split(path.sep).join('/'));
+      return real(p, ...rest);
+    }) as never);
+    try {
+      await write('b/later.md');
+      f.fire('b', 'later.md', 'rename');
+      await f.watcher.whenIdle();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(looks.filter((rel) => rel.startsWith('b/'))).toEqual([]);
+    expect(f.events.at(-1)).toEqual({ type: 'create', path: 'b/later.md' });
+  });
+
   it('a break whose job throws leaves the folder without a watch, retried, not broken', async () => {
     await write('sub/a.md');
     const f = start({ retryMs: BY_HAND });

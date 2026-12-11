@@ -31,11 +31,12 @@ import { invariantViolations, type WatchCounts } from './folder-watch-invariants
  * are on the watcher's own idle signal, bounded.
  */
 
-/** A dozen seeds per mode by default; `FOLDER_WATCH_SEEDS` runs more (a deeper local search). At
- *  1,000, 14 events-mode seeds break F5: a flush whose listing is confirmed after the tick that
- *  reopened the folder's watch could not use its own keeps the stamps with a live watch, and no
- *  later tick drops them (an open defect, older than this test). */
+/** A dozen seeds per mode by default; `FOLDER_WATCH_SEEDS` runs more (a deeper local search). */
 const SEEDS = Number(process.env.FOLDER_WATCH_SEEDS ?? 12);
+/** Seeds run by default besides the first `SEEDS`, each for a case the first dozen miss: 103 and
+ *  170 reach a flush that confirms a listing the reopening tick could not use (its stamps must go,
+ *  F5). */
+const EXTRA_SEEDS = [103, 170];
 const STEPS = 40;
 /** A tick or pass "by hand": the real timers never fire within a scenario. */
 const BY_HAND = 3_600_000;
@@ -412,7 +413,10 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
 
 describe('FolderWatcher, seeded scenarios against the disk and the invariants', () => {
   for (const polling of [false, true]) {
-    for (let seed = 1; seed <= SEEDS; seed++) {
+    const seeds = Array.from({ length: SEEDS }, (_, i) => i + 1);
+    // Seeds found by a deeper run that reach a case the first dozen do not, kept by default.
+    for (const extra of EXTRA_SEEDS) if (!seeds.includes(extra)) seeds.push(extra);
+    for (const seed of seeds) {
       it(`${polling ? 'polling' : 'events'} mode, seed ${seed}`, async () => {
         await scenario(seed, polling);
       });
