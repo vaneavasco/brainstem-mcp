@@ -80,6 +80,10 @@ Limits:
 - Whoever holds an access token can end that client's session (presented as `refresh_token`, or at
   `/oauth/revoke`).
 - A first presentation of a code with a wrong verifier spends the code; the client asks again.
+- A client that sends its own token request for a code a second time (a retry after an answer
+  that was lost on the way) makes a complete, valid second presentation: the server cannot tell
+  it from a stolen code, revokes the tokens of the first exchange, and the owner approves the
+  client again. The log line `oauth authorization code reused; family revoked` shows it happened.
 - A code presented again after its 60 seconds are over is simply unknown: it revokes nothing.
 - A sync client that restores an older state file restores what that file held: tokens revoked
   since then are valid again.

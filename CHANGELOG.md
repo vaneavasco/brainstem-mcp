@@ -39,10 +39,12 @@ All notable changes to brainstem-mcp are recorded here. The format follows
   37,700 notes in 76 folders needed about 37,800 watches against a Linux per-user limit of 65,536,
   and macOS opened one file per note); chokidar is no longer a dependency. With `VAULT_WATCH_POLL_MS`
   set, polling is a timed scan of the folders.
-  - A vault folder that disappears for a moment (renamed away and back, a drive remounting) no
-    longer empties the index: the watcher keeps what it knows, reports the error once, and picks
-    the folder up again (with OS events it looks every 30 seconds; in polling mode at the next
-    pass). A link or a file left at the vault's path is treated the same way: the first look that
+  - A vault folder whose path is gone for a moment (renamed away and back; a drive that takes its
+    path with it when it is disconnected, as on macOS and Windows) no longer empties the index:
+    the watcher keeps what it knows, reports the error once, and picks the folder up again (with
+    OS events it looks every 30 seconds; in polling mode at the next pass). Where the path stays
+    behind as an empty folder (a Linux mount point after an unmount) the index follows the disk,
+    as before: the notes go, and come back when the drive does. A link or a file left at the vault's path is treated the same way: the first look that
     shows the path is not a real folder marks it lost, nothing below it is read from then on, and
     the watcher picks up again when a real folder is back there.
   - A folder it cannot watch (for example at the system's watch limit), or whose watch broke, is
