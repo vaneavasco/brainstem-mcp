@@ -25,7 +25,7 @@ src/auth/store/       FileTokenStore (JSON; one queue for reads and writes, atom
 src/auth/mount.ts     rate limiters, bearer gate, router mounting
 src/mcp/factory.ts    McpServer per request; instructions; brainstem_ping, brainstem_guide
 src/tools/            the 30 vault_* tools (read/write/search/manage/daily/canvas/analytics/graph/query/tx/template)
-src/storage/          LocalFSAdapter, ripgrep-locate.ts (finds a runnable ripgrep: bundled, then PATH, else builtin), path policy (reserved `_brainstem/`), folder-watch (the vault watcher: one OS watch per folder; its pure path, error and `lstat` helpers in folder-watch-helpers), frontmatter, limits, write-gate, transaction,
+src/storage/          LocalFSAdapter, ripgrep-locate.ts (finds a runnable ripgrep: bundled, then PATH, else builtin), path policy (reserved `_brainstem/`), folder-watch (the vault watcher: one OS watch per folder; its pure path, error and `lstat` helpers in folder-watch-helpers; the `Folder` state types and their pure watch/listing transitions in folder-watch-state), frontmatter, limits, write-gate, transaction,
                       local-state (stdio's machine-local state folder), local-peers (instances/<pid>.json, localPeers),
                       local-cache (stdio's machine-local frontmatter-index cache)
 src/vault/            runtime, frontmatter index, note-parse, graph, link-rewrite, query, sections, templates,
