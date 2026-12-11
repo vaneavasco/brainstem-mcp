@@ -16,9 +16,27 @@ import {
   kindOf,
   splitRel,
 } from './folder-watch-helpers.ts';
+import {
+  aliveTick,
+  allClosed,
+  breakAbandoned,
+  breakHandled,
+  countsAsFailed,
+  type DirWatchHandle,
+  due,
+  type Folder,
+  handleOf,
+  inEpisode,
+  resumeReported,
+  watchBroke,
+  watchFailed,
+  watchMissing,
+  watchOpened,
+} from './folder-watch-state.ts';
 import type { ChangeEvent, WatchStats } from './types.ts';
 
 export { isWatchIgnoredPath } from './folder-watch-helpers.ts';
+export type { DirWatchHandle } from './folder-watch-state.ts';
 
 export const WATCH_COALESCE_MS = 100;
 export const POLL_STAT_CONCURRENCY = 32;
@@ -38,11 +56,6 @@ export const WATCH_RESUMED_CODE = 'WATCH_RESUMED';
  *  with a watch: its events say what changed). */
 const NO_STAMP = '';
 
-/** The part of fs.FSWatcher this module uses. */
-export interface DirWatchHandle {
-  on(event: 'error', listener: (error: unknown) => void): unknown;
-  close(): void;
-}
 export type WatchDir = (
   absDir: string,
   listener: (eventType: string, filename: string | null) => void,
@@ -73,100 +86,6 @@ const defaultWatchDir: WatchDir = (absDir, listener) =>
   fsWatch(absDir, { persistent: false, recursive: false }, (eventType, filename) =>
     listener(eventType, filename === null ? null : String(filename)),
   );
-
-/**
- * One tracked folder. Its state, and the watcher's own, obey these invariants whenever the
- * watcher is open and idle (`whenIdle()` has resolved); `tests/storage/folder-watch-invariants.ts`
- * checks every one of them each time a fake-watch scenario waits for the watcher to be idle.
- *
- * The watcher:
- * - W1. Nothing is queued or pending: `queue` is empty, no flush timer, `flushing` is false.
- * - W2. Polling mode: no retry timer; no folder has a handle, `failed`, `stamped`, `held` above
- *   0, `reported.watch` or `reported.resumed`; every known file has a stamp (not `NO_STAMP`).
- * - W3. Events mode: while `rootLost`, or any folder is `due()` (`failed`, `unconfirmed`, or an
- *   open episode), the retry timer is armed. Not the converse: it may stay armed for one tick
- *   after the last folder that was due has been dropped.
- * - W4. Events mode, `rootLost`: every folder is `failed` (has no handle).
- * - W5. `identityOff`: no folder has an `identity`.
- * - W6. The tree is whole: the root is tracked; every other folder's parent is tracked and has
- *   its name in `subs`; every name in a `subs` is a tracked folder.
- *
- * A folder, events mode:
- * - F1. `failed` exactly when `handle` is null.
- * - F2. `held` above 0 only within an episode (`reported.watch`), with a live watch, and below
- *   `settleTicks`.
- * - F3. `reported.resumed` only within an episode (`reported.watch`).
- * - F4. A file's value other than `NO_STAMP` only while `stamped`.
- * - F5. `stamped` with a live watch only while `unconfirmed`: the tick that opened the watch
- *   again could not use its listing, so the folder is due and the next tick compares and drops
- *   the stamps.
- * - F6. A folder other than the root that has not been `listed` knows no files and no
- *   sub-folders (the root keeps what it knew when it is found replaced).
- *
- * `stats().failed` counts the folders that are `failed` or `unconfirmed` (all of them while
- * `rootLost`), so by W3 a count above 0 in events mode means the retry timer is armed.
- */
-interface Folder {
-  /** Vault-relative, forward slashes; '' for the root. */
-  rel: string;
-  abs: string;
-  handle: DirWatchHandle | null;
-  /** Events mode: `dev:ino` of the folder at this path, taken before its watch was opened, so a
-   *  later confirmation that finds another one knows the watch is on a folder that was replaced.
-   *  A staleness check, not a security control. Null in polling mode (every pass lists and
-   *  compares), on a disk without file numbers or without stable ones (`identityOff`), and when
-   *  that `lstat` failed with an error other than gone (the first confirmed listing takes it). */
-  identity: string | null;
-  /** Events mode: true exactly when this folder has no live OS watch. Invariant: no tracked
-   *  folder is ever without a watch with this false; it starts true and only a watch that opens
-   *  clears it (scan, new subfolder, retry), and a handle error, a lost or replaced root, or a
-   *  folder that is not there as a directory when its watch is due sets it. The retry timer
-   *  opens a watch for it. Always false in polling mode. */
-  failed: boolean;
-  /** Events mode, during a watch-failure episode (`reported.watch`): on how many retry ticks the
-   *  watch has been found alive since it was last opened. Only an opening or a break (a lost root
-   *  breaks every watch) sets it back to 0; a tick that lists the folder (an unconfirmed one)
-   *  neither counts nor resets it. The first counted tick reports the resume (once per episode:
-   *  `reported.resumed`); `settleTicks` of them end the episode. */
-  held: number;
-  /** True while this folder's last listing failed or could not be confirmed: what is recorded
-   *  for it may be out of date (for a new folder: nothing is recorded yet). Both modes. */
-  unconfirmed: boolean;
-  /** A listing of this folder has been confirmed at least once (for the root: since it was last
-   *  found replaced). Only such a folder, once dropped or replaced, has its parent listed again
-   *  (`relistParent`) or, for the root, the whole tree retried at once: one confirmed listing
-   *  buys at most one, so a folder that can never be listed (a name the system cannot open
-   *  again, a stale cached listing) costs nothing more. */
-  listed: boolean;
-  /** Regular files by name; the value is the file's stamp (size and modification time) when
-   *  the folder is stamped (`stamping`), else `NO_STAMP`. */
-  files: Map<string, string>;
-  /** Events mode: `files` holds stamps recorded while the folder had no watch, not yet compared
-   *  since its watch opened again. The tick that reopens the watch compares them, then drops
-   *  them (`dropStamps`). */
-  stamped: boolean;
-  subs: Set<string>;
-  /** Which of this folder's other failures have been reported (a failed listing is `unconfirmed`
-   *  itself): each is reported once, when it starts, not on every pass while it lasts. Dropping
-   *  the folder drops them. */
-  reported: Reported;
-}
-
-/** The failures of one folder that have been reported, by kind. */
-interface Reported {
-  /** A polling pass or a retry tick threw while it brought this folder in line (an error of the
-   *  reconcile, not of the disk). Cleared when one gets through. */
-  pass: boolean;
-  /** Events mode: a watch-failure episode is open (its watch could not be opened, or broke).
-   *  Cleared when the watch opened again has held for `settleTicks` ticks. */
-  watch: boolean;
-  /** Events mode: the open episode's resume has been reported. Cleared with `watch`. */
-  resumed: boolean;
-  /** Names in this folder whose last `lstat` failed with an error other than gone. A name is
-   *  cleared when an `lstat` of it works again, when it is deleted, or when a listing of this
-   *  folder no longer has it. */
-  entries: Set<string>;
-}
 
 /** What one `lstat` of a name found. `identity` only in events mode. */
 type Probe =
@@ -222,7 +141,8 @@ type Confirmation = 'real' | 'handled' | 'unconfirmed';
  * | unreadable, unconfirmable | `unconfirmed`: what was read is not used, what is known is    |
  * |                           | kept with its watch, counts in `failed`, reported once        |
  * |                           | (when `unconfirmed` is set; a confirmed listing clears it)    |
- * | not watchable, or its     | `failed`: still listed, counts in `failed`, and compared by   |
+ * | not watchable, or its     | no live watch (`watchMissing`): still listed, counts in       |
+ * |                           | `failed`, and compared by                                     |
  * | watch broke               | stamps like a folder in polling mode (`stamping`: recorded at |
  * |                           | its first listing, or when its watch breaks; every tick, the  |
  * |                           | one that opens the watch again included, reports an `update`  |
@@ -233,11 +153,11 @@ type Confirmation = 'real' | 'handled' | 'unconfirmed';
  * |                           | waits behind a running flush or tick, so the window lasts as  |
  * |                           | long as they take. Within an open episode nothing else        |
  * |                           | reports such an edit; the caller's timed reconcile covers it. |
- * |                           | One episode per failure: reported once                        |
- * |                           | (`reported.watch`), its resume reported once (the first tick  |
- * |                           | that finds the watch opened again alive: `reported.resumed`); |
- * |                           | further breaks are silent until the watch has held for        |
- * |                           | `settleTicks` ticks (`held`)                                  |
+ * |                           | One episode per failure (the watch state `down`/`back`, its   |
+ * |                           | rules in folder-watch-state.ts): reported once, its resume    |
+ * |                           | reported once (the first tick that finds the watch opened     |
+ * |                           | again alive); further breaks are silent until the watch has   |
+ * |                           | held for `settleTicks` ticks                                  |
  * | an entry in it: its       | reported once (the folder's `reported.entries`), its state    |
  * | `lstat` fails (not gone)  | left as it was; cleared when it is found, deleted or unlisted |
  * | brought in line: a pass   | reported once (`reported.pass`), cleared when a pass or tick  |
@@ -281,9 +201,9 @@ export class FolderWatcher {
    *  a listing takes. */
   private flushing = false;
   private pollTimer: NodeJS.Timeout | null = null;
-  /** Events mode: armed while the root is lost or a folder is `failed`, `unconfirmed` or in an
-   *  open watch-failure episode (`due()`). Not counted by `whenIdle()`; a running tick is (it is a
-   *  job on the chain). */
+  /** Events mode: armed while the root is lost or a folder is due (`due`: no live watch,
+   *  `unconfirmed`, or in an open watch-failure episode). Not counted by `whenIdle()`; a running
+   *  tick is (it is a job on the chain). */
   private retryTimer: NodeJS.Timeout | null = null;
   /** True while the vault folder itself is gone: nothing is emitted or forgotten, every folder
    *  counts in `failed`, flushes are skipped; the retry timer (polling: the next pass) looks for
@@ -324,7 +244,7 @@ export class FolderWatcher {
   stats(): WatchStats {
     let failed = 0;
     for (const folder of this.folders.values()) {
-      if (this.rootLost || folder.failed || folder.unconfirmed) failed += 1;
+      if (this.rootLost || countsAsFailed(folder)) failed += 1;
     }
     return {
       mode: this.pollMs === null ? 'events' : 'polling',
@@ -342,7 +262,7 @@ export class FolderWatcher {
     this.flushTimer = null;
     this.pollTimer = null;
     this.retryTimer = null;
-    for (const folder of this.folders.values()) this.closeHandle(folder);
+    for (const folder of this.folders.values()) closeQuietly(handleOf(folder.watch));
     this.folders.clear();
     this.queue.clear();
     this.settle();
@@ -415,13 +335,6 @@ export class FolderWatcher {
     this.fail(error);
   }
 
-  /** The watch of `folder` could not be opened, or broke: the start of an episode. */
-  private reportWatchFailure(folder: Folder, error: unknown): void {
-    if (folder.reported.watch) return;
-    folder.reported.watch = true;
-    this.fail(error);
-  }
-
   /** An `lstat` of the entry `name` in `folder` failed with an error other than gone. */
   private reportEntryFailure(folder: Folder, name: string, error: unknown): void {
     if (folder.reported.entries.has(name)) return;
@@ -450,17 +363,6 @@ export class FolderWatcher {
 
   private ignoredName(parentRel: string, name: string): boolean {
     return isWatchIgnoredPath(childRel(parentRel, name));
-  }
-
-  private closeHandle(folder: Folder): void {
-    const handle = folder.handle;
-    folder.handle = null;
-    if (!handle) return;
-    try {
-      handle.close();
-    } catch {
-      // already closed
-    }
   }
 
   /** `lstat` of a folder: `bigint` in events mode, so its identity can be read. */
@@ -569,12 +471,13 @@ export class FolderWatcher {
     this.armRetry();
   }
 
-  /** Close every watch; in events mode every folder then counts as `failed`. */
+  /** Close every watch; in events mode every folder then counts as `failed`. Like a break of
+   *  each (`allClosed`): an open episode stays open and what it counted starts again. */
   private unwatchAll(): void {
     for (const folder of this.folders.values()) {
-      this.closeHandle(folder);
-      if (this.pollMs === null) folder.failed = true;
-      folder.held = 0; // every watch is broken: what an episode counted starts again
+      const handle = handleOf(folder.watch);
+      folder.watch = allClosed(folder.watch);
+      closeQuietly(handle);
     }
   }
 
@@ -744,13 +647,13 @@ export class FolderWatcher {
    * Events mode: takes the folder's identity, THEN opens its watch, so a folder replaced in
    * between shows up as another identity at the confirmation after its listing. No watch is
    * opened on a path whose `lstat` does not show a directory (gone, a file, a link: a retry never
-   * opens one through a link); the folder then stays `failed` and the timer is armed, and the
+   * opens one through a link); the folder then stays without one and the timer is armed, and the
    * listing that follows decides what it is. An `lstat` that fails with another error leaves the
    * identity unknown and opens the watch. A watch that cannot be opened is reported once per
-   * episode (`reported.watch`), not on every retry.
+   * episode (`watchFailed`), not on every retry.
    */
   private async watchFolder(folder: Folder): Promise<void> {
-    if (this.pollMs !== null || this.closed || folder.handle) return;
+    if (this.pollMs !== null || this.closed || handleOf(folder.watch)) return;
     let isDirectory = true;
     try {
       const st = await fs.lstat(folder.abs, { bigint: true });
@@ -762,8 +665,7 @@ export class FolderWatcher {
     }
     if (!this.maySee(folder)) return;
     if (!isDirectory) {
-      folder.failed = true;
-      this.armRetry();
+      this.armRetry(); // still without a watch: the listing that follows decides what it is
       return;
     }
     try {
@@ -771,12 +673,11 @@ export class FolderWatcher {
         this.onWatchEvent(folder, filename, eventType),
       );
       handle.on('error', (error) => this.onHandleError(folder, handle, error));
-      folder.handle = handle;
-      folder.failed = false;
-      folder.held = 0;
+      folder.watch = watchOpened(folder.watch, handle);
     } catch (error) {
-      folder.failed = true;
-      this.reportWatchFailure(folder, error);
+      const step = watchFailed(folder.watch);
+      folder.watch = step.watch;
+      if (step.report) this.fail(error);
       this.armRetry();
     }
   }
@@ -789,16 +690,14 @@ export class FolderWatcher {
     const folder: Folder = {
       rel,
       abs,
-      handle: null,
+      watch: this.pollMs === null ? { kind: 'none' } : { kind: 'polled' }, // no watch yet
       identity: null,
-      failed: this.pollMs === null, // no watch yet
-      held: 0,
       unconfirmed: false,
       listed: false,
       stamped: false,
       files: new Map(),
       subs: new Set(),
-      reported: { pass: false, watch: false, resumed: false, entries: new Set() },
+      reported: { pass: false, entries: new Set() },
     };
     this.folders.set(rel, folder);
     await this.watchFolder(folder);
@@ -821,10 +720,10 @@ export class FolderWatcher {
   }
 
   /** Whether a listing of `folder` compares its files by stamps: always in polling mode; in events
-   *  mode while it has no watch (`failed`), so that an edit, which a listing alone cannot show, is
-   *  found by the retry tick and not only by the timed reconcile. */
+   *  mode while it has no watch (`watchMissing`), so that an edit, which a listing alone cannot
+   *  show, is found by the retry tick and not only by the timed reconcile. */
   private stamping(folder: Folder): boolean {
-    return this.pollMs !== null || folder.failed || folder.stamped;
+    return this.pollMs !== null || watchMissing(folder.watch) || folder.stamped;
   }
 
   /** Records what `probes` (one `stampAll`, confirmed) found for the files `folder` knows. */
@@ -873,7 +772,7 @@ export class FolderWatcher {
       .filter((f) => f.rel === rel || f.rel.startsWith(prefix))
       .sort(byRel);
     for (const folder of doomed) {
-      this.closeHandle(folder);
+      closeQuietly(handleOf(folder.watch));
       this.folders.delete(folder.rel);
       for (const name of folder.files.keys()) this.emit('delete', childRel(folder.rel, name));
     }
@@ -1100,28 +999,35 @@ export class FolderWatcher {
     }
   }
 
+  /** A watch reported an error: it is closed at once (`watchBroke`), and a job handles the break
+   *  (`handleBreak`). */
   private onHandleError(folder: Folder, handle: DirWatchHandle, error: unknown): void {
-    if (this.closed || folder.handle !== handle) return;
-    this.closeHandle(folder);
-    folder.failed = true;
-    folder.held = 0;
+    if (this.closed || handleOf(folder.watch) !== handle) return;
+    closeQuietly(handle);
+    folder.watch = watchBroke(folder.watch);
     this.run(async () => {
-      if (!this.goesOn(folder)) return;
-      // Without a watch it is compared by stamps; they are taken now, so an edit from here on
-      // shows at the next tick (`failed` is set: `stampAll` stamps).
-      const known = new Map<string, Kind>([...folder.files.keys()].map((name) => [name, 'file']));
-      const probes = await this.stampAll(folder, known);
-      if (!this.goesOn(folder)) return;
-      const confirmation = await this.confirm(folder);
-      // Gone, a link, a file, lost or replaced: dealt with there, nothing more to report.
-      if (confirmation === 'handled') return;
-      if (confirmation === 'real' && probes) this.recordStamps(folder, probes);
-      // Once per episode, not on every break; when the confirmation failed too, its own report
-      // stands for this event.
-      if (confirmation === 'unconfirmed') folder.reported.watch = true;
-      else this.reportWatchFailure(folder, error);
-      this.armRetry();
+      if (!(await this.handleBreak(folder, error))) folder.watch = breakAbandoned(folder.watch);
     });
+  }
+
+  /** The job of a break: takes the stamps (without a watch the folder is compared by them, so an
+   *  edit from here on shows at the next tick), confirms the folder, and opens the episode,
+   *  reporting the break once per episode; when the confirmation failed too, its own report
+   *  stands for it. False when it ended before that: the folder was dropped, or the vault folder
+   *  lost or replaced, which deals with it. */
+  private async handleBreak(folder: Folder, error: unknown): Promise<boolean> {
+    if (!this.goesOn(folder)) return false;
+    const known = new Map<string, Kind>([...folder.files.keys()].map((name) => [name, 'file']));
+    const probes = await this.stampAll(folder, known);
+    if (!this.goesOn(folder)) return false;
+    const confirmation = await this.confirm(folder);
+    if (confirmation === 'handled') return false;
+    if (confirmation === 'real' && probes) this.recordStamps(folder, probes);
+    const step = breakHandled(folder.watch, confirmation === 'real');
+    folder.watch = step.watch;
+    if (step.report) this.fail(error);
+    this.armRetry();
+    return true;
   }
 
   // ---- events mode: the retry timer ----------------------------------------
@@ -1145,9 +1051,9 @@ export class FolderWatcher {
    * - A lost root: nothing is opened or listed unless `lstat` shows a directory at the vault path.
    *   Only a confirmed listing of the root finds it again; if its listing or confirmation fails,
    *   what this tick opened is closed again and nothing more is reported.
-   * - A folder in a watch-failure episode whose watch is alive only counts (`held`): the first
-   *   such tick of the episode reports its resume, `settleTicks` of them in a row end it. Any
-   *   other folder that is `failed` or `unconfirmed` gets its identity and a watch if it has none
+   * - A folder in a watch-failure episode whose watch is alive (`back`) only counts
+   *   (`aliveTick`): the first such tick of the episode reports its resume, `settleTicks` of them
+   *   in a row end it. Any other due folder gets its identity and a watch if it has none
    *   (silently within an episode), and is listed and reconciled; one still without a watch is
    *   also compared by stamps (`stamping`: one `lstat` per file, what a polling pass costs), so
    *   an edit in it is reported at the next tick. A folder whose watch opens again in this tick
@@ -1170,25 +1076,17 @@ export class FolderWatcher {
         if (this.closed) return;
       }
       let resumed = 0;
-      const pending = [...this.folders.values()].filter((f) => this.due(f)).sort(byRel);
+      const pending = [...this.folders.values()].filter(due).sort(byRel);
       for (const folder of pending) {
         // The root comes first; while it is lost no other folder is looked at.
         if (this.closed || (this.rootLost && folder.rel !== '')) return;
         if (!this.live(folder)) continue;
-        const episode = folder.reported.watch;
-        if (episode && !folder.failed && !folder.unconfirmed) {
+        const episode = inEpisode(folder.watch);
+        if (folder.watch.kind === 'back' && !folder.unconfirmed) {
           // The watch opened again in this episode is alive: this tick only counts.
-          folder.held += 1;
-          if (!folder.reported.resumed) {
-            folder.reported.resumed = true;
-            resumed += 1;
-          }
-          if (folder.held >= this.settleTicks) {
-            // Over: a later failure of this watch is a new episode, reported again.
-            folder.reported.watch = false;
-            folder.reported.resumed = false;
-            folder.held = 0;
-          }
+          const step = aliveTick(folder.watch, this.settleTicks);
+          folder.watch = step.watch;
+          if (step.report === 'resume') resumed += 1;
           continue;
         }
         const listingFailed = folder.unconfirmed;
@@ -1201,7 +1099,7 @@ export class FolderWatcher {
           this.reportPassFailure(folder, error);
           // Watched again all the same: its events say what changes from now on (the report
           // makes the caller reconcile what this listing did not get to).
-          if (folder.stamped && folder.handle !== null && !folder.failed) this.dropStamps(folder);
+          if (folder.stamped && handleOf(folder.watch)) this.dropStamps(folder);
           continue;
         }
         if (wasLost && folder.rel === '' && (this.rootLost || !confirmed)) {
@@ -1210,12 +1108,12 @@ export class FolderWatcher {
         }
         if (!confirmed || !this.live(folder)) continue;
         folder.reported.pass = false;
-        const watched = folder.handle !== null && !folder.failed;
+        const watched = handleOf(folder.watch) !== null;
         // Watched again: what was recorded has just been compared; from now on, events.
         if (watched && folder.stamped) this.dropStamps(folder);
         if (wasLost && folder.rel === '') {
           resumed += 1; // the vault folder found again; within an episode this is its resume
-          if (episode) folder.reported.resumed = true;
+          if (episode) folder.watch = resumeReported(folder.watch);
         } else if (listingFailed || (watched && !episode)) {
           // A failed listing had its own report, so its recovery counts whatever the episode;
           // within an episode a watch opened again counts from the next tick on.
@@ -1233,14 +1131,8 @@ export class FolderWatcher {
         );
       }
     } finally {
-      if (this.rootLost || [...this.folders.values()].some((f) => this.due(f))) this.armRetry();
+      if (this.rootLost || [...this.folders.values()].some(due)) this.armRetry();
     }
-  }
-
-  /** Events mode: what a retry tick has to look at: no watch, an unused listing, or an open
-   *  watch-failure episode. */
-  private due(folder: Folder): boolean {
-    return folder.failed || folder.unconfirmed || folder.reported.watch;
   }
 
   // ---- polling mode --------------------------------------------------------
@@ -1277,5 +1169,15 @@ export class FolderWatcher {
       }
       if (this.rootLost) return;
     }
+  }
+}
+
+/** Closes an OS watch, if there is one; a handle that is already closed is no error. */
+function closeQuietly(handle: DirWatchHandle | null): void {
+  if (!handle) return;
+  try {
+    handle.close();
+  } catch {
+    // already closed
   }
 }

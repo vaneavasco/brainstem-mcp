@@ -1,28 +1,17 @@
 import { type FolderWatcher, isWatchIgnoredPath } from '../../src/storage/folder-watch.ts';
+import type { Folder, WatchState } from '../../src/storage/folder-watch-state.ts';
 
 /** `NO_STAMP` in folder-watch.ts: a known file's value while no stamp is kept for it. */
 const NO_STAMP = '';
 
-/** The private state the invariants are about, read the way the watcher tests read it. */
-interface FolderState {
-  rel: string;
-  handle: unknown;
-  identity: string | null;
-  failed: boolean;
-  held: number;
-  unconfirmed: boolean;
-  listed: boolean;
-  stamped: boolean;
-  files: Map<string, string>;
-  subs: Set<string>;
-  reported: { pass: boolean; watch: boolean; resumed: boolean; entries: Set<string> };
-}
-
+/** The watcher's private state the invariants are about, read the way the watcher tests read
+ *  it. The folder's own type is the state module's; its watch states are read here by `kind`,
+ *  not through that module's helpers, so a mistake there cannot hide from this check. */
 interface WatcherState {
   closed: boolean;
   pollMs: number | null;
   settleTicks: number;
-  folders: Map<string, FolderState>;
+  folders: Map<string, Folder>;
   queue: Map<string, unknown>;
   flushTimer: unknown;
   flushing: boolean;
@@ -36,6 +25,12 @@ const parentOf = (rel: string): [string, string] => {
   return slash < 0 ? ['', rel] : [rel.slice(0, slash), rel.slice(slash + 1)];
 };
 
+const liveHandle = (watch: WatchState): unknown =>
+  watch.kind === 'live' || watch.kind === 'back' ? watch.handle : null;
+const missing = (watch: WatchState): boolean =>
+  watch.kind === 'none' || watch.kind === 'broken' || watch.kind === 'down';
+const episode = (watch: WatchState): boolean => watch.kind === 'down' || watch.kind === 'back';
+
 /** What a fake `watchDir` counted, per vault-relative folder path: watches opened and closed. */
 export interface WatchCounts {
   opens: Map<string, number>;
@@ -43,15 +38,17 @@ export interface WatchCounts {
 }
 
 /**
- * The invariants listed at `Folder` in `src/storage/folder-watch.ts` that `watcher` breaks
+ * The invariants listed at `Folder` in `src/storage/folder-watch-state.ts` that `watcher` breaks
  * right now, one line each (empty: none), and three more checked here only:
  * - P1. No tracked folder and no known file has a path the watcher ignores (`isWatchIgnoredPath`:
  *   a dot name at any depth, the reserved name at the root).
  * - P2. With the fake watch's `counts`: for every path, the watches opened minus those closed is
- *   1 exactly when that folder is tracked with a handle, else 0 (no watch handle leaks).
- * - P3. `stats().failed` is what the flags say: every folder while `rootLost`, else the folders
- *   that are `failed` or `unconfirmed`.
- * Call it only while the watcher is open and idle.
+ *   1 exactly when that folder is tracked with a live watch, else 0 (no watch handle leaks).
+ * - P3. `stats().failed` is what the state says: every folder while `rootLost`, else the folders
+ *   whose watch is missing or whose listing is `unconfirmed`.
+ * What the state's types rule out (a handle without a live watch, a tick count or a resume mark
+ * outside an episode) is not checked: it cannot be written down. Call this only while the watcher
+ * is open and idle.
  */
 export function invariantViolations(watcher: FolderWatcher, counts?: WatchCounts): string[] {
   const w = watcher as unknown as WatcherState;
@@ -68,25 +65,25 @@ export function invariantViolations(watcher: FolderWatcher, counts?: WatchCounts
   if (!events) {
     if (w.retryTimer !== null) bad('W2', 'a retry timer is armed in polling mode');
     for (const f of folders) {
-      if (f.handle !== null || f.failed || f.stamped || f.held > 0) {
-        bad('W2', `"${f.rel}" has watch state in polling mode`);
-      }
-      if (f.reported.watch || f.reported.resumed) bad('W2', `"${f.rel}" has an episode`);
+      if (f.watch.kind !== 'polled') bad('W2', `"${f.rel}" has watch state in polling mode`);
+      if (f.stamped) bad('W2', `"${f.rel}" is stamped in polling mode`);
       for (const [name, stamp] of f.files) {
         if (stamp === NO_STAMP) bad('W2', `"${f.rel}/${name}" has no stamp in polling mode`);
       }
     }
+  } else {
+    for (const f of folders) if (f.watch.kind === 'polled') bad('W2', `"${f.rel}" is polled`);
   }
   // W3
   if (events) {
-    const due = folders.filter((f) => f.failed || f.unconfirmed || f.reported.watch);
+    const due = folders.filter((f) => missing(f.watch) || f.unconfirmed || episode(f.watch));
     if ((w.rootLost || due.length > 0) && w.retryTimer === null) {
       bad('W3', `no retry timer, with ${w.rootLost ? 'the root lost' : `"${due[0]?.rel}" due`}`);
     }
   }
   // W4
   if (events && w.rootLost) {
-    for (const f of folders) if (!f.failed) bad('W4', `"${f.rel}" is not failed, root lost`);
+    for (const f of folders) if (liveHandle(f.watch)) bad('W4', `"${f.rel}" is watched, root lost`);
   }
   // W5
   if (w.identityOff) {
@@ -117,29 +114,29 @@ export function invariantViolations(watcher: FolderWatcher, counts?: WatchCounts
     const paths = new Set([...counts.opens.keys(), ...counts.closes.keys()]);
     for (const rel of paths) {
       const live = (counts.opens.get(rel) ?? 0) - (counts.closes.get(rel) ?? 0);
-      const want = w.folders.get(rel)?.handle ? 1 : 0;
+      const folder = w.folders.get(rel);
+      const want = folder && liveHandle(folder.watch) ? 1 : 0;
       if (live !== want) bad('P2', `"${rel}": ${live} watch(es) open, ${want} expected`);
     }
   }
   // P3
   const failed = w.rootLost
     ? folders.length
-    : folders.filter((f) => f.failed || f.unconfirmed).length;
+    : folders.filter((f) => missing(f.watch) || f.unconfirmed).length;
   if (watcher.stats().failed !== failed) {
-    bad('P3', `stats().failed is ${watcher.stats().failed}, the flags say ${failed}`);
+    bad('P3', `stats().failed is ${watcher.stats().failed}, the state says ${failed}`);
   }
   if (!events) return out;
   for (const f of folders) {
     // F1
-    if (f.failed !== (f.handle === null)) {
-      bad('F1', `"${f.rel}": failed ${f.failed}, handle ${f.handle === null ? 'none' : 'open'}`);
-    }
+    if (f.watch.kind === 'broken') bad('F1', `"${f.rel}" is still broken`);
     // F2
-    if (f.held > 0 && !(f.reported.watch && !f.failed && f.held < w.settleTicks)) {
-      bad('F2', `"${f.rel}": held ${f.held}, episode ${f.reported.watch}, failed ${f.failed}`);
+    if (f.watch.kind === 'back') {
+      const { held, resumed } = f.watch;
+      if (held >= w.settleTicks || (held > 0 && !resumed)) {
+        bad('F2', `"${f.rel}": held ${held}, resumed ${resumed}`);
+      }
     }
-    // F3
-    if (f.reported.resumed && !f.reported.watch) bad('F3', `"${f.rel}": resumed, no episode`);
     // F4
     if (!f.stamped) {
       for (const [name, stamp] of f.files) {
@@ -147,7 +144,7 @@ export function invariantViolations(watcher: FolderWatcher, counts?: WatchCounts
       }
     }
     // F5
-    if (f.stamped && !f.failed && !f.unconfirmed) {
+    if (f.stamped && liveHandle(f.watch) && !f.unconfirmed) {
       bad('F5', `"${f.rel}" is stamped with a live watch and a confirmed listing`);
     }
     // F6

@@ -1218,9 +1218,14 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     internals.onRetryTimer();
     await w.whenIdle();
   };
-  /** A folder's count of ticks that found its reopened watch alive (`held`). */
-  const heldOf = (w: FolderWatcher, rel: string) =>
-    (w as unknown as { folders: Map<string, { held: number }> }).folders.get(rel)?.held;
+  /** A folder's count of ticks that found its reopened watch alive (`held` of a `back` watch;
+   *  0 in every other watch state). */
+  const heldOf = (w: FolderWatcher, rel: string) => {
+    const watch = (
+      w as unknown as { folders: Map<string, { watch: { kind: string; held?: number } }> }
+    ).folders.get(rel)?.watch;
+    return watch === undefined ? undefined : (watch.held ?? 0);
+  };
   const codes = (f: Fake) => f.errors.map((e) => (e as NodeJS.ErrnoException).code);
   /** Whether `whenIdle()` resolves within `ms`: false for a watcher that keeps itself busy. */
   const idleWithin = (w: FolderWatcher, ms = 2_000) =>
@@ -1536,12 +1541,18 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     const failFor = ['keep'];
     const f = start({ retryMs: BY_HAND, settleTicks: 10 }, failFor);
     await f.watcher.ready;
-    const keep = () =>
-      (
+    const keep = () => {
+      const folder = (
         f.watcher as unknown as {
-          folders: Map<string, { stamped: boolean; failed: boolean; files: Map<string, string> }>;
+          folders: Map<
+            string,
+            { stamped: boolean; watch: { kind: string }; files: Map<string, string> }
+          >;
         }
       ).folders.get('keep');
+      // `failed`: no live watch (the watch state is neither `live` nor `back`).
+      return folder && { ...folder, failed: !['live', 'back'].includes(folder.watch.kind) };
+    };
     expect(keep()?.stamped).toBe(true);
     // The tick that opens its watch again throws while it brings the folder in line, once.
     type Reconcile = (...args: unknown[]) => Promise<void>;
