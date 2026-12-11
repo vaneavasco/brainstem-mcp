@@ -179,8 +179,8 @@ export class Listing {
     const confirmed = gate.open(folder, 'tracked', await confirm.confirm(folder));
     if (confirmed.kind !== 'seen' || confirmed.value !== 'real') return sealed(null);
     // A new reason not to trust a listing, found in what it holds, is decided here, before the
-    // listing is recorded as confirmed: report it with `confirm.listFailed(folder, error)` and
-    // return `sealed(null)`. The error must not say gone: `listFailed` reads ENOENT and ENOTDIR
+    // listing is recorded as confirmed: report it with `await confirm.listFailed(folder, error)`
+    // and return `sealed(null)`. The error must not say gone: `listFailed` reads ENOENT and ENOTDIR
     // as a folder that went away (it drops the folder, or loses the vault folder).
     folder.listing = listingConfirmed(folder.listing);
     // Added and confirmed: back, not a name to try again.

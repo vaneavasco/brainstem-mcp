@@ -1,11 +1,12 @@
 /**
  * OS watches (events mode): opening one on a folder, and a watch that breaks.
  *
- * Owns: the function that opens a watch (`watchDir`; by default `fs.watch`, the one disk call
- * this module makes). A folder's handle and its watch-failure
- * episode live in its `watch`, written here only through the transitions of
- * folder-watch-state.ts (and by `Tree` when it closes watches, `Retry` when it counts a tick,
- * `VaultRoot` when the vault folder's resume is reported).
+ * Owns: the function that opens a watch (`watchDir`; by default `fs.watch`, the one disk call this
+ * module makes). A folder's handle and its watch-failure episode live in its `watch`, written here
+ * only through the transitions of folder-watch-state.ts (and by `Tree` when it closes watches,
+ * `Retry` when it counts a tick, `VaultRoot` when the vault folder's resume is reported). It also
+ * writes a folder's `reported.entries`, through `Outlet.failEntry` (a file whose stamp a break's
+ * job could not take).
  * May ask: the chain (a break is handled by a job), the gate and the folder reads, the
  * identities, the vault folder's rule (a vault path that is no folder is lost there), the
  * confirmation, the stamp helpers, to report, to arm the retry timer, and to queue an event.
@@ -138,10 +139,9 @@ export class Watches {
 
   /** The job of a break: takes the stamps (without a watch the folder is compared by them, so an
    *  edit from here on shows at the next tick), confirms the folder, and opens the episode,
-   *  reporting the break once per episode, and each file whose stamp could not be taken once;
-   *  when the confirmation failed too, its own report
-   *  stands for it. False when it ended before that: the folder was dropped, or the vault folder
-   *  lost or replaced, which deals with it. */
+   *  reporting the break once per episode, and each file whose stamp could not be taken once; when
+   *  the confirmation failed too, its own report stands for it. False when it ended before that:
+   *  the folder was dropped, or the vault folder lost or replaced, which deals with it. */
   async #handleBreak(folder: Folder, error: unknown): Promise<boolean> {
     const { gate, reads, tree, confirm, outlet, retry } = this.#deps;
     if (!gate.check(folder, 'below')) return false;

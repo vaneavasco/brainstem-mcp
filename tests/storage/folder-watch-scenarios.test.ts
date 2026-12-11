@@ -47,13 +47,13 @@ import { invariantViolations, type WatchCounts } from './folder-watch-invariants
  * result is not used is a step of `Gate.steps` (folder-watch-look.ts). Each listing the watcher
  * gets is sorted and then shuffled by the seed (`inSeedOrder`), so it does not depend on the disk
  * (ext4 lists in hash order, APFS and NTFS by name). A seed fixes the steps; given the same
- * sequence of disk calls, it also fixes which call is held and the order of every listing (both
- * are keyed on the call's number). It does not fix the timing of the real disk and of the 1 ms
- * coalescing timer against the test's own disk calls, so how events are batched into flushes,
- * and with it the sequence of calls, can differ between two runs of one seed (of 300 seeds per mode, about one events-mode record
- * in ten differed between two runs on one machine; none in polling mode). The oracles do not
- * depend on that batching. Waits are on real conditions, bounded; a held call is released by the
- * test, in a `finally` too.
+ * sequence of disk calls, it also fixes which call is held and the order of every listing (both are
+ * keyed on the call's number). It does not fix the timing of the real disk and of the 1 ms
+ * coalescing timer against the test's own disk calls, so how events are batched into flushes, and
+ * with it the sequence of calls, can differ between two runs of one seed (of 300 seeds per mode,
+ * about one events-mode record in ten differed between two runs on one machine; none in polling
+ * mode). The oracles do not depend on that batching. Waits are on real conditions, bounded; a held
+ * call is released by the test, in a `finally` too.
  */
 
 /** A dozen seeds per mode by default; `FOLDER_WATCH_SEEDS` runs more (a deeper local search). */

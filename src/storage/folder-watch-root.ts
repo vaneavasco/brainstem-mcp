@@ -167,12 +167,12 @@ export class VaultRoot {
 
   /**
    * Events mode, once per retry period: one `lstat` of the vault path, compared with the recorded
-   * identity, whether or not anything is due. A vault folder replaced with no event on its watch
-   * (a drive mounted again over the folder an unmount left at the vault path, which keeps the
-   * watch on the covered folder: inotify(7) sends no event for a mount, which
-   * tests/storage/folder-watch-mount.test.ts runs on CI) is handled as any replaced vault folder;
-   * gone, a link or a file
-   * loses it, as any other look does. Nothing while it is lost: the retry tick looks for it then.
+   * identity, whether or not anything is due. A vault folder replaced with no event on its watch (a
+   * drive mounted again over the folder an unmount left at the vault path, which keeps the watch on
+   * the covered folder: inotify(7) sends no event for a mount, as
+   * tests/storage/folder-watch-mount.test.ts showed on CI's Linux runner, with tmpfs) is handled as
+   * any replaced vault folder; gone, a link or a file loses it, as any other look does. Nothing
+   * while it is lost: the retry tick looks for it then.
    */
   async checkPath(): Promise<void> {
     const { chain, tree, identity, gate } = this.#deps;

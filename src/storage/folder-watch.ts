@@ -74,22 +74,22 @@ export interface FolderWatcherOptions {
  * Watches a vault with one non-recursive OS watch per folder (or a timed scan in polling mode).
  * It only ever lists folders and `lstat`s entries and never opens a file. It never walks into an
  * entry that is a link, and it confirms a folder with `lstat` after reading it and before using
- * what it read there (`Confirm.confirm`, which also says what that does not cover). New names
- * enter only from a folder listing, never from an event's file name. The vault path is held to one rule:
+ * what it read there (`Confirm.confirm`, which also says what that does not cover). New names enter
+ * only from a folder listing, never from an event's file name. The vault path is held to one rule:
  * the first disk call that shows it is not a real directory (gone, a link or a file) marks the
  * vault folder lost, and nothing below it is read until a call shows a directory there again
  * (`VaultRoot`, folder-watch-root.ts; a polling pass starts with an `lstat` of it, a retry tick
  * while it is lost with `VaultRoot.retryLost`). One answer of gone is enough, even for an instant:
- * the vault folder is lost until the next retry (events mode: the first one after
- * `firstRetryMs`, 1 s, the ones after it every `retryMs`, 30 s; polling: the next pass), with one
- * report and one resume. Another error (EACCES, EIO) does not lose it. In events mode the vault
- * path is also checked once per retry period whether or not anything is due
- * (`VaultRoot.checkPath`: one `lstat`, its identity compared with the recorded one), so a vault
- * folder replaced with no event on its watch (a drive mounted again over the folder an unmount
- * left at the vault path: inotify(7) sends no event for a mount) is found replaced within a
- * period. A flush lists the folder, except when all of its events since the last flush were of
- * the `change` type and named known entries: those names are `lstat`ed instead
- * (folder-watch-flush.ts). A `rename` event is always answered by a listing.
+ * the vault folder is lost until the next retry (events mode: the first one a second later
+ * (`firstRetryMs`), the ones after it every `retryMs` (30 seconds); polling: the next pass), with
+ * one report and one resume. Another error (EACCES, EIO) does not lose it. In events mode the vault
+ * path is also checked once per retry period whether or not anything is due (`VaultRoot.checkPath`:
+ * one `lstat`, its identity compared with the recorded one), so a vault folder replaced with no
+ * event on its watch (a drive mounted again over the folder an unmount left at the vault path:
+ * inotify(7) sends no event for a mount) is found replaced within a period. A flush lists the
+ * folder, except when all of its events since the last flush were of the `change` type and named
+ * known entries: those names are `lstat`ed instead (folder-watch-flush.ts). A `rename` event is
+ * always answered by a listing.
  *
  * Failure model (events mode; polling mode differs where it says so):
  *

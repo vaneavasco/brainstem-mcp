@@ -4,11 +4,12 @@
  * Owns: `Identity`'s switch-off (`off`); nothing else. With `folder-watch-root.ts` (the vault
  * path's own looks) and `folder-watch-watches.ts` (`fs.watch`) this is the only module that
  * touches the disk (the seam guard checks it): `Reads` for every read a job uses, and
- * `Identity.compare`'s re-reads, which decide only same, replaced or gone and stop once the
- * watcher is closed. A read of `Reads` comes back `Sealed`; the value inside is reached only
- * through `Gate.open`, which first asks whether the folder may still be acted on. A sub-flow whose caller acts on the same folder with its result
- * returns `Sealed` too (`sealed`, no extra microtask turn). Where a caller does not need a result,
- * what follows the `await` is a step of `Gate.steps`, which makes the check before each step.
+ * `Identity.compare`'s re-reads, which decide only same, replaced or gone and stop once the watcher
+ * is closed. A read of `Reads` comes back `Sealed`; the value inside is reached only through
+ * `Gate.open`, which first asks whether the folder may still be acted on. A sub-flow whose caller
+ * acts on the same folder with its result returns `Sealed` too (`sealed`, no extra microtask turn).
+ * Where a caller does not need a result, what follows the `await` is a step of `Gate.steps`, which
+ * makes the check before each step.
  * The type proves that a narrowing happened, not that it was the right one: a cast, a result
  * carried past another `await`, the wrong folder or scope, and a raw `fs` call all compile (the
  * seam guard refuses raw calls in other modules; the scenario test covers the rest).

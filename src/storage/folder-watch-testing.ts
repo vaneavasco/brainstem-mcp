@@ -5,8 +5,9 @@
  *
  * Owns: the map from a watcher to its view. Only `folder-watch.ts` calls `register`;
  * `tests/storage/folder-watch-seam.test.ts` fails if any other source file imports this module.
- * Never: a view changes nothing a watcher decides with, except through those four calls, each of
- * which does what a timer's callback, or a pass run off the chain, does.
+ * Never: a view changes nothing a watcher decides with, except through the three calls that act,
+ * each of which does what a timer's callback, or a pass run off the chain, does; `drained` only
+ * waits.
  */
 import type { FolderWatcher } from './folder-watch.ts';
 import type { ListingState, Reported, WatchState } from './folder-watch-state.ts';
