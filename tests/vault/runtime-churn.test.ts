@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { FrontmatterIndex } from '../../src/vault/frontmatter-index.ts';
 import { VaultGraph } from '../../src/vault/graph.ts';
 import { createLocalRuntime } from '../../src/vault/runtime.ts';
-import { startHarness } from '../tools/harness.ts';
+import { startHarness, text } from '../tools/harness.ts';
 
 let root: string;
 let outside: string;
@@ -132,10 +132,13 @@ const CASES: { seed: number; mode: 'mixed' | 'tools' }[] = [
   { seed: 13, mode: 'tools' },
 ];
 const OPS = 60;
+const MIN_MOVES = 4; // the seeds make 7 to 20 successful moves today
 const NAMES = ['alpha', 'beta', 'Gamma', 'gamma', 'delta', 'eps', 'zeta', 'hub'];
 const FOLDERS = ['a', 'b', 'c/d', 'e'];
 
-/** A small deterministic generator (no Math.random): the same seed is the same run. */
+/** A small deterministic generator (no Math.random). The same seed makes the same decisions, not
+ *  necessarily the same run: which note a tool call finds in the index (and so what the tool does)
+ *  can depend on how far the watcher has got by then. The comparison at the end does not. */
 function rng(seed: number): () => number {
   let state = seed >>> 0;
   return () => {
@@ -186,14 +189,19 @@ describe('tool moves, folder moves and outside churn against a rebuild', () => {
       const r = rng(seed);
       const pick = <T>(items: T[]): T => items[Math.floor(r() * items.length)] as T;
       const body = (): string => {
+        // headings change from one version of a note to the next, so anchored links to it re-resolve
         const parts: string[] = [`# H${Math.floor(r() * 3)}`, 'text ^b1'];
+        for (const section of ['S0', 'S1', 'S2']) if (r() < 0.5) parts.push(`## ${section}`);
         for (let i = 0, n = 1 + Math.floor(r() * 4); i < n; i += 1) {
           const target = pick(NAMES);
-          const style = Math.floor(r() * 5);
+          const style = Math.floor(r() * 7);
           if (style === 0) parts.push(`[[${target}]]`);
           else if (style === 1) parts.push(`[[${pick(FOLDERS)}/${target}|al]]`);
           else if (style === 2) parts.push(`[x](${target}.md)`);
           else if (style === 3) parts.push(`[[${target}#H1]]`);
+          else if (style === 4) parts.push(`[[${target}#S${Math.floor(r() * 3)}]]`);
+          else if (style === 5)
+            parts.push(`[[${target}#S${Math.floor(r() * 3)}|a]] [[${target}#^b1]]`);
           else parts.push(`![[${target}]] #tag/${target.toLowerCase()}`);
         }
         return `${parts.join('\n')}\n`;
@@ -221,6 +229,22 @@ describe('tool moves, folder moves and outside churn against a rebuild', () => {
         h.runtime.graph.backlinks('hub.md'); // built once, before the churn
         const rebuildsBefore = h.runtime.graph.stats().rebuilds;
 
+        // The mix may legitimately be refused: a note another step removed or moved (NOT_FOUND), a
+        // destination another step took (ALREADY_EXISTS), a note an outside edit changed under a
+        // tool's lock (CONFLICT). Any other error is a failure of the tool, not of the mix.
+        const LEGITIMATE = new Set(['NOT_FOUND', 'ALREADY_EXISTS', 'CONFLICT']);
+        let moves = 0;
+        const call = async (name: string, args: Record<string, unknown>): Promise<boolean> => {
+          const result = await h.call(name, args);
+          if (!result.isError) return true;
+          const code = (result.structuredContent as { code?: string } | undefined)?.code;
+          expect(
+            LEGITIMATE.has(code ?? ''),
+            `${name} ${JSON.stringify(args)}: ${text(result)}`,
+          ).toBe(true);
+          return false;
+        };
+
         const notes = async (): Promise<string[]> =>
           (await h.runtime.adapter.list('', { depth: 50, includeDirs: false }))
             .map((e) => e.path)
@@ -230,20 +254,25 @@ describe('tool moves, folder moves and outside churn against a rebuild', () => {
           if (all.length === 0) break;
           const rel = pick(all);
           const abs = path.join(root, ...rel.split('/'));
-          const op = mode === 'tools' ? pick([0, 1, 2, 3, 6, 7]) : Math.floor(r() * 9);
+          const op = mode === 'tools' ? pick([0, 1, 2, 2, 3, 3, 3, 6, 7]) : Math.floor(r() * 10);
           if (op === 0) {
             const to = `${pick(FOLDERS)}/${pick(NAMES)}${Math.floor(r() * 3)}.md`;
-            await h.call('vault_move', { from: rel, to });
+            if (await call('vault_move', { from: rel, to })) moves += 1;
           } else if (op === 1) {
             const dirs = [...new Set(all.map((n) => n.split('/').slice(0, -1).join('/')))].filter(
               (d) => d !== '',
             );
             if (dirs.length > 0) {
               const dir = pick(dirs);
-              await h.call('vault_move', { from: dir, to: `${dir.replace(/\//g, '_')}m${i}` });
+              if (await call('vault_move', { from: dir, to: `${dir.replace(/\//g, '_')}m${i}` })) {
+                moves += 1;
+              }
             }
           } else if (op === 2) {
-            await h.call('vault_write', { path: rel, content: body() });
+            // half of the writes create a note under a name that links point at: a link goes from
+            // unresolved to resolved, from resolved to ambiguous, and back when it goes away again
+            const target = r() < 0.5 ? `${pick(FOLDERS)}/${pick(NAMES)}.md` : rel;
+            await call('vault_write', { path: target, content: body() });
           } else if (op === 3) {
             await saveAtomically(abs, body()); // an outside edit
           } else if (op === 4) {
@@ -253,9 +282,14 @@ describe('tool moves, folder moves and outside churn against a rebuild', () => {
           } else if (op === 5) {
             await fs.rm(abs, { force: true }); // an outside delete
           } else if (op === 6) {
-            await h.call('vault_delete', { path: rel, confirm: true });
+            await call('vault_delete', { path: rel, confirm: true });
           } else if (op === 7) {
-            await h.call('vault_append', { path: rel, content: `[[${pick(NAMES)}]]` });
+            await call('vault_append', { path: rel, content: `[[${pick(NAMES)}]]` });
+          } else if (op === 9) {
+            // an outside program creates a note under a name that links point at
+            const created = path.join(root, pick(FOLDERS), `${pick(NAMES)}.md`);
+            await fs.mkdir(path.dirname(created), { recursive: true });
+            await saveAtomically(created, body());
           } else if (caseKept) {
             const base = path.basename(abs);
             const flipped =
@@ -267,6 +301,10 @@ describe('tool moves, folder moves and outside churn against a rebuild', () => {
           // vary what the watcher sees between two operations (timing, not synchronisation)
           if (r() < 0.3) await new Promise((resolve) => setTimeout(resolve, Math.floor(r() * 120)));
         }
+
+        // the tools did their work: a regression that refused every move would leave the index
+        // and the graph equal to a rebuild and this test green
+        expect(moves, 'successful moves').toBeGreaterThanOrEqual(MIN_MOVES);
 
         // settle: the live index equals a fresh build (true for good once reached: no more churn)
         let fresh = await FrontmatterIndex.build(h.runtime.adapter);
