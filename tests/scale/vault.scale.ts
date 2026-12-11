@@ -188,6 +188,32 @@ Object.assign(out, {
   resolveAfterWriteMs, backlinksAfterAddMs, fullRebuildMs, graphStats, passDuringWatch,
   churnGrowth, planAfterWriteMs, planSources,
 });
+// Polling mode (after the figures above: the change it makes reaches the index), through the adapter as the server uses it: from the subscription to the end of
+// the first pass (one listing per folder and one lstat per file, what every later pass does),
+// then one change made after ready and the time until its event, with the shortest period: at
+// most one period plus one steady pass.
+const { LocalFSAdapter } = await import(${fileUrl('src/storage/local-fs.ts')});
+const { promises: fsp } = await import('node:fs');
+const pollMs = 250;
+const polling = await LocalFSAdapter.create(process.argv[1], { ripgrepPath: null, watchPollMs: pollMs });
+let seen = null;
+const tp = performance.now();
+const stop = polling.watch((e) => { if (e.path === seen) seen = true; });
+let poll;
+try {
+  await polling.watchReady();
+  const readyMs = performance.now() - tp;
+  const mode = polling.watchStats().mode;
+  const target = runtime.index.all()[777].path;
+  seen = target;
+  const tc = performance.now();
+  await fsp.appendFile(process.argv[1] + '/' + target, 'polling pass\\n');
+  for (let i = 0; i < 1200 && seen !== true; i += 1) await new Promise((r) => setTimeout(r, 25));
+  poll = { readyMs, mode, pollMs, changeMs: seen === true ? performance.now() - tc : -1 };
+} finally {
+  stop();
+}
+out.poll = poll;
 await runtime.close();
 console.log(JSON.stringify(out));
 `;
@@ -289,6 +315,7 @@ describe(`a vault of ${NOTES} notes`, () => {
       indexHeap: number;
       withGraphHeap: number;
       watch: { readyMs: number; folders: number };
+      poll: { readyMs: number; mode: string; pollMs: number; changeMs: number };
       resolveAfterWriteMs: number;
       backlinksAfterAddMs: number;
       fullRebuildMs: number;
@@ -305,6 +332,7 @@ describe(`a vault of ${NOTES} notes`, () => {
         `${perNote(m.indexHeap)} B/note heap, ${perNote(m.withGraphHeap)} B/note with the graph · ` +
         `idle reconcile ${Math.round(m.pass.durationMs)} ms · ` +
         `watcher ready in ${Math.round(m.watch.readyMs)} ms over ${m.watch.folders} folders · ` +
+        `polling (${m.poll.pollMs} ms period): first pass ${Math.round(m.poll.readyMs)} ms, a change seen after at most ${Math.round(m.poll.changeMs)} ms · ` +
         `graph: resolve after a write ${Math.round(m.resolveAfterWriteMs)} ms, ` +
         `backlinks after an added note ${Math.round(m.backlinksAfterAddMs)} ms, ` +
         `full rebuild ${Math.round(m.fullRebuildMs)} ms, ` +
@@ -341,6 +369,13 @@ describe(`a vault of ${NOTES} notes`, () => {
     // the generator's folders plus the vault root
     expect(m.watch.folders).toBe(FOLDERS + 1);
     expect(m.watch.readyMs).toBeLessThan(10_000);
+    // One polling pass at 40,000 notes on a local disk: 244, 227 and 244 ms for the first pass and
+    // 278, 255 ms for a change to be seen, with the 250 ms period inside the latter. The bounds
+    // are three times that, to catch a pass that stopped being linear (a rescan per file), not noise.
+    expect(m.poll.mode).toBe('polling');
+    expect(m.poll.readyMs).toBeLessThan(750);
+    expect(m.poll.changeMs).toBeGreaterThan(0); // the change was seen
+    expect(m.poll.changeMs).toBeLessThan(900);
     expect(m.notes).toBe(NOTES + 1);
     expect(m.buildMs).toBeLessThan(240_000);
     // Bounds sit about 1.4x above what this seed measures (2.0 KB serialized, 3.4 KB of heap),
