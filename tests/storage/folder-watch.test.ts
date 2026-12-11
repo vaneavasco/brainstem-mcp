@@ -2905,7 +2905,8 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
       f.fire('', 'a', 'change');
       // Until the job in flight has run out (after close(), whenIdle() does not wait for it).
       for (let i = 0; i < 400 && looks < 2; i++) await new Promise((res) => setTimeout(res, 5));
-      for (let i = 0; i < 1_000 && active() > 0; i++) await new Promise((res) => setImmediate(res));
+      const until = Date.now() + 5_000;
+      while (active() > 0 && Date.now() < until) await new Promise((res) => setTimeout(res, 2));
     } finally {
       spy.mockRestore();
     }

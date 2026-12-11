@@ -15,28 +15,45 @@ import { invariantViolations, type WatchCounts } from './folder-watch-invariants
  * opened, listings and `lstat`s that fail, and the vault folder moved away, replaced and moved
  * back; retry ticks (events mode) and passes (polling mode) are run by hand.
  *
- * The oracle is the disk, not an older version of the watcher:
- * - after every step, once the watcher is idle, every invariant of `invariantViolations` holds;
- * - at the end (the vault folder back, every failure switched off, ticks or passes until nothing
+ * About one step in three lands a second step in the middle of the job the first one starts:
+ * one of the watcher's next few disk calls (which one comes from the seed, never from a clock) is
+ * held before it reaches the disk, and while it is held the vault folder moves or is replaced, a
+ * folder is removed, an event or a watch error arrives, or a retry tick is queued. Every scenario
+ * ends with `close()` in the middle of a job (some of them early, at a step of their own).
+ *
+ * The oracle is the disk and a record of what the watcher did, not an older version of it. Every
+ * disk call the watcher makes through `readdir`, `lstat` and `watchDir` is recorded when it
+ * starts, and so is every event it emits.
+ * - After every step, once the watcher is idle, every invariant of `invariantViolations` holds.
+ * - From a call that shows the vault path is no real folder (gone, a file, a link) until a call
+ *   that shows a real folder there again, nothing below the vault path is listed, `lstat`-ed or
+ *   watched, and nothing is emitted (`belowLostVault`): what keeps the watcher from reading
+ *   through a link left at the vault's path.
+ * - At the end (the vault folder back, every failure switched off, ticks or passes until nothing
  *   is due), the files the watcher reported as present (its events replayed into a set over what
  *   it knew at the start) are the files on disk it should see, nothing counts in `failed`, the
  *   retry timer is not armed, and in events mode one watch is open per folder.
+ * - Once `close()` has returned and the work in flight has run out, no disk call starts, nothing
+ *   is emitted, no watch is open and no timer is armed.
  *
- * It is a net under refactors of what no type enforces (the order of a pass's steps, when stamps
- * are taken and dropped, which folders a tick looks at). It does not catch the removal of any
- * single `goesOn`/`maySee` check after an `await`: the job chain runs one job at a time, so
- * nothing else changes the state while a job waits, and a job that loses the vault folder
- * itself ends in the same state with or without the check. Decisions come from the seed only
- * (no `Math.random`, no clock, nothing that depends on the order a disk lists names in); waits
- * are on the watcher's own idle signal, bounded.
+ * It is a net under refactors of what no type enforces: the order of a pass's steps, when stamps
+ * are taken and dropped, which folders a tick looks at, and the `goesOn`/`maySee` checks after
+ * each `await` (each removal it catches is listed with its seed at `EXTRA_SEEDS` or in the first
+ * dozen). Decisions come from the seed only (no `Math.random`, no clock, nothing that depends on
+ * the order a disk lists names in); waits are on real conditions, bounded; a held call is
+ * released by the test, in a `finally` too.
  */
 
 /** A dozen seeds per mode by default; `FOLDER_WATCH_SEEDS` runs more (a deeper local search). */
 const SEEDS = Number(process.env.FOLDER_WATCH_SEEDS ?? 12);
-/** Seeds run by default besides the first `SEEDS`, each for a case the first dozen miss: 103 and
- *  170 reach a flush that confirms a listing the reopening tick could not use (its stamps must go,
- *  F5). */
-const EXTRA_SEEDS = [103, 170];
+/** Seeds run by default besides the first `SEEDS`, each for a case the first dozen miss:
+ *  - 98, 170: a flush confirms a listing the reopening tick could not use (its stamps must go, F5);
+ *  - 149 (events): a link takes the vault path between a confirmation's two re-reads of its
+ *    identity;
+ *  - 31 (events): close() while a watch is being opened (after its `lstat`, before `watchDir`);
+ *  - 77 (events): the vault folder found lost by a sub-folder's listing in the middle of its
+ *    parent's reconcile. */
+const EXTRA_SEEDS = [31, 77, 98, 149, 170];
 const STEPS = 40;
 /** A tick or pass "by hand": the real timers never fire within a scenario. */
 const BY_HAND = 3_600_000;
@@ -119,6 +136,36 @@ async function visibleFiles(root: string): Promise<string[]> {
   return out.sort();
 }
 
+/** One thing the watcher did, in the order it did it. `vault`: what a call on the vault path
+ *  itself showed when it ended (`a folder` only from an `lstat`; `not a folder`: gone, a file
+ *  or a link). */
+interface Entry {
+  kind: 'readdir' | 'lstat' | 'watchDir' | 'event' | 'vault';
+  rel: string;
+  note?: string;
+}
+
+/**
+ * The rule that keeps the watcher from reading through a link left at the vault's path: from the
+ * call that shows the vault path is not a real folder until a call that shows a real folder there
+ * again, nothing below it is listed, `lstat`-ed or watched, and nothing is emitted. One line per
+ * breach.
+ */
+function belowLostVault(record: readonly Entry[]): string[] {
+  const out: string[] = [];
+  const show = (x: Entry) => `${x.kind} ${x.rel}${x.note ? ` (${x.note})` : ''}`;
+  let lostAt = -1;
+  record.forEach((e, i) => {
+    if (e.kind === 'vault') lostAt = e.note === 'a folder' ? -1 : i;
+    else if (lostAt >= 0 && (e.kind === 'event' || e.rel !== '')) {
+      // With what led to it: the calls up to the one that showed the vault path is no folder.
+      const before = record.slice(Math.max(0, lostAt - 3), lostAt + 1).map(show);
+      out.push(`#${i} ${show(e)}, after #${lostAt}: ${before.join(' | ')}`);
+    }
+  });
+  return out;
+}
+
 interface FakeHandle {
   listener: (type: string, name: string | null) => void;
   onError?: (error: unknown) => void;
@@ -152,28 +199,79 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
   }
 
   let rules: Rule[] = [];
-  const injected = (op: Rule['op'], p: unknown): Error | null => {
-    const rel = path.relative(root, String(p)).split(path.sep).join('/');
+  const relOf = (p: unknown) => path.relative(root, String(p)).split(path.sep).join('/');
+  const injected = (op: Rule['op'], rel: string): Error | null => {
     const rule = rules.find((x) => x.op === op && x.rel === rel && x.left > 0);
     if (!rule) return null;
     rule.left -= 1;
     return Object.assign(new Error(`injected ${rule.code}`), { code: rule.code });
   };
-  vi.spyOn(fs, 'readdir').mockImplementation(((p: unknown, ...rest: unknown[]) => {
-    const e = injected('readdir', p);
-    return e ? Promise.reject(e) : realReaddir(p, ...rest);
-  }) as never);
-  vi.spyOn(fs, 'lstat').mockImplementation(((p: unknown, ...rest: unknown[]) => {
-    const e = injected('lstat', p);
-    return e ? Promise.reject(e) : realLstat(p, ...rest);
-  }) as never);
+  // Everything the watcher does through its injected functions, in order: each disk call when it
+  // starts, what each call on the vault path itself showed when it ended, and each event.
+  const record: Entry[] = [];
+  // A chosen disk call is held before it reaches the disk, so that a step lands in the middle of
+  // the job that made it. Chosen by its number (from the seed), never by time; released by the
+  // test, in a `finally` too.
+  // From the held call on, every call waits (in order) until the release, and calls already on
+  // their way to the disk (`inFlight`) are let finish before the step in the middle runs: what
+  // the disk shows each call is then the same on every run.
+  let calls = 0;
+  let holdAt: number | null = null;
+  let holding = false;
+  let inFlight = 0;
+  const waiting: (() => void)[] = [];
+  let onHeld: (() => void) | null = null;
+  const release = () => {
+    holdAt = null;
+    holding = false;
+    for (const go of waiting.splice(0)) go();
+  };
+  const diskCall = async (
+    op: Rule['op'],
+    p: unknown,
+    real: () => Promise<unknown>,
+  ): Promise<unknown> => {
+    const rel = relOf(p);
+    record.push({ kind: op, rel });
+    calls += 1;
+    if (holdAt === calls) {
+      holdAt = null;
+      holding = true;
+      onHeld?.();
+    }
+    if (holding) await new Promise<void>((go) => waiting.push(go));
+    const e = injected(op, rel);
+    try {
+      if (e) throw e;
+      inFlight += 1;
+      const result = await real().finally(() => {
+        inFlight -= 1;
+      });
+      if (rel === '' && op === 'lstat') {
+        const isDir = (result as { isDirectory(): boolean }).isDirectory();
+        record.push({ kind: 'vault', rel, note: isDir ? 'a folder' : 'not a folder' });
+      }
+      return result;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (rel === '' && (code === 'ENOENT' || code === 'ENOTDIR')) {
+        record.push({ kind: 'vault', rel, note: 'not a folder' });
+      }
+      throw error;
+    }
+  };
+  vi.spyOn(fs, 'readdir').mockImplementation(((p: unknown, ...rest: unknown[]) =>
+    diskCall('readdir', p, () => realReaddir(p, ...rest))) as never);
+  vi.spyOn(fs, 'lstat').mockImplementation(((p: unknown, ...rest: unknown[]) =>
+    diskCall('lstat', p, () => realLstat(p, ...rest))) as never);
 
   const failFor = new Set<string>();
   const handles = new Map<string, FakeHandle>();
   const counts: WatchCounts = { opens: new Map(), closes: new Map() };
   const bump = (m: Map<string, number>, k: string) => m.set(k, (m.get(k) ?? 0) + 1);
   const watchDir: WatchDir = (abs, listener) => {
-    const rel = path.relative(root, abs).split(path.sep).join('/');
+    const rel = relOf(abs);
+    record.push({ kind: 'watchDir', rel });
     if (failFor.has(rel)) throw Object.assign(new Error('no watch'), { code: 'ENOSPC' });
     bump(counts.opens, rel);
     const h: FakeHandle = { listener, closed: false, abs, ino: inoOf(abs), wentAway: false };
@@ -201,16 +299,24 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
     settleTicks: 3,
     onChange: (e) => {
       log.push(`${e.type} ${e.path}`);
+      record.push({ kind: 'event', rel: e.path, note: e.type });
       if (e.type === 'delete') present.delete(e.path);
       else present.add(e.path);
     },
     onError: (e) => log.push(`error ${(e as NodeJS.ErrnoException).code ?? (e as Error).message}`),
   });
   const internals = w as unknown as {
+    active: number;
+    flushTimer: NodeJS.Timeout | null;
+    pollTimer: NodeJS.Timeout | null;
     retryTimer: NodeJS.Timeout | null;
     onRetryTimer(): void;
     pass(): Promise<void>;
   };
+  // Decisions about stepping into a running job come from a second stream, so the steps the
+  // first one picks stay what they were for every seed.
+  const r2 = rng(seed * 7919 + 17);
+  const pick2 = <T>(xs: readonly T[]): T => xs[Math.floor(r2() * xs.length)] as T;
   const where = (step: string) => `seed ${seed} ${polling ? 'polling' : 'events'}, ${step}`;
   const idle = async (step: string) => {
     const done = await Promise.race([
@@ -219,15 +325,16 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
     ]);
     expect(done, `${where(step)}: idle`).toBe(true);
     expect(invariantViolations(w, counts), `${where(step)}\n${log.join('\n')}`).toEqual([]);
+    expect(belowLostVault(record), `${where(step)}\n${log.join('\n')}`).toEqual([]);
   };
-  const tick = async () => {
-    if (polling) {
-      await internals.pass();
-      return;
-    }
+  /** A retry tick (events mode: queued on the job chain) or a pass (polling: the promise of the
+   *  pass itself, which is not on the chain). */
+  const tick = (): Promise<void> => {
+    if (polling) return internals.pass();
     if (internals.retryTimer) clearTimeout(internals.retryTimer);
     internals.retryTimer = null;
     internals.onRetryTimer();
+    return Promise.resolve();
   };
   /** What the OS does for a watch whose own folder was removed, moved or replaced (its folder is
    *  no longer the one at its path): one event on that watch. Without it a watch on a folder
@@ -245,12 +352,129 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
   };
   const parentOf = (d: string) => (d.includes('/') ? d.slice(0, d.lastIndexOf('/')) : '');
   const nameOf = (d: string) => d.slice(d.lastIndexOf('/') + 1);
+  const openWatches = () =>
+    [...handles]
+      .filter(([, h]) => !h.closed)
+      .map(([rel]) => rel)
+      .sort(); // the order watches were opened in follows the order the disk lists names in
+  let rootIs: 'here' | 'away' | 'link' | 'file' | 'other' = 'here';
+  const moveVaultAway = async (kind: 'away' | 'link' | 'file' | 'other') => {
+    await fs.rename(root, away);
+    if (kind === 'link') await fs.symlink(away, root, 'junction');
+    if (kind === 'file') await fs.writeFile(root, 'not a folder');
+    if (kind === 'other') {
+      await fs.mkdir(path.join(root, 'b'), { recursive: true });
+      await fs.writeFile(path.join(root, 'other.md'), 'o');
+    }
+    rootIs = kind;
+  };
+  const moveVaultBack = async () => {
+    if (rootIs === 'other') await fs.rm(root, { recursive: true, force: true });
+    else await fs.rm(root, { force: true });
+    await fs.rename(away, root);
+    rootIs = 'here';
+  };
+  /** Arms the hold `1..spread` disk calls ahead; resolves when that call is held. */
+  const holdSoon = (spread: number): Promise<void> => {
+    holdAt = calls + 1 + Math.floor(r2() * spread);
+    return new Promise<void>((res) => {
+      onHeld = res;
+    });
+  };
+  /** Waits until the held call is reached (true) or the work it was armed for ended (false). */
+  const reached = (heldNow: Promise<void>, pending: Promise<unknown>) =>
+    Promise.race([
+      heldNow.then(async () => {
+        const until = Date.now() + 5_000; // bounded; the calls on their way decide nothing here
+        while (inFlight > 0 && Date.now() < until) await new Promise((res) => setTimeout(res, 1));
+        return true;
+      }),
+      Promise.all([pending, w.whenIdle()]).then(() => false),
+    ]);
+  /** While a job is held in the middle: what else happens meanwhile, from the second stream. */
+  const interfere = async (): Promise<string> => {
+    const done: string[] = [];
+    const n = 1 + Math.floor(r2() * 2);
+    for (let j = 0; j < n; j++) {
+      const what = pick2(
+        polling
+          ? (['vault', 'rmdir'] as const)
+          : (['vault', 'rmdir', 'event', 'break', 'tick'] as const),
+      );
+      if (what === 'vault') {
+        if (rootIs === 'here') {
+          const kind = pick2(
+            canLink ? (['away', 'link', 'file'] as const) : (['away', 'file'] as const),
+          );
+          await moveVaultAway(kind);
+          done.push(`vault folder -> ${kind}`);
+        } else {
+          await moveVaultBack();
+          done.push('vault folder back');
+        }
+      } else if (what === 'rmdir') {
+        const d = pick2(POOL.slice(0, 5));
+        if (rootIs === 'here')
+          await fs.rm(path.join(root, ...d.split('/')), { recursive: true, force: true });
+        done.push(`rmdir ${d}`);
+      } else {
+        const open = openWatches();
+        const rel = open.length > 0 ? pick2(open) : null;
+        if (what === 'event' && rel !== null) handles.get(rel)?.listener('rename', null);
+        if (what === 'break' && rel !== null) {
+          handles.get(rel)?.onError?.(Object.assign(new Error('broke'), { code: 'EBROKE' }));
+        }
+        if (what === 'tick') void tick();
+        done.push(what === 'tick' ? 'tick' : `${what} on ${rel}`);
+      }
+    }
+    selfEvents();
+    return done.join(', ');
+  };
+  /**
+   * `close()` while a job is held (or at once, if none is), then: once the work in flight has run
+   * out, nothing more starts, nothing is emitted, no watch is open and no timer is armed.
+   */
+  const closeNow = async (step: string, pending: Promise<unknown>) => {
+    w.close();
+    const mark = record.length;
+    release();
+    await Promise.race([
+      pending.catch(() => undefined),
+      new Promise((res) => setTimeout(res, 5_000)),
+    ]);
+    // The work in flight runs out on the disk's time: waited for, bounded (5 s), never decided by.
+    const until = Date.now() + 5_000;
+    while (internals.active > 0 && Date.now() < until) {
+      await new Promise((res) => setTimeout(res, 2));
+    }
+    const detail = `${where(`${step}, after close()`)}\n${log.join('\n')}`;
+    expect(internals.active, detail).toBe(0);
+    for (let i = 0; i < 10; i++) await new Promise((res) => setImmediate(res));
+    // A call that started before close() may still end after it; nothing may start.
+    expect(
+      record.slice(mark).filter((e) => e.kind !== 'vault'),
+      detail,
+    ).toEqual([]);
+    expect(openWatches(), detail).toEqual([]);
+    expect([internals.flushTimer, internals.retryTimer, internals.pollTimer], detail).toEqual([
+      null,
+      null,
+      null,
+    ]);
+    expect(belowLostVault(record), detail).toEqual([]);
+  };
 
+  // Some scenarios end early: `close()` in the middle of a job at a step of their own.
+  const closeAtStep = r2() < 0.25 ? 10 + Math.floor(r2() * (STEPS - 10)) : -1;
   try {
     await w.ready;
     await idle('ready');
-    let rootIs: 'here' | 'away' | 'link' | 'file' | 'other' = 'here';
     for (let i = 0; i < STEPS; i++) {
+      // About one step in three lands a second step in the middle of the job the first starts.
+      const midJob = i === closeAtStep || r2() < 0.3;
+      const heldNow = midJob ? holdSoon(6) : null;
+      let pending: Promise<unknown> = Promise.resolve();
       const x = r();
       const dirs = [''];
       if (rootIs === 'here') {
@@ -260,11 +484,8 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
       const at = (name: string) => path.join(root, ...folder.split('/').filter(Boolean), name);
       let step: string;
       if (rootIs !== 'here' && x < 0.55) {
-        if (rootIs === 'other') await fs.rm(root, { recursive: true, force: true });
-        else await fs.rm(root, { force: true });
-        await fs.rename(away, root);
         step = `vault folder back from ${rootIs}`;
-        rootIs = 'here';
+        await moveVaultBack();
         fire('', pick(FILES), 'rename');
       } else if (rootIs === 'here' && x < 0.16) {
         const name = pick(FILES);
@@ -311,11 +532,7 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
         fire(parentOf(d), nameOf(d), 'rename');
         if (r() < 0.5) fire(d, null, 'rename');
       } else if (x < 0.6) {
-        // Sorted: the order watches were opened in follows the order the disk lists names in.
-        const open = [...handles]
-          .filter(([, h]) => !h.closed)
-          .map(([rel]) => rel)
-          .sort();
+        const open = openWatches();
         const rel = open.length > 0 ? pick(open) : null;
         step = `watch of ${rel} breaks`;
         if (rel !== null) {
@@ -342,20 +559,13 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
         if (r() < 0.5) fire(parentOf(d), nameOf(d) || null, 'rename');
       } else if (x < 0.85) {
         step = polling ? 'pass' : 'tick';
-        await tick();
+        pending = tick();
       } else if (rootIs === 'here' && x < 0.93) {
         const kinds = canLink
           ? (['away', 'link', 'file', 'other'] as const)
           : (['away', 'file', 'other'] as const);
         const kind = pick(kinds);
-        await fs.rename(root, away);
-        if (kind === 'link') await fs.symlink(away, root, 'junction');
-        if (kind === 'file') await fs.writeFile(root, 'not a folder');
-        if (kind === 'other') {
-          await fs.mkdir(path.join(root, 'b'), { recursive: true });
-          await fs.writeFile(path.join(root, 'other.md'), 'o');
-        }
-        rootIs = kind;
+        await moveVaultAway(kind);
         step = `vault folder -> ${kind}`;
         fire('', pick(FILES), 'rename');
         if (r() < 0.5) fire('a', null, 'rename');
@@ -367,17 +577,28 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
         fire(d, named, type);
       }
       log.push(`-- ${i} ${step}`);
+      if (heldNow) {
+        selfEvents(); // the OS's events for this step arrive before the job is held, as usual
+        if (await reached(heldNow, pending)) {
+          if (i === closeAtStep) {
+            log.push(`   (in the middle of its job: close())`);
+            await closeNow(`${i} ${step}`, Promise.all([pending, w.whenIdle()]));
+            return;
+          }
+          log.push(`   (in the middle of its job: ${await interfere()})`);
+        }
+        release();
+      }
+      await pending;
       selfEvents();
       await idle(`${i} ${step}`);
     }
     // The end: the vault folder back, every failure switched off, then ticks (passes) until
     // nothing is due and the timer is not armed, bounded.
-    if (rootIs === 'other') await fs.rm(root, { recursive: true, force: true });
-    else if (rootIs !== 'here') await fs.rm(root, { force: true });
     rules = [];
     failFor.clear();
     if (rootIs !== 'here') {
-      await fs.rename(away, root);
+      await moveVaultBack();
       // As the step that moves it back: events mode notices a vault folder swapped back only
       // through its watch (a documented limit), so its watch reports something.
       fire('', 'n0.md', 'rename');
@@ -403,7 +624,55 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
       const open = [...handles.values()].filter((h) => !h.closed).length;
       expect(open, detail).toBe(stats.folders);
     }
+    // The last step: a job started and held at one of its first disk calls, then `close()`.
+    const heldNow = holdSoon(5);
+    let pending: Promise<unknown> = Promise.resolve();
+    const last = polling
+      ? 'pass'
+      : pick2([
+          'vault event',
+          'new folder',
+          'break',
+          'change on known names',
+          'sub-folder replaced, change',
+          'sub-folder replaced, nameless',
+        ] as const);
+    // Names the vault folder holds now, sorted (the disk's order is no decision).
+    const atVault = ((await realReaddir(root)) as string[])
+      .filter((n) => !n.startsWith('.') && n !== '_brainstem')
+      .sort();
+    const subs = atVault.filter((n) => n === 'a' || n === 'b');
+    if (last === 'pass') pending = internals.pass();
+    else if (last === 'vault event') fire('', null, 'rename');
+    else if (last === 'new folder') {
+      await fs.mkdir(path.join(root, 'b', 'e', 'f'), { recursive: true });
+      await fs.writeFile(path.join(root, 'b', 'e', 'f', 'n0.md'), 'f');
+      fire('b', 'e', 'rename');
+      fire('b/e', 'f', 'rename');
+    } else if (last === 'break') {
+      const open = openWatches();
+      const rel = open.length > 0 ? pick2(open) : '';
+      handles.get(rel)?.onError?.(Object.assign(new Error('broke'), { code: 'EBROKE' }));
+    } else if (last === 'change on known names') {
+      // Every name known: the flush takes the `lstat` route, one `lstat` per name.
+      for (const name of atVault) fire('', name, 'change');
+    } else {
+      // Another folder under a known name: the old one moved aside (a dot name, never seen), so
+      // the new one cannot get the old one's file number back.
+      const sub = subs.length > 0 ? pick2(subs) : null;
+      if (sub !== null) {
+        await fs.rename(path.join(root, sub), path.join(root, `.old-${sub}`));
+        await fs.mkdir(path.join(root, sub));
+        await fs.writeFile(path.join(root, sub, 'n0.md'), 'new');
+      }
+      if (last === 'sub-folder replaced, change') fire('', sub, 'change');
+      else fire('', null, 'rename');
+    }
+    log.push(`-- last: ${last}, then close()`);
+    await reached(heldNow, pending);
+    await closeNow(`last: ${last}`, Promise.all([pending, w.whenIdle()]));
   } finally {
+    release();
     w.close();
     vi.restoreAllMocks();
     await fs.rm(root, { recursive: true, force: true });
