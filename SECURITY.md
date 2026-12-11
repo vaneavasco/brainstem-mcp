@@ -110,7 +110,9 @@ only lists folders and `lstat`s entries and never opens a file; it does not walk
 is a link, and each time it has read a folder, the vault root included (a listing, or `lstat`s of
 names in it), it `lstat`s the folder itself again and uses what it read only if the folder is still
 a real directory, so a listing made through a link is thrown away; a vault root that is not one (a
-link or a file at the vault path) is kept and retried, never followed and never dropped; it takes
+link or a file at the vault path) is kept and retried, never followed and never dropped: the first
+look that shows the vault path is not a real directory marks it lost, and nothing below it is read
+until a look shows a directory there again; it takes
 new names only from a folder's listing and skips dot names and the reserved name; the index asks
 the adapter before it adds anything).
 
