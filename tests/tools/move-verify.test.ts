@@ -639,7 +639,18 @@ async function uniqueOnDisk(root: string, file: string): Promise<boolean> {
 async function saveAtomically(abs: string, content: string): Promise<void> {
   const tmp = path.join(path.dirname(abs), `.${path.basename(abs)}.save.tmp`);
   await fs.writeFile(tmp, content);
-  await fs.rename(tmp, abs);
+  // On Windows a rename over a file whose handle is held for a moment (the watcher's) fails
+  // EPERM/EBUSY/EACCES, as the adapter's own renameWithRetry knows: a few short retries.
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await fs.rename(tmp, abs);
+      return;
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      if (attempt >= 5 || !['EPERM', 'EBUSY', 'EACCES'].includes(code ?? '')) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 10 * attempt));
+    }
+  }
 }
 
 const linksToTarget = (d: Doc) => d.tokens.some((t) => TARGET_LINKS.has(t));
