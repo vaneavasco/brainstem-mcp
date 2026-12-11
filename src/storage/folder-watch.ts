@@ -403,6 +403,7 @@ export class FolderWatcher {
     if (fresh === folder.identity) return 'same';
     const reread: (string | null)[] = [];
     for (let i = 0; i < 2; i++) {
+      if (this.closed) return 'same'; // nothing more is read once the watcher is closed
       let st: BigIntStats;
       try {
         st = await fs.lstat(folder.abs, { bigint: true });

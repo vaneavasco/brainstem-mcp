@@ -2882,6 +2882,38 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     await fs.rename(`${root}-away`, root);
   });
 
+  it("close() while a folder's identity is being re-read starts no further read", async () => {
+    await write('a/n.md');
+    const f = start({ retryMs: BY_HAND });
+    await f.watcher.ready;
+    // Another folder under the known name `a` (the old one moved aside, so it cannot hand its
+    // file number on): a `change` event naming `a` makes the flush read its identity, find it
+    // changed, and read it twice more.
+    await fs.rename(path.join(root, 'a'), path.join(root, '.old-a'));
+    await write('a/m.md');
+    let looks = 0;
+    const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(fs, 'lstat').mockImplementation(((p: unknown, ...rest: unknown[]) => {
+      if (path.resolve(String(p)) === path.join(root, 'a')) {
+        looks += 1;
+        if (looks === 2) f.watcher.close(); // during the first re-read
+      }
+      return real(p, ...rest);
+    }) as never);
+    const active = () => (f.watcher as unknown as { active: number }).active;
+    try {
+      f.fire('', 'a', 'change');
+      // Until the job in flight has run out (after close(), whenIdle() does not wait for it).
+      for (let i = 0; i < 400 && looks < 2; i++) await new Promise((res) => setTimeout(res, 5));
+      for (let i = 0; i < 1_000 && active() > 0; i++) await new Promise((res) => setImmediate(res));
+    } finally {
+      spy.mockRestore();
+    }
+    expect(active()).toBe(0);
+    expect(looks).toBe(2);
+    expect(f.events).toEqual([]);
+  });
+
   it('a vault folder replaced while a subfolder answers gone is handled as a replaced root', async () => {
     await write('a.md');
     await write('sub/b.md');
