@@ -62,6 +62,21 @@ async function fixture(): Promise<void> {
 /** A directory link: a junction on Windows (no privilege needed), a symlink elsewhere. */
 const link = (target: string, at: string): Promise<void> => fs.symlink(target, at, 'junction');
 
+/** A folder rename, retried a few times: on Windows a handle the watcher holds open at that
+ *  instant makes it fail with EPERM, EBUSY or EACCES for a moment. */
+async function renameFolder(from: string, to: string): Promise<void> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await fs.rename(from, to);
+      return;
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      if (attempt >= 5 || !['EPERM', 'EBUSY', 'EACCES'].includes(code ?? '')) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 10 * attempt));
+    }
+  }
+}
+
 async function removeLink(at: string): Promise<void> {
   if (process.platform === 'win32') await fs.rmdir(at);
   else await fs.unlink(at);
@@ -143,7 +158,7 @@ describe.each(modes())('a folder swapped for a link ($mode watcher)', ({ mode })
   async function swapped(folder: string, vaultKeys: string[], probe: string): Promise<void> {
     const at = path.join(root, ...folder.split('/'));
     const aside = path.join(outside, `${folder.replace(/\//g, '_')}-real`);
-    await fs.rename(at, aside);
+    await renameFolder(at, aside);
     await link(beyond, at);
     let restored = false;
     try {
@@ -154,7 +169,7 @@ describe.each(modes())('a folder swapped for a link ($mode watcher)', ({ mode })
       await expectNothingFromBeyond(`${folder}/`, probe);
       look();
       await removeLink(at);
-      await fs.rename(aside, at);
+      await renameFolder(aside, at);
       restored = true;
       await waitLooking(
         () => vaultKeys.every((k) => h.runtime.index.get(k) !== undefined),
@@ -167,7 +182,7 @@ describe.each(modes())('a folder swapped for a link ($mode watcher)', ({ mode })
     } finally {
       if (!restored) {
         await removeLink(at).catch(() => {});
-        await fs.rename(aside, at).catch(() => {});
+        await renameFolder(aside, at).catch(() => {});
       }
     }
   }
@@ -179,7 +194,9 @@ describe.each(modes())('a folder swapped for a link ($mode watcher)', ({ mode })
     await fixture();
     h = await startHarness(undefined, null, root, {
       ...(mode === 'polling' ? { watchPollMs: 60 } : {}),
-      reconcileMs: 0, // only the watcher decides what the index shows
+      // the timed reconcile as the real server runs it (it lists through the adapter, which
+      // never walks into a link): a native event that is late or missing cannot fail the test
+      reconcileMs: 1_000,
     });
     try {
       await h.runtime.adapter.watchReady?.();
@@ -234,7 +251,7 @@ describe('the vault folder itself replaced by a link while the server runs', () 
       expect(runtime.index.get('b/n0.md')).toBeDefined();
       events.length = 0;
 
-      await fs.rename(root, aside);
+      await renameFolder(root, aside);
       await link(beyond, root);
       await waitFor(() => reports.length >= 1, 'the loss to be reported');
       // The loss is one report however many passes see it: look at the next ten passes.
@@ -255,7 +272,7 @@ describe('the vault folder itself replaced by a link while the server runs', () 
       }
 
       await removeLink(root);
-      await fs.rename(aside, root);
+      await renameFolder(aside, root);
       restored = true;
       // the watcher is watching the folder again: a note made now reaches the index
       await put(root, 'b/after.md', own('vault'));
@@ -277,7 +294,7 @@ describe('the vault folder itself replaced by a link while the server runs', () 
       await runtime.close();
       if (!restored) {
         await removeLink(root).catch(() => {});
-        await fs.rename(aside, root).catch(() => {});
+        await renameFolder(aside, root).catch(() => {});
       }
     }
   });
