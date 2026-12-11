@@ -261,6 +261,22 @@ describe('vault_move: a read that fails after the rename does not fail the move'
     expect(await read('x.md')).toBe('X [[g/n]]\n');
   });
 
+  it('a folder move whose lost note shares its bare name with another note names the path', async () => {
+    await h.call('vault_write', { path: 'f/n.md', content: 'N\n' });
+    await h.call('vault_write', { path: 'a.md', content: 'see [[n]]\n' });
+    // During the rename f/n.md leaves the index and cannot be read back at g/n.md, and another
+    // note called n appears: the bare name `n` now resolves ("resolved") to z/n.md alone, which
+    // is not the note that moved.
+    afterAdapterMove(async () => {
+      h.runtime.index.remove('f/n.md');
+      failReadOnce('g/n.md');
+      await toolWrite('z/n.md', 'other N\n');
+    });
+    const body = await move('f', 'g');
+    expect(body.failed).toEqual([]);
+    expect(await read('a.md')).toBe('see [[g/n]]\n');
+  });
+
   it('a single-file move whose new path cannot be read or hashed still rewrites the links', async () => {
     await h.call('vault_write', { path: 'b.md', content: 'B\n' });
     await h.call('vault_write', { path: 'a.md', content: 'see [[b]]\n' });

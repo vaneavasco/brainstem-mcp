@@ -324,7 +324,7 @@ export async function applyLinkRewrites(
   const failed: { path: string; error: string }[] = [...plan.failed];
 
   if (rewritesBySource.size > 0) {
-    // Is the moved note/asset's bare basename still the only one in the vault after the move?
+    // Does the moved note/asset's bare basename still lead to it, and to it alone, after the move?
     // (Reuses VaultGraph's own resolution rules instead of re-implementing them.) Computed once
     // per distinct new path before the loop: the loop's own writes never change which names exist.
     const basenameUnique = new Map<string, boolean>();
@@ -332,7 +332,10 @@ export async function applyLinkRewrites(
       for (const { newPath } of rewrites) {
         if (basenameUnique.has(newPath)) continue;
         const bare = isMarkdownPath(newPath) ? baseName(newPath.slice(0, -3)) : baseName(newPath);
-        basenameUnique.set(newPath, graph.resolve(bare, newPath).status === 'resolved');
+        // Unique only when the bare name leads to the moved file itself: it can resolve to
+        // another note when the moved one is not in the index at this moment.
+        const lead = graph.resolve(bare, newPath);
+        basenameUnique.set(newPath, lead.status === 'resolved' && lead.path === newPath);
       }
     }
 
