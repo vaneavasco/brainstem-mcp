@@ -2191,7 +2191,7 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     let n2Looks = 0;
     const realLstat = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
     const lstatSpy = vi.spyOn(fs, 'lstat').mockImplementation(((p: unknown, ...rest: unknown[]) => {
-      if (swapped && String(p).includes('n2')) n2Looks += 1;
+      if (swapped && path.relative(root, String(p)).split(path.sep)[0] === 'n2') n2Looks += 1;
       return realLstat(p, ...rest);
     }) as never);
     try {
