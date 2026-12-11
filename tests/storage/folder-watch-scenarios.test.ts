@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { DirWatchHandle, WatchDir } from '../../src/storage/folder-watch.ts';
 import { FolderWatcher, WATCH_RESUMED_CODE } from '../../src/storage/folder-watch.ts';
+import { sharedWatchDir, type WatchTree } from '../../src/storage/folder-watch-shared.ts';
 import { testView } from '../../src/storage/folder-watch-testing.ts';
 import { invariantViolations, type WatchCounts } from './folder-watch-invariants.ts';
 
@@ -41,6 +42,14 @@ import { invariantViolations, type WatchCounts } from './folder-watch-invariants
  *   each named where it is decided (`edited`, `unreported`).
  * - Once `close()` has returned and the work in flight has run out, no disk call starts, nothing
  *   is emitted, no watch is open and no timer is armed (the vault path check's included).
+ *
+ * Events mode runs twice: with one fake OS watch per folder, and with `sharedWatchDir` (the
+ * Windows watch, folder-watch-shared.ts) between one fake recursive OS watch on the vault folder
+ * and the watcher (`shared`). There the fake OS names what changed by its path relative to the
+ * vault folder, for whatever is at that path when the event is made, and the registry routes it;
+ * an event without a name, a break and a folder's own going away come from the one OS watch, as
+ * it is the only one there is (see `fire`, `breakWatch`, `selfEvents`). The same invariants and
+ * the same edit oracle hold, and the one OS watch is open exactly while a folder is registered.
  *
  * It is a net under refactors of what no type enforces: the order of a pass's steps, when stamps
  * are taken and dropped, which folders a tick looks at, and that what follows an `await` whose
@@ -284,10 +293,17 @@ function inSeedOrder(seed: number, call: number, listing: unknown): unknown {
   return out;
 }
 
-async function scenario(seed: number, polling: boolean): Promise<void> {
+/** `events`: one fake OS watch per folder; `polling`; `shared`: events mode over one fake
+ *  recursive OS watch on the vault folder, handed out per folder by `sharedWatchDir`. */
+type Variant = 'events' | 'polling' | 'shared';
+const PREFIX: Record<Variant, string> = { events: 'e', polling: 'p', shared: 's' };
+
+async function scenario(seed: number, variant: Variant): Promise<void> {
+  const polling = variant === 'polling';
+  const shared = variant === 'shared';
   const r = rng(seed);
   const pick = <T>(xs: readonly T[]): T => xs[Math.floor(r() * xs.length)] as T;
-  const root = path.join(base, `${polling ? 'p' : 'e'}${seed}`);
+  const root = path.join(base, `${PREFIX[variant]}${seed}`);
   const away = `${root}-away`;
   await fs.mkdir(path.join(root, 'a', 'c'), { recursive: true });
   await fs.mkdir(path.join(root, 'b'));
@@ -371,21 +387,54 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
   const handles = new Map<string, FakeHandle>();
   const counts: WatchCounts = { opens: new Map(), closes: new Map() };
   const bump = (m: Map<string, number>, k: string) => m.set(k, (m.get(k) ?? 0) + 1);
+  // The shared variant's fake OS: one recursive watch on the vault folder at a time (`tree`, the
+  // last one opened; `osWatches`, every one). While `failFor` holds any path the system refuses it,
+  // as it refuses a per-folder watch for a path in `failFor`.
+  interface FakeTree {
+    listener: (type: string, name: string | null) => void;
+    onError?: (error: unknown) => void;
+    closed: boolean;
+  }
+  const osWatches: FakeTree[] = [];
+  let tree: FakeTree | null = null;
+  const watchTree: WatchTree = (_absRoot, listener) => {
+    if (failFor.size > 0) throw Object.assign(new Error('no watch'), { code: 'ENOSPC' });
+    const t: FakeTree = { listener, closed: false };
+    osWatches.push(t);
+    tree = t;
+    return {
+      on: (_event, l) => {
+        t.onError = l;
+      },
+      close: () => {
+        t.closed = true;
+      },
+    };
+  };
+  const registry = shared ? sharedWatchDir({ root, watchTree }) : null;
+  const liveTree = (): FakeTree | null => (tree && !tree.closed ? tree : null);
   const watchDir: WatchDir = (abs, listener) => {
     const rel = relOf(abs);
     record.push({ kind: 'watchDir', rel });
-    if (failFor.has(rel)) throw Object.assign(new Error('no watch'), { code: 'ENOSPC' });
+    // Shared: a registration, which throws only when the one OS watch had to be opened and
+    // could not be.
+    const inner = registry ? registry(abs, listener) : null;
+    if (!registry && failFor.has(rel)) {
+      throw Object.assign(new Error('no watch'), { code: 'ENOSPC' });
+    }
     bump(counts.opens, rel);
     const h: FakeHandle = { listener, closed: false, abs, ino: inoOf(abs), wentAway: false };
     handles.set(rel, h);
     const handle: DirWatchHandle = {
-      on: (_event, l) => {
+      on: (event, l) => {
         h.onError = l;
+        inner?.on(event, l);
       },
       close: () => {
         if (h.closed) return;
         h.closed = true;
         bump(counts.closes, rel);
+        inner?.close();
       },
     };
     return handle;
@@ -423,7 +472,20 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
   const pick3 = <T>(xs: readonly T[]): T => xs[Math.floor(r3() * xs.length)] as T;
   // A fourth for the vault path check (events mode), as a step and in the middle of a job.
   const r4 = rng(seed * 15_485_863 + 7);
-  const where = (step: string) => `seed ${seed} ${polling ? 'polling' : 'events'}, ${step}`;
+  const where = (step: string) => `seed ${seed} ${variant}, ${step}`;
+  /** Shared variant: what is wrong with the fake OS watches, one line each (empty: nothing). At
+   *  most one is open, and one is open exactly while a folder is registered. */
+  const treeViolations = (): string[] => {
+    if (!shared) return [];
+    const open = osWatches.filter((t) => !t.closed).length;
+    const registered = openWatches().length > 0;
+    const out: string[] = [];
+    if (open > 1) out.push(`${open} OS watches open`);
+    if (registered !== (open === 1)) {
+      out.push(`${open} OS watch(es) open with ${openWatches().length} folder(s) registered`);
+    }
+    return out;
+  };
   const idle = async (step: string) => {
     const done = await Promise.race([
       w.whenIdle().then(() => true),
@@ -432,6 +494,7 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
     expect(done, `${where(step)}: idle`).toBe(true);
     expect(invariantViolations(w, counts), `${where(step)}\n${log.join('\n')}`).toEqual([]);
     expect(belowLostVault(record), `${where(step)}\n${log.join('\n')}`).toEqual([]);
+    expect(treeViolations(), `${where(step)}\n${log.join('\n')}`).toEqual([]);
   };
   /** A retry tick (events mode: queued on the job chain) or a pass (polling: the promise of the
    *  pass itself, which is not on the chain). */
@@ -444,21 +507,43 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
    *  no longer the one at its path): one event on that watch. Without it a watch on a folder
    *  that is gone would stay silent, which no system does. */
   // It comes in one of three forms, from the seed: named with the folder's own name (Linux), an
-  // error of the watch (Windows), or without a name. All three lead to a listing.
+  // error of the watch (Windows), or without a name. All three lead to a listing. Shared: the one
+  // OS watch names the folder by its path (its parent hears of it), or fails (every folder hears
+  // of it), or sends an event without a name (to every folder); the vault folder has no path
+  // relative to itself, so its named form is the nameless one.
   const selfEvents = () => {
     for (const [rel, h] of [...handles].sort(([a], [b]) => (a < b ? -1 : 1))) {
       if (h.closed || h.wentAway || inoOf(h.abs) === h.ino) continue;
       h.wentAway = true;
       const form = pick3(['named', 'error', 'nameless'] as const);
-      if (form === 'named') h.listener('rename', rel === '' ? path.basename(root) : nameOf(rel));
-      else if (form === 'error') {
-        h.onError?.(Object.assign(new Error('the watched folder went away'), { code: 'EPERM' }));
-      } else h.listener('rename', null);
+      const gone = () =>
+        Object.assign(new Error('the watched folder went away'), { code: 'EPERM' });
+      if (shared) {
+        if (form === 'named' && rel !== '') fire(parentOf(rel), nameOf(rel), 'rename');
+        else if (form === 'error') liveTree()?.onError?.(gone());
+        else fire(rel, null, 'rename');
+      } else if (form === 'named') {
+        h.listener('rename', rel === '' ? path.basename(root) : nameOf(rel));
+      } else if (form === 'error') h.onError?.(gone());
+      else h.listener('rename', null);
     }
   };
+  /** An event the OS makes for `name` in the folder at `rel` (null: one without a name). Shared:
+   *  the one OS watch names it by its path relative to the vault folder. */
   const fire = (rel: string, name: string | null, type: 'rename' | 'change') => {
+    if (shared) {
+      const osName = name === null ? null : path.join(...rel.split('/').filter(Boolean), name);
+      liveTree()?.listener(type, osName);
+      return;
+    }
     const h = handles.get(rel);
     if (h && !h.closed) h.listener(type, name);
+  };
+  /** The watch of `rel` breaks. Shared: the one OS watch breaks, under every folder. */
+  const breakWatch = (rel: string) => {
+    const broke = Object.assign(new Error('broke'), { code: 'EBROKE' });
+    if (shared) liveTree()?.onError?.(broke);
+    else handles.get(rel)?.onError?.(broke);
   };
   /** The last change of content of each file a step changed (overwritten, appended to, or
    *  replaced by a rename): where the record stood then, and the documented window, if any, that
@@ -629,10 +714,8 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
       } else {
         const open = openWatches();
         const rel = open.length > 0 ? pick2(open) : null;
-        if (what === 'event' && rel !== null) handles.get(rel)?.listener('rename', null);
-        if (what === 'break' && rel !== null) {
-          handles.get(rel)?.onError?.(Object.assign(new Error('broke'), { code: 'EBROKE' }));
-        }
+        if (what === 'event' && rel !== null) fire(rel, null, 'rename');
+        if (what === 'break' && rel !== null) breakWatch(rel);
         if (what === 'tick') void tick();
         done.push(what === 'tick' ? 'tick' : `${what} on ${rel}`);
       }
@@ -670,6 +753,7 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
       detail,
     ).toEqual([]);
     expect(openWatches(), detail).toEqual([]);
+    expect(osWatches.filter((t) => !t.closed).length, `${detail}\nOS watches open`).toBe(0);
     expect(
       [internals.flushArmed, internals.retryArmed, internals.pollArmed, internals.pathCheckArmed],
       detail,
@@ -761,7 +845,7 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
         const rel = open.length > 0 ? pick(open) : null;
         step = `watch of ${rel} breaks`;
         if (rel !== null) {
-          handles.get(rel)?.onError?.(Object.assign(new Error('broke'), { code: 'EBROKE' }));
+          breakWatch(rel);
           broke = rel;
         }
       } else if (x < 0.65) {
@@ -830,7 +914,7 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
         const open = openWatches();
         if (open.length > 0) {
           broke = open[Math.floor(r4() * open.length)] as string;
-          handles.get(broke)?.onError?.(Object.assign(new Error('broke'), { code: 'EBROKE' }));
+          breakWatch(broke);
           log.push(`-- ${i}+ watch of ${broke} breaks`);
           await idle(`${i}+ watch of ${broke} breaks`);
         }
@@ -881,6 +965,7 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
       expect(internals.retryArmed, detail).toBe(false);
       const open = [...handles.values()].filter((h) => !h.closed).length;
       expect(open, detail).toBe(stats.folders);
+      expect(treeViolations(), detail).toEqual([]);
     }
     // The last step: a job started and held at one of its first disk calls, then `close()`.
     const heldNow = holdSoon(5);
@@ -910,7 +995,7 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
     } else if (last === 'break') {
       const open = openWatches();
       const rel = open.length > 0 ? pick2(open) : '';
-      handles.get(rel)?.onError?.(Object.assign(new Error('broke'), { code: 'EBROKE' }));
+      breakWatch(rel);
     } else if (last === 'change on known names') {
       // Every name known: the flush takes the `lstat` route, one `lstat` per name.
       for (const name of atVault) fire('', name, 'change');
@@ -939,10 +1024,7 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
     const traceDir = process.env.FOLDER_WATCH_TRACE;
     if (traceDir) {
       const lines = [...record.map((e) => `${e.kind} ${e.rel} ${e.note ?? ''}`), '--', ...log];
-      await fs.writeFile(
-        path.join(traceDir, `${polling ? 'p' : 'e'}${seed}.txt`),
-        lines.join('\n'),
-      );
+      await fs.writeFile(path.join(traceDir, `${PREFIX[variant]}${seed}.txt`), lines.join('\n'));
     }
     await settled(() => fs.rm(root, { recursive: true, force: true }));
     await settled(() => fs.rm(away, { recursive: true, force: true }));
@@ -951,13 +1033,16 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
 }
 
 describe('FolderWatcher, seeded scenarios against the disk and the invariants', () => {
-  for (const polling of [false, true]) {
+  const variants: Variant[] = ['events', 'polling', 'shared'];
+  for (const variant of variants) {
     const seeds = Array.from({ length: SEEDS }, (_, i) => i + 1);
     // Seeds found by a deeper run that reach a case the first dozen do not, kept by default.
     for (const extra of EXTRA_SEEDS) if (!seeds.includes(extra)) seeds.push(extra);
     for (const seed of seeds) {
-      it(`${polling ? 'polling' : 'events'} mode, seed ${seed}`, async () => {
-        await scenario(seed, polling);
+      const name =
+        variant === 'shared' ? 'events mode over one shared OS watch' : `${variant} mode`;
+      it(`${name}, seed ${seed}`, async () => {
+        await scenario(seed, variant);
       });
     }
   }
