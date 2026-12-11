@@ -392,7 +392,8 @@ export class FolderWatcher {
    * The two re-reads agree: that is the folder there now (`replaced` if it is not the recorded
    * one; it may have been replaced twice). All three differ: the disk gives no stable identity,
    * and identities are switched off for this watcher (`identityOff`), with nothing reported.
-   * Otherwise nothing is decided now (`same`). A re-read that fails says the folder is gone.
+   * Otherwise nothing is decided now (`same`). A re-read that fails as gone, or finds a link or a
+   * file there, says the folder is gone.
    */
   private async compareIdentity(
     folder: Folder,
@@ -402,11 +403,21 @@ export class FolderWatcher {
     if (fresh === folder.identity) return 'same';
     const reread: (string | null)[] = [];
     for (let i = 0; i < 2; i++) {
+      let st: BigIntStats;
       try {
-        reread.push(identityOf(await fs.lstat(folder.abs, { bigint: true })));
+        st = await fs.lstat(folder.abs, { bigint: true });
       } catch (error) {
         return isGone(error) ? { gone: error } : 'same';
       }
+      // A link or a file there now: no folder at all, whatever its identity.
+      if (!st.isDirectory()) {
+        return {
+          gone: Object.assign(new Error('A link or a file is where a folder was.'), {
+            code: 'ENOTDIR',
+          }),
+        };
+      }
+      reread.push(identityOf(st));
     }
     const [second, third] = reread;
     if (second === third) return second === folder.identity ? 'same' : 'replaced';

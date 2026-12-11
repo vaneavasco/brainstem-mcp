@@ -2838,6 +2838,50 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     expect(f.events).toEqual([{ type: 'create', path: 'sub/later.md' }]);
   });
 
+  it("a re-read of a folder's identity that finds a link there is not taken as the same folder", async (ctx) => {
+    // Decided before the spy exists.
+    if (!(await canLink())) ctx.skip();
+    await write('a.md');
+    await write('sub/s.md');
+    const f = start({ retryMs: BY_HAND });
+    await f.watcher.ready;
+    // The vault folder's recorded identity no longer matches (as after a replacement), so its
+    // next confirmation reads the identity twice more; between those two re-reads a link takes
+    // the vault folder's place.
+    const vault = (
+      f.watcher as unknown as { folders: Map<string, { identity: string | null }> }
+    ).folders.get('');
+    if (vault) vault.identity = '0:0';
+    let rootLooks = 0;
+    const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(fs, 'lstat').mockImplementation((async (
+      p: unknown,
+      ...rest: unknown[]
+    ) => {
+      if (path.resolve(String(p)) === root) {
+        rootLooks += 1;
+        if (rootLooks === 3) {
+          await fs.rename(root, `${root}-away`);
+          await fs.symlink(`${root}-away`, root, 'junction');
+        }
+      }
+      return real(p, ...rest);
+    }) as never);
+    try {
+      f.fire('', 'a.md', 'rename');
+      await f.watcher.whenIdle();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(rootLooks).toBeGreaterThanOrEqual(3);
+    // The vault path is no folder: the vault folder is lost, nothing read there is used.
+    expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 2 });
+    expect(codes(f)).toEqual(['ENOTDIR']);
+    expect(f.events).toEqual([]);
+    await fs.rm(root, { force: true });
+    await fs.rename(`${root}-away`, root);
+  });
+
   it('a vault folder replaced while a subfolder answers gone is handled as a replaced root', async () => {
     await write('a.md');
     await write('sub/b.md');
