@@ -30,6 +30,7 @@ const liveHandle = (watch: WatchState): unknown =>
 const missing = (watch: WatchState): boolean =>
   watch.kind === 'none' || watch.kind === 'broken' || watch.kind === 'down';
 const episode = (watch: WatchState): boolean => watch.kind === 'down' || watch.kind === 'back';
+const unconfirmed = (f: Folder): boolean => f.listing === 'unlistedFailed' || f.listing === 'stale';
 
 /** What a fake `watchDir` counted, per vault-relative folder path: watches opened and closed. */
 export interface WatchCounts {
@@ -76,7 +77,7 @@ export function invariantViolations(watcher: FolderWatcher, counts?: WatchCounts
   }
   // W3
   if (events) {
-    const due = folders.filter((f) => missing(f.watch) || f.unconfirmed || episode(f.watch));
+    const due = folders.filter((f) => missing(f.watch) || unconfirmed(f) || episode(f.watch));
     if ((w.rootLost || due.length > 0) && w.retryTimer === null) {
       bad('W3', `no retry timer, with ${w.rootLost ? 'the root lost' : `"${due[0]?.rel}" due`}`);
     }
@@ -122,7 +123,7 @@ export function invariantViolations(watcher: FolderWatcher, counts?: WatchCounts
   // P3
   const failed = w.rootLost
     ? folders.length
-    : folders.filter((f) => missing(f.watch) || f.unconfirmed).length;
+    : folders.filter((f) => missing(f.watch) || unconfirmed(f)).length;
   if (watcher.stats().failed !== failed) {
     bad('P3', `stats().failed is ${watcher.stats().failed}, the state says ${failed}`);
   }
@@ -144,11 +145,12 @@ export function invariantViolations(watcher: FolderWatcher, counts?: WatchCounts
       }
     }
     // F5
-    if (f.stamped && liveHandle(f.watch) && !f.unconfirmed) {
+    if (f.stamped && liveHandle(f.watch) && !unconfirmed(f)) {
       bad('F5', `"${f.rel}" is stamped with a live watch and a confirmed listing`);
     }
     // F6
-    if (f.rel !== '' && !f.listed && (f.files.size > 0 || f.subs.size > 0)) {
+    const neverListed = f.listing === 'unlisted' || f.listing === 'unlistedFailed';
+    if (f.rel !== '' && neverListed && (f.files.size > 0 || f.subs.size > 0)) {
       bad('F6', `"${f.rel}" knows entries without a confirmed listing`);
     }
   }

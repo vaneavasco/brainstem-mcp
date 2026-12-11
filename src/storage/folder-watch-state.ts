@@ -203,13 +203,13 @@ export function resumeReported(watch: WatchState): WatchState {
  * - F1. Its watch is not `broken`: the job that handles a break always ends that state.
  * - F2. A `back` watch has held fewer than `settleTicks` ticks, and above 0 only once `resumed`.
  * - F4. A file's value other than `NO_STAMP` only while `stamped`.
- * - F5. `stamped` with a live watch only while `unconfirmed`: the tick that opened the watch
- *   again could not use its listing, so the folder is due and the next tick compares and drops
- *   the stamps.
- * - F6. A folder other than the root that has not been `listed` knows no files and no
+ * - F5. `stamped` with a live watch only while its listing is unconfirmed: the tick that opened
+ *   the watch again could not use its listing, so the folder is due and the next tick compares
+ *   and drops the stamps.
+ * - F6. A folder other than the root that was never listed (`listedOnce`) knows no files and no
  *   sub-folders (the root keeps what it knew when it is found replaced).
  *
- * `stats().failed` counts the folders whose watch is missing or whose listing is `unconfirmed`
+ * `stats().failed` counts the folders whose watch is missing or whose listing is unconfirmed
  * (all of them while `rootLost`), so by W3 a count above 0 in events mode means the retry timer
  * is armed.
  */
@@ -226,15 +226,9 @@ export interface Folder {
    *  compares), on a disk without file numbers or without stable ones (`identityOff`), and when
    *  that `lstat` failed with an error other than gone (the first confirmed listing takes it). */
   identity: string | null;
-  /** True while this folder's last listing failed or could not be confirmed: what is recorded
-   *  for it may be out of date (for a new folder: nothing is recorded yet). Both modes. */
-  unconfirmed: boolean;
-  /** A listing of this folder has been confirmed at least once (for the root: since it was last
-   *  found replaced). Only such a folder, once dropped or replaced, has its parent listed again
-   *  (`relistParent`) or, for the root, the whole tree retried at once: one confirmed listing
-   *  buys at most one, so a folder that can never be listed (a name the system cannot open
-   *  again, a stale cached listing) costs nothing more. */
-  listed: boolean;
+  /** Where its listings stand (`ListingState`). Assigned only from what a transition of this
+   *  module returns. */
+  listing: ListingState;
   /** Regular files by name; the value is the file's stamp (size and modification time) when
    *  the folder is stamped (`stamping`), else `NO_STAMP`. */
   files: Map<string, string>;
@@ -243,7 +237,7 @@ export interface Folder {
    *  them (`dropStamps`). */
   stamped: boolean;
   subs: Set<string>;
-  /** Which of this folder's other failures have been reported (a failed listing is `unconfirmed`
+  /** Which of this folder's other failures have been reported (a failed listing is its `listing`
    *  itself, a failed watch is its `watch` episode): each is reported once, when it starts, not
    *  on every pass while it lasts. Dropping the folder drops them. */
   reported: Reported;
@@ -263,10 +257,86 @@ export interface Reported {
 /** Events mode: what a retry tick has to look at: no watch, an unused listing, or an open
  *  watch-failure episode. */
 export function due(folder: Folder): boolean {
-  return watchMissing(folder.watch) || folder.unconfirmed || inEpisode(folder.watch);
+  return watchMissing(folder.watch) || unconfirmed(folder.listing) || inEpisode(folder.watch);
 }
 
 /** Counts in `stats().failed` (outside a lost root, when every folder does). */
 export function countsAsFailed(folder: Folder): boolean {
-  return watchMissing(folder.watch) || folder.unconfirmed;
+  return watchMissing(folder.watch) || unconfirmed(folder.listing);
+}
+
+/** A folder just added at `rel`: nothing listed, no watch yet (`polled` in polling mode). */
+export function newFolder(rel: string, abs: string, eventsMode: boolean): Folder {
+  return {
+    rel,
+    abs,
+    watch: eventsMode ? { kind: 'none' } : { kind: 'polled' },
+    identity: null,
+    listing: 'unlisted',
+    files: new Map(),
+    stamped: false,
+    subs: new Set(),
+    reported: { pass: false, entries: new Set() },
+  };
+}
+
+/**
+ * Where a folder's listings stand. Both modes.
+ * - `unlisted`: no listing of it has been confirmed, and none failed: a folder just added, or
+ *   the vault folder found replaced (the folder there now has not been listed yet).
+ * - `unlistedFailed`: no listing confirmed, and the last one failed or could not be confirmed;
+ *   nothing is recorded for it.
+ * - `current`: its last listing was confirmed.
+ * - `stale`: confirmed before, but its last listing failed or could not be confirmed: what is
+ *   recorded for it may be out of date.
+ * The two failed states are "unconfirmed": the folder counts in `failed`, is due, and the
+ * failure was reported when it began. Only a folder that had a confirmed listing (`current`,
+ * `stale`), once dropped or replaced, has its parent listed again or, for the vault folder, the
+ * whole tree retried at once: one confirmed listing buys at most one, so a folder that can never
+ * be listed costs nothing more.
+ */
+export type ListingState = 'unlisted' | 'unlistedFailed' | 'current' | 'stale';
+
+/** The last listing failed or could not be confirmed. */
+export function unconfirmed(listing: ListingState): boolean {
+  return listing === 'unlistedFailed' || listing === 'stale';
+}
+
+/** A listing of it was confirmed once (for the vault folder: since it was last found replaced). */
+export function listedOnce(listing: ListingState): boolean {
+  return listing === 'current' || listing === 'stale';
+}
+
+/** A listing of the folder was confirmed. */
+export function listingConfirmed(_listing: ListingState): ListingState {
+  return 'current';
+}
+
+/** A listing of the folder, or the confirmation after it, failed. Reported when the failure
+ *  begins, not on every attempt while it lasts. */
+export function listingFailed(listing: ListingState): {
+  listing: ListingState;
+  report: boolean;
+} {
+  switch (listing) {
+    case 'unlisted':
+      return { listing: 'unlistedFailed', report: true };
+    case 'current':
+      return { listing: 'stale', report: true };
+    default:
+      return { listing, report: false };
+  }
+}
+
+/** The vault folder was found replaced: the folder at its path now has not been listed, whatever
+ *  was confirmed of the one before. */
+export function vaultFolderReplaced(listing: ListingState): ListingState {
+  switch (listing) {
+    case 'current':
+      return 'unlisted';
+    case 'stale':
+      return 'unlistedFailed';
+    default:
+      return listing;
+  }
 }

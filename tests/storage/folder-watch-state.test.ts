@@ -5,7 +5,13 @@ import {
   breakAbandoned,
   breakHandled,
   type DirWatchHandle,
+  type ListingState,
+  listedOnce,
+  listingConfirmed,
+  listingFailed,
   resumeReported,
+  unconfirmed,
+  vaultFolderReplaced,
   type WatchState,
   type WatchStep,
   watchBroke,
@@ -243,5 +249,47 @@ describe('the watch state of a folder', () => {
     for (let i = 0; i < SETTLE; i++) take(aliveTick(watch, SETTLE));
     expect(reports).toEqual(['failure', 'resume']);
     expect(show(watch)).toBe('live@h2');
+  });
+});
+
+describe('the listing state of a folder', () => {
+  const LISTINGS: ListingState[] = ['unlisted', 'unlistedFailed', 'current', 'stale'];
+  const table = (apply: (l: ListingState) => unknown) =>
+    Object.fromEntries(LISTINGS.map((l) => [l, apply(l)]));
+
+  it('a listing confirmed: current, whatever came before', () => {
+    expect(table(listingConfirmed)).toEqual({
+      unlisted: 'current',
+      unlistedFailed: 'current',
+      current: 'current',
+      stale: 'current',
+    });
+  });
+
+  it('a listing failed: reported when the failure begins, silent while it lasts', () => {
+    expect(table(listingFailed)).toEqual({
+      unlisted: { listing: 'unlistedFailed', report: true },
+      unlistedFailed: { listing: 'unlistedFailed', report: false },
+      current: { listing: 'stale', report: true },
+      stale: { listing: 'stale', report: false },
+    });
+  });
+
+  it('the vault folder found replaced: the folder there now was never listed', () => {
+    expect(table(vaultFolderReplaced)).toEqual({
+      unlisted: 'unlisted',
+      unlistedFailed: 'unlistedFailed',
+      current: 'unlisted',
+      stale: 'unlistedFailed',
+    });
+  });
+
+  it('what each state means for the retry and the count, and for a relist', () => {
+    expect(table((l) => ({ unconfirmed: unconfirmed(l), listedOnce: listedOnce(l) }))).toEqual({
+      unlisted: { unconfirmed: false, listedOnce: false },
+      unlistedFailed: { unconfirmed: true, listedOnce: false },
+      current: { unconfirmed: false, listedOnce: true },
+      stale: { unconfirmed: true, listedOnce: true },
+    });
   });
 });
