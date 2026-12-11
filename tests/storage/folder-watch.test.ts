@@ -797,11 +797,14 @@ describe('FolderWatcher (events, fake watches)', () => {
       expect(f.events).toEqual([]);
       expect(f.errors).toHaveLength(2);
       deny = false;
-      // K by its own event (the retry timer, 30 s by default, does not run in this test).
+      // K by its own event (the retry timer, 30 s by default, does not run in this test); its
+      // recovery is reported, as a tick's would be.
       f.fire('K', 'new.md');
       await f.watcher.whenIdle();
       expect(f.events).toEqual([{ type: 'create', path: 'K/new.md' }]);
       expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 3, failed: 1 });
+      expect(f.errors).toHaveLength(3);
+      expect(isResumed(f.errors[2])).toBe(true);
       // The parent's listing does not retry N; N's own next event does.
       await write('tick.md');
       f.fire('', 'tick.md');
@@ -810,7 +813,8 @@ describe('FolderWatcher (events, fake watches)', () => {
       f.fire('N', 'a.md');
       await f.watcher.whenIdle();
       expect(sorted(f.events)).toEqual(['create K/new.md', 'create N/a.md', 'create tick.md']);
-      expect(f.errors).toHaveLength(2);
+      expect(f.errors).toHaveLength(4);
+      expect(isResumed(f.errors[3])).toBe(true);
       expect(f.closed.has('N')).toBe(false);
       expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 3, failed: 0 });
     } finally {
@@ -854,7 +858,9 @@ describe('FolderWatcher (events, fake watches)', () => {
       expect(sorted(f.events)).toEqual(['create N/a.md', 'create N/b.md', 'create N/deep/c.md']);
       expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 4, failed: 0 });
       expect(f.closed.has('N')).toBe(false);
-      expect(f.errors).toHaveLength(1);
+      // Its failure was reported, so its recovery is too.
+      expect(f.errors).toHaveLength(2);
+      expect(isResumed(f.errors[1])).toBe(true);
     } finally {
       spy.mockRestore();
     }
@@ -2465,7 +2471,8 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
       f.fire('sub', 'a.md', 'rename');
       await f.watcher.whenIdle();
       expect(codes(f)).toEqual(['EIO']);
-      // Its own listing works: the failure is over, and a new one is reported again.
+      // Its own listing works: the failure is over (its recovery reported), and a new one is
+      // reported again.
       fail = false;
       f.fire('sub', 'a.md', 'rename');
       await f.watcher.whenIdle();
@@ -2473,7 +2480,7 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
       fail = true;
       f.fire('sub', 'a.md', 'rename');
       await f.watcher.whenIdle();
-      expect(codes(f)).toEqual(['EIO', 'EIO']);
+      expect(codes(f)).toEqual(['EIO', WATCH_RESUMED_CODE, 'EIO']);
     } finally {
       spy.mockRestore();
     }
@@ -2589,6 +2596,78 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     }) as never);
     return { roots: () => roots, restore: () => spy.mockRestore() };
   };
+
+  it("a listing that recovers through an event's flush reports the resume, once", async () => {
+    await write('a/n1.md', 'one');
+    const f = start({ retryMs: BY_HAND });
+    await f.watcher.ready;
+    // The listing of `a` fails twice (reported once), then works.
+    const plan = planListings('a', ['EIO', 'EIO', 'ok']);
+    try {
+      f.fire('a', 'x.md', 'rename');
+      await f.watcher.whenIdle();
+      // An edit while `a` cannot be listed: its event's flush fails again, silently.
+      await write('a/n1.md', 'one, edited while a cannot be listed');
+      f.fire('a', 'n1.md', 'change');
+      await f.watcher.whenIdle();
+      expect(codes(f)).toEqual(['EIO']);
+      // A later event's listing is confirmed: the recovery is reported, so the caller
+      // reconciles the edit no event could deliver.
+      await write('a/new.md');
+      f.fire('a', 'new.md', 'rename');
+      await f.watcher.whenIdle();
+    } finally {
+      plan.restore();
+    }
+    expect(f.events).toEqual([{ type: 'create', path: 'a/new.md' }]);
+    expect(codes(f)).toEqual(['EIO', WATCH_RESUMED_CODE]);
+    expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 0 });
+    // The tick has nothing left to report.
+    await tick(f.watcher);
+    expect(codes(f)).toEqual(['EIO', WATCH_RESUMED_CODE]);
+  });
+
+  it('folders that recover in one flush batch make one resume report', async () => {
+    await write('a/n.md');
+    await write('b/n.md');
+    const f = start({ retryMs: BY_HAND });
+    await f.watcher.ready;
+    let fail = true;
+    const real = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi
+      .spyOn(fs, 'readdir')
+      .mockImplementation(((p: unknown, ...rest: unknown[]) =>
+        fail && ['a', 'b'].includes(path.basename(String(p)))
+          ? Promise.reject(Object.assign(new Error('i/o error'), { code: 'EIO' }))
+          : real(p, ...rest)) as never);
+    try {
+      f.fire('a', 'x.md', 'rename');
+      f.fire('b', 'x.md', 'rename');
+      await f.watcher.whenIdle();
+      expect(codes(f)).toEqual(['EIO', 'EIO']);
+      fail = false;
+      f.fire('a', 'x.md', 'rename'); // one batch: both events within the coalescing period
+      f.fire('b', 'x.md', 'rename');
+      await f.watcher.whenIdle();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(codes(f)).toEqual(['EIO', 'EIO', WATCH_RESUMED_CODE]);
+    expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 3, failed: 0 });
+  });
+
+  it('a new folder whose first listing is confirmed by a flush reports no resume', async () => {
+    const f = start({ retryMs: BY_HAND });
+    await f.watcher.ready;
+    await write('fresh/n.md');
+    f.fire('', 'fresh', 'rename');
+    await f.watcher.whenIdle();
+    await write('fresh/m.md');
+    f.fire('fresh', 'm.md', 'rename');
+    await f.watcher.whenIdle();
+    expect(sorted(f.events)).toEqual(['create fresh/m.md', 'create fresh/n.md']);
+    expect(f.errors).toEqual([]);
+  });
 
   it('a remembered sub-folder is tried again by the next tick within an open episode too', async () => {
     await write('g/in.md');

@@ -166,7 +166,8 @@ type Confirmation = 'real' | 'handled' | 'unconfirmed';
  * | unreadable, unconfirmable | unconfirmed (`listing` `unlistedFailed` or `stale`): what was |
  * |                           | read is not used, what is known is                            |
  * |                           | kept with its watch, counts in `failed`, reported once        |
- * |                           | (when the failure begins; a confirmed listing ends it)        |
+ * |                           | (when the failure begins; a confirmed listing ends it, and    |
+ * |                           | that is reported too, `WATCH_RESUMED`, by a tick or a flush)  |
  * | not watchable, or its     | no live watch (`watchMissing`): still listed, counts in       |
  * |                           | `failed`, and compared by                                     |
  * | watch broke               | stamps like a folder in polling mode (`stamping`: recorded at |
@@ -202,8 +203,10 @@ type Confirmation = 'real' | 'handled' | 'unconfirmed';
  * without an identity, and the confirmation after the folder's listing decides (`watchFolder`):
  * a transient error never loses the vault folder. A retry
  * tick that brings any folder back (a watch that held, a listing confirmed again, a lost root
- * found again) reports one `WATCH_RESUMED_CODE` error (events mode: a watched folder's listing
- * does not show changed files; the caller's reconcile does). Polling compares stamps and reports
+ * found again) reports one `WATCH_RESUMED_CODE` error, and so does a flush batch in which a
+ * folder whose listing had failed is listed and confirmed again (events mode: a watched folder's
+ * listing does not show changed files, and events named while its listings failed are lost; the
+ * caller's reconcile does). Polling compares stamps and reports
  * what changed itself.
  * Replacement (identity) is not checked in polling mode, nor on a disk whose folder identity is
  * not stable (`identityOff`).
@@ -1005,17 +1008,22 @@ export class FolderWatcher {
   }
 
   private async flush(batch: [string, Queued][]): Promise<void> {
+    let recovered = false;
     for (const [rel, queued] of batch) {
       // While the root is lost the retry tick lists everything once it is back.
       if (this.closed || this.rootLost) return;
       const folder = this.folders.get(rel);
       if (!folder) continue;
       try {
-        await this.flushFolder(folder, queued);
+        if (await this.flushFolder(folder, queued)) recovered = true;
       } catch (error) {
         this.fail(error);
       }
     }
+    // A listing that failed (and was reported) works again: events named in the meantime went to
+    // listings that failed, so the caller reconciles, as after a retry tick that brings a folder
+    // back. One report for the whole batch.
+    if (recovered && !this.closed && !this.rootLost) this.reportResumed();
   }
 
   /**
@@ -1025,15 +1033,17 @@ export class FolderWatcher {
    * what is there now. So does a folder whose last listing was not used (what is known may be
    * stale), and an event without a name or with a name not known.
    */
-  private async flushFolder(folder: Folder, queued: Queued): Promise<void> {
+  private async flushFolder(folder: Folder, queued: Queued): Promise<boolean> {
     const names = queued.names;
+    // Unconfirmed before this flush: a confirmed listing now is a recovery (the caller is told).
+    const was = unconfirmed(folder.listing);
     const allKnown =
-      !unconfirmed(folder.listing) &&
+      !was &&
       !queued.rename &&
       [...names].every((n) => n !== null && (folder.files.has(n) || folder.subs.has(n)));
-    if (allKnown && (await this.flushKnown(folder, names as Set<string>))) return;
+    if (allKnown && (await this.flushKnown(folder, names as Set<string>))) return false;
     try {
-      await this.refresh(folder, names);
+      return (await this.refresh(folder, names)) && was;
     } finally {
       if (names.has(null)) {
         this.fail(
