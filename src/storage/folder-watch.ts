@@ -16,7 +16,6 @@
  *   pass;
  * - folder-watch-testing.ts: the tests' read-only view (imported by this file only).
  */
-import { watch as fsWatch } from 'node:fs';
 import { Confirm } from './folder-watch-confirm.ts';
 import { Core, type Mode } from './folder-watch-core.ts';
 import { Flush } from './folder-watch-flush.ts';
@@ -27,7 +26,7 @@ import { type RetryArm, VaultRoot, WATCH_FIRST_RETRY_MS } from './folder-watch-r
 import { countsAsFailed, type Folder } from './folder-watch-state.ts';
 import { register } from './folder-watch-testing.ts';
 import { Tree } from './folder-watch-tree.ts';
-import { type WatchDir, Watches } from './folder-watch-watches.ts';
+import { defaultWatchDir, type WatchDir, Watches } from './folder-watch-watches.ts';
 import type { ChangeEvent, WatchStats } from './types.ts';
 
 export { WATCH_RESUMED_CODE } from './folder-watch-core.ts';
@@ -70,11 +69,6 @@ export interface FolderWatcherOptions {
   /** Events mode: default WATCH_SETTLE_TICKS; a test seam. */
   settleTicks?: number;
 }
-
-const defaultWatchDir: WatchDir = (absDir, listener) =>
-  fsWatch(absDir, { persistent: false, recursive: false }, (eventType, filename) =>
-    listener(eventType, filename === null ? null : String(filename)),
-  );
 
 /**
  * Watches a vault with one non-recursive OS watch per folder (or a timed scan in polling mode).

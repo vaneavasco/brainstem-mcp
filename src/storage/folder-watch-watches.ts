@@ -1,7 +1,8 @@
 /**
  * OS watches (events mode): opening one on a folder, and a watch that breaks.
  *
- * Owns: the function that opens a watch (`watchDir`). A folder's handle and its watch-failure
+ * Owns: the function that opens a watch (`watchDir`; by default `fs.watch`, the one disk call
+ * this module makes). A folder's handle and its watch-failure
  * episode live in its `watch`, written here only through the transitions of
  * folder-watch-state.ts (and by `Tree` when it closes watches, `Retry` when it counts a tick,
  * `VaultRoot` when the vault folder's resume is reported).
@@ -12,6 +13,7 @@
  * directory.
  */
 
+import { watch as fsWatch } from 'node:fs';
 import type { Confirm } from './folder-watch-confirm.ts';
 import type { Chain, Outlet } from './folder-watch-core.ts';
 import { isGone, notAFolder } from './folder-watch-helpers.ts';
@@ -33,6 +35,12 @@ export type WatchDir = (
   absDir: string,
   listener: (eventType: string, filename: string | null) => void,
 ) => DirWatchHandle;
+
+/** The OS watch itself: `fs.watch` on one folder, not recursive, not keeping the process alive. */
+export const defaultWatchDir: WatchDir = (absDir, listener) =>
+  fsWatch(absDir, { persistent: false, recursive: false }, (eventType, filename) =>
+    listener(eventType, filename === null ? null : String(filename)),
+  );
 
 /** What `open` did: a watch opened; it could not be opened; no folder at that path (a
  *  sub-folder: the listing that follows decides); the vault path is no folder, so the vault
