@@ -1583,8 +1583,10 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     let deny = true;
     const aAbs = path.join(root, 'sub', 'a.md');
     const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
-    const spy = vi.spyOn(fs, 'lstat').mockImplementation(((p: unknown, ...rest: unknown[]) =>
-      deny && path.resolve(String(p)) === aAbs ? ioError() : real(p, ...rest)) as never);
+    const spy = vi
+      .spyOn(fs, 'lstat')
+      .mockImplementation(((p: unknown, ...rest: unknown[]) =>
+        deny && path.resolve(String(p)) === aAbs ? ioError() : real(p, ...rest)) as never);
     try {
       f.handleErrors.get('sub')?.(Object.assign(new Error('broke'), { code: 'EBROKE' }));
       await f.watcher.whenIdle(); // the break's job cannot take a.md's stamp

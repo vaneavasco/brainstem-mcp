@@ -479,6 +479,12 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
     // ADR 0009, failure model: while the vault folder is lost nothing is emitted, and the tick
     // that finds it again reports WATCH_RESUMED ("what changed while it was gone was missed").
     if (internals.rootLost) window = 'the vault folder is lost';
+    // ADR 0009, failure model: a folder whose listing failed or could not be confirmed (its own
+    // listing, or its confirmation, which an error at the vault path can fail too) loses what
+    // happens in it until a listing is confirmed again, and that listing reports WATCH_RESUMED
+    // ("events named while its listings failed are lost"; with no watch, no stamps were taken).
+    const listing = internals.folders.get(dir)?.listing;
+    if (listing === 'stale' || listing === 'unlistedFailed') window = 'its listing is unconfirmed';
     edits.set(rel, { at: record.length, window });
   };
   /** Appends to a file of `dir` (chosen by `r4`) and records the edit; null when `dir` holds no
