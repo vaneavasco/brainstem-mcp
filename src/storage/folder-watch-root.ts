@@ -161,6 +161,35 @@ export class VaultRoot {
     return true;
   }
 
+  /**
+   * Events mode, once per retry period: one `lstat` of the vault path, compared with the recorded
+   * identity, whether or not anything is due. A vault folder replaced with no event on its watch
+   * (a drive mounted again over the folder an unmount left at the vault path, which keeps the
+   * watch on the covered folder) is handled as any replaced vault folder; gone, a link or a file
+   * loses it, as any other look does. Nothing while it is lost: the retry tick looks for it then.
+   */
+  async look(): Promise<void> {
+    const { chain, tree, identity, gate } = this.#deps;
+    const vault = tree.get('');
+    if (this.#lost || !vault) return;
+    let st: Stats | BigIntStats;
+    try {
+      st = await this.#lstat();
+    } catch (error) {
+      if (!chain.closed && isGone(error)) this.lose(error);
+      return; // another error: the next look, or the next listing, decides
+    }
+    if (chain.closed) return;
+    if (!st.isDirectory()) {
+      this.lose(notAFolder());
+      return;
+    }
+    const sameness = gate.open(vault, 'tracked', await identity.compare(vault, identityOf(st)));
+    if (sameness.kind !== 'seen' || sameness.value === 'same') return;
+    if (sameness.value === 'replaced') this.#replaced(vault);
+    else this.lose(sameness.value.gone);
+  }
+
   /** Polling: a pass starts here. While lost, nothing until an `lstat` shows a real folder at the
    *  vault path. Otherwise one `lstat` of it: gone, a link or a file loses the vault folder there
    *  (reported once), and the pass reads nothing below it; any other error goes on to the

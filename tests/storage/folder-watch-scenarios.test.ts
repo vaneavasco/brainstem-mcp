@@ -37,7 +37,7 @@ import { invariantViolations, type WatchCounts } from './folder-watch-invariants
  *   it knew at the start) are the files on disk it should see, nothing counts in `failed`, the
  *   retry timer is not armed, and in events mode one watch is open per folder.
  * - Once `close()` has returned and the work in flight has run out, no disk call starts, nothing
- *   is emitted, no watch is open and no timer is armed.
+ *   is emitted, no watch is open and no timer is armed (the look at the vault path's included).
  *
  * It is a net under refactors of what no type enforces: the order of a pass's steps, when stamps
  * are taken and dropped, which folders a tick looks at, and the `goesOn`/`maySee` checks after
@@ -338,6 +338,8 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
   // two decide what they decided before.
   const r3 = rng(seed * 104_729 + 31);
   const pick3 = <T>(xs: readonly T[]): T => xs[Math.floor(r3() * xs.length)] as T;
+  // A fourth for the look at the vault path (events mode), as a step and in the middle of a job.
+  const r4 = rng(seed * 15_485_863 + 7);
   const where = (step: string) => `seed ${seed} ${polling ? 'polling' : 'events'}, ${step}`;
   const idle = async (step: string) => {
     const done = await Promise.race([
@@ -493,6 +495,10 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
         done.push(what === 'tick' ? 'tick' : `${what} on ${rel}`);
       }
     }
+    if (!polling && r4() < 0.25) {
+      internals.fireLook();
+      done.push('look at the vault path');
+    }
     selfEvents();
     return done.join(', ');
   };
@@ -522,11 +528,10 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
       detail,
     ).toEqual([]);
     expect(openWatches(), detail).toEqual([]);
-    expect([internals.flushArmed, internals.retryArmed, internals.pollArmed], detail).toEqual([
-      false,
-      false,
-      false,
-    ]);
+    expect(
+      [internals.flushArmed, internals.retryArmed, internals.pollArmed, internals.lookArmed],
+      detail,
+    ).toEqual([false, false, false, false]);
     expect(belowLostVault(record), detail).toEqual([]);
   };
 
@@ -623,8 +628,13 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
         step = `${rule.op} of ${d} fails ${rule.code} x${rule.left}`;
         if (r() < 0.5) fire(parentOf(d), nameOf(d) || null, 'rename');
       } else if (x < 0.85) {
-        step = polling ? 'pass' : 'tick';
-        pending = tick();
+        if (!polling && r4() < 0.25) {
+          step = 'look at the vault path';
+          internals.fireLook();
+        } else {
+          step = polling ? 'pass' : 'tick';
+          pending = tick();
+        }
       } else if (rootIs === 'here' && x < 0.93) {
         const kinds = canLink
           ? (['away', 'link', 'file', 'other'] as const)

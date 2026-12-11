@@ -1418,6 +1418,94 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     }
   });
 
+  /** The vault folder replaced by another directory at its path, and no event delivered (a Linux
+   *  mount point: a drive mounted again over the folder an unmount left behind). */
+  const replaceVaultQuietly = async (): Promise<() => Promise<void>> => {
+    const moveBack = await moveRootAway();
+    await fs.mkdir(root);
+    await fs.writeFile(path.join(root, 'other.md'), 'o');
+    return async () => {
+      await fs.rm(root, { recursive: true, force: true });
+      await moveBack();
+    };
+  };
+
+  it('a vault folder replaced with no event is noticed by the look within one retry period', async () => {
+    await write('a.md');
+    const f = start({ retryMs: 40 });
+    await f.watcher.ready;
+    const restore = await replaceVaultQuietly();
+    try {
+      await waitFor(() => f.events.some((e) => e.path === 'other.md'));
+      await f.watcher.whenIdle();
+      expect(sorted(f.events)).toEqual(['create other.md', 'delete a.md']);
+      expect(f.opens.get('')).toBe(2);
+      expect(codes(f)).toEqual([WATCH_RESUMED_CODE]);
+    } finally {
+      await restore();
+    }
+  });
+
+  it('the look at an unchanged vault folder costs one lstat and reports nothing', async () => {
+    await write('a.md');
+    await write('sub/b.md');
+    const f = start({ retryMs: BY_HAND });
+    await f.watcher.ready;
+    const view = testView(f.watcher);
+    expect(view.lookArmed).toBe(true);
+    const calls: string[] = [];
+    const realLstat = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const realReaddir = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const rel = (p: unknown) => path.relative(root, String(p)).split(path.sep).join('/');
+    const lstat = vi.spyOn(fs, 'lstat').mockImplementation(((p: unknown, ...rest: unknown[]) => {
+      calls.push(`lstat ${rel(p)}`);
+      return realLstat(p, ...rest);
+    }) as never);
+    const readdir = vi.spyOn(fs, 'readdir').mockImplementation(((
+      p: unknown,
+      ...rest: unknown[]
+    ) => {
+      calls.push(`readdir ${rel(p)}`);
+      return realReaddir(p, ...rest);
+    }) as never);
+    try {
+      view.fireLook();
+      await f.watcher.whenIdle();
+    } finally {
+      lstat.mockRestore();
+      readdir.mockRestore();
+    }
+    expect(calls).toEqual(['lstat ']);
+    expect(f.events).toEqual([]);
+    expect(f.errors).toEqual([]);
+    expect(view.lookArmed).toBe(true);
+    expect(retryArmed(f.watcher)).toBe(false);
+  });
+
+  it('a vault path that answers gone at the look loses the vault folder, as any other look does', async () => {
+    await write('a.md');
+    const f = start({ retryMs: BY_HAND });
+    await f.watcher.ready;
+    const moveBack = await moveRootAway();
+    try {
+      testView(f.watcher).fireLook();
+      await f.watcher.whenIdle();
+      expect(codes(f)).toEqual(['ENOENT']);
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 1, failed: 1 });
+      expect(f.events).toEqual([]);
+    } finally {
+      await moveBack();
+    }
+  });
+
+  it('close() leaves no timer of the look at the vault path', async () => {
+    const f = start({ retryMs: BY_HAND });
+    await f.watcher.ready;
+    expect(testView(f.watcher).lookArmed).toBe(true);
+    f.watcher.close();
+    expect(testView(f.watcher).lookArmed).toBe(false);
+  });
+
   it('a vault folder found again reports once even when its watch cannot be opened yet', async () => {
     await write('a.md');
     const failFor: string[] = [];

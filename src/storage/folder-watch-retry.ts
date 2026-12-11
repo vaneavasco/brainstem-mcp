@@ -37,15 +37,16 @@ export interface RetryDeps {
   outlet: Pick<Outlet, 'resumed' | 'failPass'>;
   gate: Gate;
   tree: Pick<Tree, 'dueSorted' | 'anyDue' | 'holds'>;
-  root: Pick<VaultRoot, 'lost' | 'blocks' | 'lookAgain' | 'afterRetryListing'>;
+  root: Pick<VaultRoot, 'lost' | 'blocks' | 'lookAgain' | 'afterRetryListing' | 'look'>;
   watches: Pick<Watches, 'open'>;
   listing: Pick<Listing, 'refresh'>;
 }
 
-/** Events mode: the retry timer and its tick. */
+/** Events mode: the retry timer and its tick, and the timer of the look at the vault path. */
 export class Retry implements RetryArm {
   readonly #deps: RetryDeps;
   #timer: NodeJS.Timeout | null = null;
+  #look: NodeJS.Timeout | null = null;
   #delay = 0;
   #dueAt = 0;
 
@@ -70,8 +71,31 @@ export class Retry implements RetryArm {
   soon(ms: number): void {
     const delay = Math.min(ms, this.#deps.retryMs);
     if (this.#timer && this.#dueAt <= Date.now() + delay) return;
-    this.stop();
+    if (this.#timer) clearTimeout(this.#timer);
+    this.#timer = null;
     this.#set(delay);
+  }
+
+  get lookArmed(): boolean {
+    return this.#look !== null;
+  }
+
+  /** Arms the timer of the look at the vault path (`VaultRoot.look`), one retry period away. */
+  lookLater(): void {
+    if (this.#deps.chain.closed || this.#look) return;
+    this.#look = setTimeout(() => this.fireLook(), this.#deps.retryMs);
+    this.#look.unref();
+  }
+
+  /** What that timer does when it fires (cleared first, if armed): one look on the job chain,
+   *  and the timer armed again once it is over. */
+  fireLook(): void {
+    if (this.#look) clearTimeout(this.#look);
+    this.#look = null;
+    this.#deps.chain.run(
+      () => this.#deps.root.look(),
+      () => this.lookLater(),
+    );
   }
 
   tickNow(): void {
@@ -85,9 +109,12 @@ export class Retry implements RetryArm {
     this.tickNow();
   }
 
+  /** `close()`: both timers cleared. */
   stop(): void {
     if (this.#timer) clearTimeout(this.#timer);
+    if (this.#look) clearTimeout(this.#look);
     this.#timer = null;
+    this.#look = null;
   }
 
   #set(delay: number): void {

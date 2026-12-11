@@ -83,7 +83,11 @@ const defaultWatchDir: WatchDir = (absDir, listener) =>
  * while it is lost with `VaultRoot.lookAgain`). One answer of gone is enough, even for an instant:
  * the vault folder is lost until the next retry (events mode: the first one after
  * `firstRetryMs`, 1 s, the ones after it every `retryMs`, 30 s; polling: the next pass), with one
- * report and one resume. Another error (EACCES, EIO) does not lose it.
+ * report and one resume. Another error (EACCES, EIO) does not lose it. In events mode the vault
+ * path is also looked at once per retry period whether or not anything is due (`VaultRoot.look`:
+ * one `lstat`, its identity compared with the recorded one), so a vault folder replaced with no
+ * event on its watch (a drive mounted again over the folder an unmount left at the vault path) is
+ * found replaced within a period.
  * A flush lists the folder, except when
  * all of its events since the last flush were of the `change` type and named known entries: those
  * names are `lstat`ed instead (folder-watch-flush.ts). A `rename` event is always answered by a listing.
@@ -301,7 +305,11 @@ export class FolderWatcher {
     const started = flush;
     this.ready = core.start(
       () => listing.scan(),
-      () => (poll ? poll.schedule() : started.afterJob()),
+      () => {
+        if (poll) poll.schedule();
+        started.afterJob();
+        retry?.lookLater();
+      },
     );
     register(this, {
       get closed() {
@@ -336,6 +344,10 @@ export class FolderWatcher {
       get pollArmed() {
         return poll?.armed ?? false;
       },
+      get lookArmed() {
+        return retry?.lookArmed ?? false;
+      },
+      fireLook: () => retry?.fireLook(),
       folders: tree.folders,
       fireRetry: () => retry?.fire(),
       pass: () => (poll ? poll.pass() : Promise.reject(new Error('not polling'))),

@@ -55,6 +55,7 @@ export function invariantViolations(watcher: FolderWatcher, counts?: WatchCounts
   // W2
   if (!events) {
     if (w.retryArmed) bad('W2', 'a retry timer is armed in polling mode');
+    if (w.lookArmed) bad('W2', 'a look timer is armed in polling mode');
     for (const f of folders) {
       if (f.watch.kind !== 'polled') bad('W2', `"${f.rel}" has watch state in polling mode`);
       for (const name of f.files) {
@@ -72,6 +73,8 @@ export function invariantViolations(watcher: FolderWatcher, counts?: WatchCounts
       bad('W3', `no retry timer, with ${w.rootLost ? 'the root lost' : `"${due[0]?.rel}" due`}`);
     }
   }
+  // W7
+  if (events && !w.lookArmed) bad('W7', 'the look at the vault path has no timer');
   // W4
   if (events && w.rootLost) {
     for (const f of folders) if (liveHandle(f.watch)) bad('W4', `"${f.rel}" is watched, root lost`);
