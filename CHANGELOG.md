@@ -17,8 +17,9 @@ All notable changes to brainstem-mcp are recorded here. The format follows
   `folders` tracked, and `failed`, the folders it cannot watch right now or whose last listing
   failed or could not be confirmed. `failed` equal to `folders` means the vault folder itself is
   unreachable, or no folder can be watched at all (for example at the system's watch limit). A
-  watcher error is now logged as one warning (its `code` only, at most once per reconcile gap)
-  before the index reconciles.
+  watcher error is now logged as one warning line with the error's code only, as `errorCode`
+  (never a path; at most once per code per reconcile gap), before the index reconciles; when
+  watching resumes, one info line says so.
 
 ### Changed
 
@@ -42,11 +43,17 @@ All notable changes to brainstem-mcp are recorded here. The format follows
     pass). A link or a file left at the vault's path is treated the same way: the watcher never
     follows it, and it picks up again when a real folder is back there.
   - A folder it cannot watch (for example at the system's watch limit), or whose watch broke, is
-    tried again every 30 seconds and still listed meanwhile, so folders created inside it are
-    tracked. A watch that keeps failing is logged once when it fails and once when it works again
-    (code `WATCH_RESUMED`, with one index check), not on every retry, however often it breaks.
+    tried again every 30 seconds and checked meanwhile: notes created, deleted and edited in it
+    are reported within those 30 seconds (an edit by its size and modification time, as in
+    polling mode), and folders created inside it are tracked. A watch that keeps failing is logged
+    once when it fails and once when it works again (code `WATCH_RESUMED`, with one index check),
+    not on every retry, however often it breaks.
   - With OS events, a folder replaced by another of the same name is noticed: the old content is
     reported deleted, the new content created, and the new folder is watched.
+  - With OS events, a rename always has its folder listed again, so a rename the system reports
+    with the old name alone, and a case-only rename on a disk that ignores letter case, come out
+    as the old name deleted and the new one created. A burst of changes in a large folder lists
+    it at most once per coalescing period, however long a listing takes.
   - A folder moved into the vault is read at most 16 notes at a time instead of all at once.
 - A write no longer rebuilds the whole link graph: it updates only the notes that changed and the
   links that depend on them (on a 40,000-note vault a write used to cost a full rebuild, and moving
@@ -61,6 +68,12 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 - The OAuth state file is no longer rewritten when a step changes nothing: the ten-minute sweep
   of an idle server with nothing expired, a token request with an unknown authorization code, and
   revoking an already revoked family each rewrote it in the synced vault.
+- The local (stdio) server no longer exits when it cannot write its instance file at start (a
+  locked folder, an antivirus program holding the file): it logs one warning and goes on.
+- A log line for a failed operation now shows the error's code (for example `ENOSPC`) as
+  `errorCode`. Before, every error code was printed as `[REDACTED]`: the logger hides every field
+  named `code`, so that an OAuth code can never be logged, and that rule also hid error codes.
+  Only a code shaped like an identifier (capitals, digits, underscores) is shown.
 - The HTTP server had no limit on the time to receive a request (`requestTimeout` was 0, with a
   comment claiming it protected long responses; it never did, it only limits receiving the
   request). It is now Node's default of 5 minutes, so a client that sends a request very slowly
