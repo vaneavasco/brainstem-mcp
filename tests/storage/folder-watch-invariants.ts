@@ -28,6 +28,9 @@ const missing = (watch: WatchState): boolean =>
   watch.kind === 'none' || watch.kind === 'broken' || watch.kind === 'down';
 const episode = (watch: WatchState): boolean => watch.kind === 'down' || watch.kind === 'back';
 const unconfirmed = (f: Folder): boolean => f.listing === 'unlistedFailed' || f.listing === 'stale';
+/** Counts in `failed`: no watch, an unconfirmed listing, or sub-folders to try again. */
+const failing = (f: Folder): boolean =>
+  missing(f.watch) || unconfirmed(f) || f.subsToRetry.size > 0;
 
 /** What a fake `watchDir` counted, per vault-relative folder path: watches opened and closed. */
 export interface WatchCounts {
@@ -43,7 +46,7 @@ export interface WatchCounts {
  * - P2. With the fake watch's `counts`: for every path, the watches opened minus those closed is
  *   1 exactly when that folder is tracked with a live watch, else 0 (no watch handle leaks).
  * - P3. `stats().failed` is what the state says: every folder while `rootLost`, else the folders
- *   whose watch is missing or whose listing is `unconfirmed`.
+ *   whose watch is missing, whose listing is unconfirmed, or that hold sub-folders to try again.
  * What the state's types rule out (a handle without a live watch, a tick count or a resume mark
  * outside an episode) is not checked: it cannot be written down. Call this only while the watcher
  * is open and idle.
@@ -73,7 +76,8 @@ export function invariantViolations(watcher: FolderWatcher, counts?: WatchCounts
   }
   // W3
   if (events) {
-    const due = folders.filter((f) => missing(f.watch) || unconfirmed(f) || episode(f.watch));
+    // A parent holding sub-folders to try again is due as well.
+    const due = folders.filter((f) => failing(f) || episode(f.watch));
     if ((w.rootLost || due.length > 0) && w.retryTimer === null) {
       bad('W3', `no retry timer, with ${w.rootLost ? 'the root lost' : `"${due[0]?.rel}" due`}`);
     }
@@ -117,9 +121,7 @@ export function invariantViolations(watcher: FolderWatcher, counts?: WatchCounts
     }
   }
   // P3
-  const failed = w.rootLost
-    ? folders.length
-    : folders.filter((f) => missing(f.watch) || unconfirmed(f)).length;
+  const failed = w.rootLost ? folders.length : folders.filter(failing).length;
   if (watcher.stats().failed !== failed) {
     bad('P3', `stats().failed is ${watcher.stats().failed}, the state says ${failed}`);
   }

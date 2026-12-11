@@ -141,10 +141,17 @@ type Confirmation = 'real' | 'handled' | 'unconfirmed';
  * |                           | path ends it                       | directory (else: root      |
  * |                           |                                    | lost); events mode then    |
  * |                           |                                    | lists its parent again (it |
- * |                           |                                    | may be back), once, if it  |
- * |                           |                                    | had a confirmed listing    |
+ * |                           |                                    | may be back): at once, if  |
+ * |                           |                                    | it had a confirmed         |
+ * |                           |                                    | listing; else its parent   |
+ * |                           |                                    | remembers it (reported     |
+ * |                           |                                    | once, `subsToRetry`) and   |
+ * |                           |                                    | each retry tick lists the  |
+ * |                           |                                    | parent again               |
  * | replaced (other dev:ino)  | every watch closed, the whole tree | dropped, then added again  |
  * |                           | retried at once                    | by its parent's listing    |
+ * |                           |                                    | (during its first listing: |
+ * |                           |                                    | as gone, above)            |
  * | unreadable, unconfirmable | unconfirmed (`listing` `unlistedFailed` or `stale`): what was |
  * |                           | read is not used, what is known is                            |
  * |                           | kept with its watch, counts in `failed`, reported once        |
@@ -462,9 +469,12 @@ export class FolderWatcher {
     } else if (this.live(folder)) {
       this.removeSubtree(folder.rel);
       // It may be back already (a vault folder away for a moment): events mode has no pass that
-      // would list its parent again, so the parent is queued, as for a replaced folder; only for
-      // a folder that had a confirmed listing (`listedOnce`), so this cannot cycle.
-      if (this.pollMs === null && listedOnce(folder.listing)) this.relistParent(folder.rel);
+      // would list its parent again. A folder that had a confirmed listing has its parent queued
+      // at once, as for a replaced folder; one dropped during its own first listing is
+      // remembered by its parent and tried again by the next retry tick, so this cannot cycle.
+      if (this.pollMs !== null) return;
+      if (listedOnce(folder.listing)) this.relistParent(folder.rel);
+      else this.retryWithParent(folder.rel, error);
     }
   }
 
@@ -506,6 +516,24 @@ export class FolderWatcher {
     }
     this.removeSubtree(folder.rel);
     if (listedOnce(folder.listing)) this.relistParent(folder.rel);
+    else
+      this.retryWithParent(
+        folder.rel,
+        Object.assign(new Error('A folder was replaced while it was listed for the first time.'), {
+          code: 'EREPLACED',
+        }),
+      );
+  }
+
+  /** A sub-folder dropped during its own first listing: its parent remembers the name, reports
+   *  it once, and is listed again by the next retry tick (`subsToRetry`). */
+  private retryWithParent(rel: string, error: unknown): void {
+    const [parentRel, name] = splitRel(rel);
+    const parent = this.folders.get(parentRel);
+    if (!parent || parent.subsToRetry.has(name)) return;
+    parent.subsToRetry.add(name);
+    this.fail(error);
+    this.armRetry();
   }
 
   /** Queues a listing of the parent of `rel`, a folder just dropped: if a folder is there now,
@@ -608,6 +636,10 @@ export class FolderWatcher {
     const probes = await this.stampAll(folder, listing);
     if (!this.maySee(folder) || (await this.confirm(folder)) !== 'real') return null;
     folder.listing = listingConfirmed(folder.listing);
+    if (folder.rel !== '') {
+      const [parentRel, name] = splitRel(folder.rel);
+      this.folders.get(parentRel)?.subsToRetry.delete(name); // added and confirmed: back
+    }
     if (folder.rel === '') this.rootLost = false; // polling: the pass found the root again
     if (!probes) return { listing, stamps: null };
     folder.stamps ??= new Map(); // stamped from now on (polling mode: always)
@@ -812,9 +844,13 @@ export class FolderWatcher {
     stamps: Map<string, string | null> | null,
     queued: Set<string | null>,
   ): Promise<void> {
-    // An entry that is no longer listed has no failure left to remember.
+    // An entry that is no longer listed has no failure left to remember, and a sub-folder to
+    // try again that is no longer listed as one has nothing left to try.
     for (const name of [...folder.reported.entries]) {
       if (!listing.has(name)) folder.reported.entries.delete(name);
+    }
+    for (const name of [...folder.subsToRetry]) {
+      if (listing.get(name) !== 'dir') folder.subsToRetry.delete(name);
     }
     if (this.pollMs === null && queued.size > 0) {
       await this.dropReplacedSubs(folder, listing, queued);
@@ -1077,6 +1113,8 @@ export class FolderWatcher {
    * - A lost root: nothing is opened or listed unless `lstat` shows a directory at the vault path.
    *   Only a confirmed listing of the root finds it again; if its listing or confirmation fails,
    *   what this tick opened is closed again and nothing more is reported.
+   * - A folder holding sub-folders to try again (`subsToRetry`) is listed again, which tries
+   *   them; nothing is reported for it unless its own watch or listing came back.
    * - A folder in a watch-failure episode whose watch is alive (`back`) only counts
    *   (`aliveTick`): the first such tick of the episode reports its resume, `settleTicks` of them
    *   in a row end it. Any other due folder gets its identity and a watch if it has none
@@ -1143,6 +1181,7 @@ export class FolderWatcher {
   private async bringBack(folder: Folder, rootFoundAgain: boolean): Promise<RetryOutcome> {
     const episode = inEpisode(folder.watch);
     const wasUnconfirmed = unconfirmed(folder.listing);
+    const hadWatch = handleOf(folder.watch) !== null;
     await this.watchFolder(folder);
     if (!this.live(folder)) return 'quiet';
     let confirmed: boolean;
@@ -1170,7 +1209,9 @@ export class FolderWatcher {
       if (episode) folder.watch = resumeReported(folder.watch);
       return 'resumed';
     }
-    return wasUnconfirmed || (watched && !episode) ? 'resumed' : 'quiet';
+    // A watch opened again in this tick, outside an episode; a folder that only had sub-folders
+    // to try again was watched all along and does not count.
+    return wasUnconfirmed || (watched && !hadWatch && !episode) ? 'resumed' : 'quiet';
   }
 
   /** One report for every folder a tick brought back: the caller reconciles. */

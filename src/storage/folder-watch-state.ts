@@ -193,8 +193,9 @@ export function resumeReported(watch: WatchState): WatchState {
  * - W2. Polling mode: no retry timer; every folder's watch is `polled`, and every known file has
  *   a stamp. Events mode: no folder's watch is `polled`.
  * - W3. Events mode: while `rootLost`, or any folder is due (`due`: its watch missing, its last
- *   listing unconfirmed, or an episode open), the retry timer is armed. Not the converse: it may
- *   stay armed for one tick after the last folder that was due has been dropped.
+ *   listing unconfirmed, sub-folders to try again, or an episode open), the retry timer is
+ *   armed. Not the converse: it may stay armed for one tick after the last folder that was due
+ *   has been dropped.
  * - W4. Events mode, `rootLost`: no folder has a live watch.
  * - W5. `identityOff`: no folder has an `identity`.
  * - W6. The tree is whole: the root is tracked; every other folder's parent is tracked and has
@@ -204,15 +205,15 @@ export function resumeReported(watch: WatchState): WatchState {
  * - F1. Its watch is not `broken`: the job that handles a break always ends that state.
  * - F2. A `back` watch has held fewer than `settleTicks` ticks, and above 0 only once `resumed`.
  * - F4. Every stamp is of a known file (`stamps` has no name `files` lacks).
- * - F5. `stamps` kept with a live watch only while its listing is unconfirmed: the tick that opened
- *   the watch again could not use its listing, so the folder is due and the next tick compares
- *   and drops the stamps.
+ * - F5. `stamps` kept with a live watch only while its listing is unconfirmed: the tick that
+ *   opened the watch again could not use its listing, so the folder is due and the next tick
+ *   compares and drops the stamps.
  * - F6. A folder other than the root that was never listed (`listedOnce`) knows no files and no
  *   sub-folders (the root keeps what it knew when it is found replaced).
  *
- * `stats().failed` counts the folders whose watch is missing or whose listing is unconfirmed
- * (all of them while `rootLost`), so by W3 a count above 0 in events mode means the retry timer
- * is armed.
+ * `stats().failed` counts the folders whose watch is missing, whose listing is unconfirmed, or
+ * that hold sub-folders to try again (all of them while `rootLost`), so by W3 a count above 0 in
+ * events mode means the retry timer is armed.
  */
 export interface Folder {
   /** Vault-relative, forward slashes; '' for the root. */
@@ -240,6 +241,14 @@ export interface Folder {
    *  stamped listing records one without comparing. */
   stamps: Map<string, string> | null;
   subs: Set<string>;
+  /** Events mode: names its listing shows as folders that were dropped during their own first
+   *  listing (they answered gone, or were found replaced, before a listing of theirs was ever
+   *  confirmed). Each is reported once when it is remembered; while any is held the folder is
+   *  due and counts in `failed`, and each retry tick lists this folder again, which tries them
+   *  again (never at once: a name that can never be opened costs one listing per retry period).
+   *  A name is forgotten when its folder is added and confirmed, or when this folder's listing
+   *  no longer shows it as a folder. */
+  subsToRetry: Set<string>;
   /** Which of this folder's other failures have been reported (a failed listing is its `listing`
    *  itself, a failed watch is its `watch` episode): each is reported once, when it starts, not
    *  on every pass while it lasts. Dropping the folder drops them. */
@@ -260,12 +269,13 @@ export interface Reported {
 /** Events mode: what a retry tick has to look at: no watch, an unused listing, or an open
  *  watch-failure episode. */
 export function due(folder: Folder): boolean {
-  return watchMissing(folder.watch) || unconfirmed(folder.listing) || inEpisode(folder.watch);
+  return countsAsFailed(folder) || inEpisode(folder.watch);
 }
 
-/** Counts in `stats().failed` (outside a lost root, when every folder does). */
+/** Counts in `stats().failed` (outside a lost root, when every folder does): no watch, an
+ *  unconfirmed listing, or sub-folders to try again. */
 export function countsAsFailed(folder: Folder): boolean {
-  return watchMissing(folder.watch) || unconfirmed(folder.listing);
+  return watchMissing(folder.watch) || unconfirmed(folder.listing) || folder.subsToRetry.size > 0;
 }
 
 /** A folder just added at `rel`: nothing listed, no watch yet (`polled` in polling mode). */
@@ -279,6 +289,7 @@ export function newFolder(rel: string, abs: string, eventsMode: boolean): Folder
     files: new Set(),
     stamps: eventsMode ? null : new Map(),
     subs: new Set(),
+    subsToRetry: new Set(),
     reported: { pass: false, entries: new Set() },
   };
 }
