@@ -1,16 +1,22 @@
 /**
- * The check after every disk read the watcher makes for a folder, as a type.
+ * The watcher's reads below the vault path, the check after each as a type, and folder identities.
  *
- * Owns: no state. `Reads` is the only place that lists or `lstat`s below the vault path; each of
- * its reads comes back `Sealed`, and the only way to the value inside is `Gate.open`, which first
- * asks whether the folder may still be acted on. A sub-flow whose caller acts on the same folder
- * with its result returns `Sealed` too (`sealed`, no extra microtask turn). Where a caller does not
- * need a result (adding a sub-folder, bringing a folder in line), what follows the `await` is a
- * step of `Gate.steps`, which makes the check before each step.
- * May ask: whether the watcher is closed, whether a folder is still the one tracked under its path,
- * and the vault folder's rule (`Vault.blocks`).
- * Never: records, emits or reports anything; an `await` whose result is not used is the last
- * statement of a step or of its function, or is followed only by `return`.
+ * Owns: `Identity`'s switch-off (`off`); nothing else. With `folder-watch-root.ts` (the vault
+ * path's own looks) this is the only module that touches the disk (the seam guard checks it):
+ * `Reads` for every read a job uses, and `Identity.compare`'s re-reads, which decide only
+ * same, replaced or gone and stop once the watcher is closed. A read of `Reads` comes back
+ * `Sealed`; the value inside is reached only through `Gate.open`, which first asks whether the
+ * folder may still be acted on. A sub-flow whose caller acts on the same folder with its result
+ * returns `Sealed` too (`sealed`, no extra microtask turn). Where a caller does not need a result,
+ * what follows the `await` is a step of `Gate.steps`, which makes the check before each step.
+ * The type proves that a narrowing happened, not that it was the right one: a cast, a result
+ * carried past another `await`, the wrong folder or scope, and a raw `fs` call all compile (the
+ * seam guard refuses raw calls in other modules; the scenario test covers the rest).
+ * May ask: whether the watcher is closed, whether a folder is the one tracked under its path, and
+ * the vault folder's rule (`GateDeps.blocks`, which is `VaultRoot.blocks`).
+ * Never: records, emits or reports anything; `Identity` writes `identity` only when it switches
+ * identities off. An `await` whose result is not used is the last statement of a step or of its
+ * function, or is followed only by `return`.
  */
 import { type BigIntStats, type Dirent, promises as fs, type Stats } from 'node:fs';
 import path from 'node:path';
