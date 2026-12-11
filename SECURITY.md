@@ -145,7 +145,10 @@ Limits on notes another program writes at the same time:
 - A tool that creates a note which must not exist yet (the daily note from its template, a
   canvas's first node, `vault_create_from_template`, `vault_append` on a file that does not exist
   yet) checks and then writes, so another program creating that same file in that instant is
-  overwritten.
+  overwritten. A move (`vault_move`, or a `move` step of `vault_transaction`) likewise checks that
+  nothing is at its destination and then renames: a file another program creates there in that
+  instant is replaced by a moved file; a moved folder fails on it instead, unless it is an empty
+  folder, which the rename replaces on Linux and macOS.
 
 Not run, which is a statement about testing and not a known hole: the HTTP server in Docker
 Desktop on Windows and on macOS.
