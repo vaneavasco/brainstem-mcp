@@ -145,7 +145,8 @@ export interface FolderWatcherOptions {
  * | `lstat` fails (not gone)  | left as it was; cleared when it is found, deleted or unlisted |
  * |                           | (found again with no stamp to compare: reported updated)      |
  * | brought in line: a pass   | reported once (`reported.pass`), cleared when a pass or tick  |
- * | or tick throws            | gets through, which reports its resume                        |
+ * | or tick throws            | gets through, which reports its resume (a tick that throws    |
+ * |                           | leaves the folder's listing unconfirmed, so it stays due)     |
  * | retried by                | the retry timer (`retryMs`; a lost vault folder's first look  |
  * |                           | after `firstRetryMs`) and its own next event; polling: the    |
  * |                           | next pass (a pass stops at a lost root, and starts with one   |

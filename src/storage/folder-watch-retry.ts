@@ -22,6 +22,7 @@ import {
   type Folder,
   handleOf,
   inEpisode,
+  listingFailed,
   retriesSubs,
   unconfirmed,
 } from './folder-watch-state.ts';
@@ -215,6 +216,10 @@ export class Retry implements RetryArm {
       look = gate.open(folder, 'tracked', await listing.refresh(folder, new Set()));
     } catch (error) {
       outlet.failPass(folder, error);
+      // Its listing is not trusted until one gets through: the folder stays due, so the next
+      // tick lists it again and reports the resume then. The pass failure is the report of it
+      // (`listingFailed`'s own report is not made).
+      folder.listing = listingFailed(folder.listing).listing;
       // Watched again all the same: its events say what changes from now on (the report makes
       // the caller reconcile what this listing did not get to).
       if (folder.stamps && handleOf(folder.watch)) dropStamps(folder);

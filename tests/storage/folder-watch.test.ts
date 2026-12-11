@@ -1537,6 +1537,44 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     }
   });
 
+  it('a tick whose refresh of a reopened folder throws leaves it due, and its resume follows', async () => {
+    await write('a.md');
+    await write('S/s.md');
+    const f = start({ retryMs: BY_HAND });
+    await f.watcher.ready;
+    const said = () =>
+      f.errors.map((e) => (e as NodeJS.ErrnoException).code ?? (e as Error).message);
+    const moveBack = await moveRootAway();
+    try {
+      f.fire('', 'a.md');
+      await f.watcher.whenIdle();
+      expect(said()).toEqual(['ENOENT']); // every watch closed: S's too, outside an episode
+      await moveBack();
+      // The tick that finds the vault folder again reopens S's watch; S's refresh throws, once.
+      let once = true;
+      const spy = throwingEntries('S', () => {
+        if (!once) return null;
+        once = false;
+        return new Error('pass broke');
+      });
+      try {
+        await tick(f.watcher);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(once).toBe(false);
+      expect(said()).toEqual(['ENOENT', 'pass broke', WATCH_RESUMED_CODE]);
+      // S is watched again, but its failure is not over: it stays due.
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 1 });
+      await tick(f.watcher);
+      expect(said()).toEqual(['ENOENT', 'pass broke', WATCH_RESUMED_CODE, WATCH_RESUMED_CODE]);
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 0 });
+      expect(retryArmed(f.watcher)).toBe(false);
+    } finally {
+      await moveBack();
+    }
+  });
+
   it('a vault folder found again reports once even when its watch cannot be opened yet', async () => {
     await write('a.md');
     const failFor: string[] = [];
