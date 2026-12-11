@@ -299,7 +299,14 @@ describe('vault_move cross-checks each backlink against the name tables', () => 
     };
     const body = await move('x.md', 'y.md');
     expect(await read('a.md')).toBe(before);
-    expect(body.failed).toEqual([{ path: 'a.md', error: expect.stringContaining(CHANGED) }]);
+    expect(body.failed).toEqual([
+      {
+        path: 'a.md',
+        error:
+          'the link index disagreed about this note; its links to y.md were not updated: ' +
+          're-read the note and fix them',
+      },
+    ]);
     expect(body.linksUpdated).toEqual([{ path: 'c.md', count: 1 }]);
   });
 });

@@ -56,6 +56,14 @@ export function changedWhileMoving(newPaths: Iterable<string>): string {
   );
 }
 
+/** The `failed[]` text for a source whose current link the name tables resolve elsewhere. */
+export function linkIndexDisagreed(newPaths: Iterable<string>): string {
+  return (
+    `the link index disagreed about this note; its links to ${[...new Set(newPaths)].join(', ')} ` +
+    'were not updated: re-read the note and fix them'
+  );
+}
+
 /** The paths this move renames, from the index as it is now. */
 function movedPaths(tc: ToolContext, src: string, dst: string, under: Under) {
   const { index } = tc.runtime;
@@ -177,6 +185,9 @@ export function replanInLock(tc: ToolContext, first: MovePlan, under: Under): Mo
     if (list) list.push(newPath);
     else refused.set(source, [newPath]);
   };
+  // Sources refused because a current link of theirs did not resolve to the moved path: the
+  // note did not change, the link index disagreed, and the text says so.
+  const disagreed = new Set<string>();
   let staleLinks = 0;
   if (effectiveUpdateLinks) {
     const current = new Map<string, ReadonlySet<LinkRef> | null>();
@@ -203,6 +214,7 @@ export function replanInLock(tc: ToolContext, first: MovePlan, under: Under): Mo
               });
         if (resolved?.status !== 'resolved' || resolved.path !== m.oldPath) {
           staleLinks += 1;
+          if (resolved !== undefined) disagreed.add(bl.source);
           refuse(bl.source, m.newPath);
           continue;
         }
@@ -238,7 +250,7 @@ export function replanInLock(tc: ToolContext, first: MovePlan, under: Under): Mo
     rewritesBySource.delete(source);
     failed.push({
       path: movedNewPathByOld.get(source) ?? source,
-      error: changedWhileMoving(newPaths),
+      error: disagreed.has(source) ? linkIndexDisagreed(newPaths) : changedWhileMoving(newPaths),
     });
   }
   for (const [source, planned] of rewritesBySource) {
