@@ -999,3 +999,80 @@ describe('post-write results', () => {
     expect(result.updatedNotes[0]?.hash).toBe(await vault.hashOf('bfu.md'));
   });
 });
+
+describe('a note that starts with a byte order mark', () => {
+  const MARK = '\uFEFF';
+
+  it('write returns the content and hash a read of the bytes just written gives', async () => {
+    const written = await vault.write('bom.md', `${MARK}# Title\nbody\n`);
+    const read = await vault.read('bom.md');
+    expect(written.content).toBe(read.content);
+    expect(written.content.startsWith(MARK)).toBe(false); // a read strips the mark
+    expect(written.hash).toBe(read.hash);
+    expect(written.hash).toBe(await vault.hashOf('bom.md'));
+    // the bytes on disk are what the caller wrote: the mark is kept
+    const bytes = await fs.readFile(path.join(root, 'bom.md'));
+    expect([...bytes.subarray(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
+  });
+
+  it('write with mergeFrontmatter agrees with a read too', async () => {
+    const written = await vault.write('bom-fm.md', `${MARK}---\nk: 1\n---\nbody\n`, {
+      mergeFrontmatter: true,
+    });
+    expect(written.hash).toBe((await vault.read('bom-fm.md')).hash);
+  });
+
+  it('edit, append and the frontmatter batch agree with a read (they write the stripped text, so the mark is dropped on disk)', async () => {
+    const put = () => fs.writeFile(path.join(root, 'bom2.md'), `${MARK}# T\nline\n`);
+    await put();
+    const edited = await vault.edit('bom2.md', [{ find: 'line', replace: 'LINE' }]);
+    expect(edited.note.hash).toBe((await vault.read('bom2.md')).hash);
+    expect((await fs.readFile(path.join(root, 'bom2.md')))[0]).not.toBe(0xef);
+    await put();
+    const appended = await vault.append('bom2.md', 'more');
+    expect(appended.hash).toBe((await vault.read('bom2.md')).hash);
+    expect(appended.content).toBe((await vault.read('bom2.md')).content);
+    await put();
+    const batch = await vault.batchFrontmatterUpdate([{ path: 'bom2.md', set: { a: 1 } }]);
+    expect(batch.updatedNotes[0]?.hash).toBe((await vault.read('bom2.md')).hash);
+  });
+});
+
+describe('hashOf on a file it cannot read', () => {
+  /** The read `hashOf` makes of `name` fails once with `code` (stubbed, so the test means the
+   *  same on every system: permission bits do not make a file unreadable on Windows). */
+  function failReadOnce(name: string, code: string): void {
+    const readFile = fs.readFile;
+    const spy = vi.spyOn(fs, 'readFile').mockImplementation(((
+      file: Parameters<typeof fs.readFile>[0],
+      ...rest: unknown[]
+    ) => {
+      if (String(file).endsWith(`${path.sep}${name}`)) {
+        spy.mockRestore();
+        return Promise.reject(
+          Object.assign(new Error(`${code}: failed, open '${file}'`), { code }),
+        );
+      }
+      return (readFile as (...a: unknown[]) => Promise<unknown>)(file, ...rest);
+    }) as typeof fs.readFile);
+  }
+
+  it('rejects with IO, and the message carries no absolute path', async () => {
+    await fs.writeFile(path.join(root, 'held.md'), 'x\n');
+    failReadOnce('held.md', 'EBUSY');
+    const error = await vault.hashOf('held.md').then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(error).toBeInstanceOf(VaultError);
+    expect((error as VaultError).code).toBe('IO');
+    expect((error as VaultError).message).toBe('Could not read held.md.');
+    expect((error as VaultError).message).not.toContain(root);
+  });
+
+  it('still answers null for a file gone between its stat and its read', async () => {
+    await fs.writeFile(path.join(root, 'gone.md'), 'x\n');
+    failReadOnce('gone.md', 'ENOENT');
+    expect(await vault.hashOf('gone.md')).toBeNull();
+  });
+});

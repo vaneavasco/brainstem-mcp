@@ -126,23 +126,42 @@ describe('the index-readiness gate on vault tools (deferIndex: true)', () => {
   });
 
   it('vault_query { countOnly: true } waits for the fill and answers the FULL count, never a partial one', async () => {
+    const fill = heldAdapter();
     h = await startHarness(undefined, null, await seededRoot(), {
       deferIndex: true,
-      createAdapter: slowAdapter(150),
+      createAdapter: fill.create,
     });
-    // Written directly to disk (bypassing the gate) while the fill is still busy with the seed
-    // note: the fill's own directory listing predates these, so only the post-fill settling
-    // reconcile can find them.
-    for (let i = 0; i < 5; i += 1) {
-      await h.runtime.adapter.write(`n${i}.md`, '---\nkind: x\n---\nbody');
+    try {
+      // Written directly to disk (bypassing the gate) while the fill is held: the fill's own
+      // directory listing predates these, so only the post-fill settling reconcile finds them.
+      for (let i = 0; i < 5; i += 1) {
+        await h.runtime.adapter.write(`n${i}.md`, '---\nkind: x\n---\nbody');
+      }
+      // The gated call enters the call tracker, then parks on the held fill with nothing awaited
+      // in between: once `run` was entered, the call is parked.
+      const tracker = h.runtime.calls;
+      const run = tracker.run.bind(tracker);
+      let entered: () => void = () => {};
+      const parked = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      tracker.run = ((fn: Parameters<typeof run>[0]) => {
+        entered();
+        return run(fn);
+      }) as typeof tracker.run;
+      const pending = h.call('vault_query', {
+        where: [{ field: 'kind', op: 'eq', value: 'x' }],
+        countOnly: true,
+      });
+      await parked;
+      fill.release();
+      const r = await pending;
+      expect(r.isError).toBeFalsy();
+      expect((r.structuredContent as { total: number }).total).toBe(5);
+      expect(h.runtime.indexState().ready).toBe(true); // the call only returned once ready
+    } finally {
+      fill.release();
     }
-    const r = await h.call('vault_query', {
-      where: [{ field: 'kind', op: 'eq', value: 'x' }],
-      countOnly: true,
-    });
-    expect(r.isError).toBeFalsy();
-    expect((r.structuredContent as { total: number }).total).toBe(5);
-    expect(h.runtime.indexState().ready).toBe(true); // the call only returned once ready
   });
 
   it('with a tiny indexWaitMs, a gated tool answers the building error naming "N of M"', async () => {
@@ -177,16 +196,22 @@ describe('the index-readiness gate on vault tools (deferIndex: true)', () => {
   it('a note changed on disk during the fill is correct in the index once ready (the post-fill reconcile)', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-index-gate-reconcile-'));
     await fs.writeFile(path.join(root, 'existing.md'), '---\nv: 1\n---\nold');
+    const fill = heldAdapter();
     h = await startHarness(undefined, null, root, {
       deferIndex: true,
-      createAdapter: slowAdapter(150),
+      createAdapter: fill.create,
     });
-    // Changed on disk after the fill's read of it already ran (slowAdapter captures the disk
-    // snapshot at call time, then delays only the return), before the fill becomes ready: only
-    // the post-fill settling reconcile can pick this up.
-    await h.runtime.adapter.write('existing.md', '---\nv: 2\n---\nnew');
-    await h.runtime.indexReady;
-    expect(h.runtime.index.get('existing.md')?.frontmatter).toMatchObject({ v: 2 });
+    try {
+      // Changed on disk after the fill's read of it already ran (heldAdapter captures the disk
+      // snapshot at call time, then holds only the return), before the fill becomes ready: only
+      // the post-fill settling reconcile can pick this up.
+      await h.runtime.adapter.write('existing.md', '---\nv: 2\n---\nnew');
+      fill.release();
+      await h.runtime.indexReady;
+      expect(h.runtime.index.get('existing.md')?.frontmatter).toMatchObject({ v: 2 });
+    } finally {
+      fill.release();
+    }
   });
 
   it('a fill that throws: gated tools answer a clear error, forever', async () => {
@@ -200,5 +225,58 @@ describe('the index-readiness gate on vault tools (deferIndex: true)', () => {
     expect(r.isError).toBe(true);
     const msg = (r.content[0] as { text: string }).text;
     expect(msg.toLowerCase()).toContain('index');
+  });
+});
+
+describe('brainstem_ping and the vault watcher', () => {
+  type Watch = { mode: string; folders: number; failed: number };
+  const watchOf = (result: { structuredContent?: unknown }): Watch | undefined =>
+    (result.structuredContent as { index: { watch?: Watch } }).index.watch;
+
+  it('reports the watcher mode and folder count', async () => {
+    h = await startHarness(undefined, null, await seededRoot());
+    const watch = watchOf(await h.call('brainstem_ping'));
+    expect(watch?.mode).toBe('events');
+    expect(watch?.folders).toBeGreaterThanOrEqual(1);
+    expect(typeof watch?.failed).toBe('number');
+  });
+
+  it('omits index.watch when the adapter has no watcher, and asks for the stats once per ping', async () => {
+    let asked = 0;
+    h = await startHarness(undefined, null, await seededRoot(), {
+      createAdapter: async (...args) => {
+        const adapter = await LocalFSAdapter.create(...args);
+        adapter.watchStats = () => {
+          asked += 1;
+          return null;
+        };
+        return adapter;
+      },
+    });
+    asked = 0;
+    expect(watchOf(await h.call('brainstem_ping'))).toBeUndefined();
+    expect(asked).toBe(1);
+  });
+
+  it('asks the adapter for the watch stats once per ping when there are some', async () => {
+    let asked = 0;
+    h = await startHarness(undefined, null, await seededRoot(), {
+      createAdapter: async (...args) => {
+        const adapter = await LocalFSAdapter.create(...args);
+        adapter.watchStats = () => {
+          asked += 1;
+          return { mode: 'events', folders: 1, failed: 0 };
+        };
+        return adapter;
+      },
+    });
+    asked = 0;
+    expect(watchOf(await h.call('brainstem_ping'))?.folders).toBe(1);
+    expect(asked).toBe(1);
+  });
+
+  it('reports polling when a poll interval is set', async () => {
+    h = await startHarness(undefined, null, await seededRoot(), { watchPollMs: 200 });
+    expect(watchOf(await h.call('brainstem_ping'))?.mode).toBe('polling');
   });
 });

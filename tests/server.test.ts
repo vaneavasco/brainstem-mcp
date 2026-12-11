@@ -18,12 +18,13 @@ import { baseEnv } from './helpers/env.ts';
 let runtime: VaultRuntime;
 let vaultRoot: string;
 let auth: AuthDeps;
+let issueAccessToken: () => Promise<string>;
 
 beforeEach(async () => {
   vaultRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-server-'));
   runtime = await createLocalRuntime({ vaultPath: vaultRoot, ripgrepPath: null });
   const config = loadConfig(baseEnv());
-  ({ auth } = await createTestAuth(config, vaultRoot));
+  ({ auth, issueAccessToken } = await createTestAuth(config, vaultRoot));
 });
 
 afterEach(async () => {
@@ -40,7 +41,11 @@ describe('startServer', () => {
       expect(port).toBeGreaterThan(0);
       expect(running.httpServer.keepAliveTimeout).toBe(95_000);
       expect(running.httpServer.headersTimeout).toBeGreaterThan(95_000);
-      expect(running.httpServer.requestTimeout).toBe(0);
+      // Node's own default: five minutes to RECEIVE a whole request, never below headersTimeout.
+      expect(running.httpServer.requestTimeout).toBe(300_000);
+      expect(running.httpServer.requestTimeout).toBeGreaterThanOrEqual(
+        running.httpServer.headersTimeout,
+      );
       const res = await fetch(`http://127.0.0.1:${port}/health`);
       expect(res.status).toBe(200);
     } finally {
@@ -132,5 +137,87 @@ describe('startServer', () => {
     expect(elapsed, diagnostics).toBeGreaterThanOrEqual(250);
 
     socket.destroy();
+  });
+  it('ends a request that is received too slowly, but not a response that stays open', async () => {
+    const config = loadConfig(baseEnv());
+    const running = await startServer(config, createLogger('fatal'), async () => runtime, auth, 0, {
+      requestTimeoutMs: 1_000,
+      connectionsCheckingIntervalMs: 200,
+    });
+    const sockets: net.Socket[] = [];
+    try {
+      const token = await issueAccessToken();
+      const { port } = running.httpServer.address() as AddressInfo;
+      const open = async (): Promise<net.Socket> => {
+        const s = net.connect({ host: '127.0.0.1', port });
+        sockets.push(s);
+        await new Promise<void>((resolve, reject) => {
+          s.once('connect', () => resolve());
+          s.once('error', reject);
+        });
+        return s;
+      };
+
+      // A long-lived response: an authenticated subscriptions/listen stream, fully received and
+      // never finished. Requires the request-timeout check to leave a completed request alone.
+      const listen = JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'subscriptions/listen',
+        params: {
+          _meta: {
+            'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+            'io.modelcontextprotocol/clientInfo': { name: 'raw', version: '0' },
+            'io.modelcontextprotocol/clientCapabilities': {},
+          },
+          notifications: { toolsListChanged: true },
+        },
+      });
+      const held = await open();
+      let heldClosed = false;
+      let heldHead = '';
+      held.once('close', () => {
+        heldClosed = true;
+      });
+      held.on('error', () => {});
+      held.on('data', (chunk) => {
+        heldHead += chunk.toString('utf8');
+      });
+      held.write(
+        `POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMcp-Protocol-Version: 2026-07-28\r\nMcp-Method: subscriptions/listen\r\nAuthorization: Bearer ${token}\r\nContent-Length: ${Buffer.byteLength(listen)}\r\n\r\n${listen}`,
+      );
+      // Announce a body and stop: the request is never fully received.
+      const slow = await open();
+      let slowClosed = false;
+      const slowClosedPromise = new Promise<void>((resolve) =>
+        slow.once('close', () => {
+          slowClosed = true;
+          resolve();
+        }),
+      );
+      let slowHead = '';
+      slow.on('data', (c) => {
+        slowHead += c.toString('utf8');
+      });
+      slow.on('error', () => {});
+      await new Promise<void>((resolve, reject) =>
+        slow.write(
+          'POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{"jsonrpc"',
+          (error) => (error ? reject(error) : resolve()),
+        ),
+      );
+      const started = performance.now();
+      await Promise.race([slowClosedPromise, new Promise((r) => setTimeout(r, 5_000))]);
+      const elapsed = performance.now() - started;
+      expect(slowClosed, `elapsed=${elapsed} ${slowHead.slice(0, 80)}`).toBe(true);
+      expect(elapsed).toBeLessThan(5_000);
+      // The stream outlives the request timeout (1 s): it is a response, not a request.
+      await new Promise((r) => setTimeout(r, Math.max(0, 2_500 - elapsed)));
+      expect(heldHead, 'the stream answered').toContain('text/event-stream');
+      expect(heldClosed, 'the open stream was cut').toBe(false);
+    } finally {
+      for (const s of sockets) s.destroy();
+      await running.close();
+    }
   });
 });

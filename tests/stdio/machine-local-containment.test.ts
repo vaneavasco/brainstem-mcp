@@ -6,9 +6,8 @@ import { spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Client } from '@modelcontextprotocol/client';
-import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { afterEach, describe, expect, it } from 'vitest';
+import { startStdioClient } from '../helpers/stdio-client.ts';
 import { STDIO_ENTRY as STDIO_MAIN } from '../helpers/stdio-entry.ts';
 
 interface RunResult {
@@ -122,24 +121,16 @@ describe('F1: STATE_DIR — the exception is exactly <vault>/_brainstem, nothing
   it('still allows STATE_DIR set to exactly <vault>/_brainstem', async () => {
     const { root } = await freshDirs();
     const stateDir = path.join(root, '_brainstem');
-    const client = new Client(
-      { name: 'f1-exception-test', version: '0' },
-      { versionNegotiation: { mode: 'auto' } },
-    );
-    await client.connect(
-      new StdioClientTransport({
-        command: process.execPath,
-        args: [STDIO_MAIN, '--vault', root],
-        env: {
-          ...process.env,
-          STATE_DIR: stateDir,
-          BRAINSTEM_CACHE_HOME: path.join(os.tmpdir(), 'unused-f1-cache'),
-        },
-        stderr: 'pipe',
-      }),
-    );
+    const { client, guard } = await startStdioClient({
+      clientName: 'f1-exception-test',
+      args: ['--vault', root],
+      env: {
+        STATE_DIR: stateDir,
+        BRAINSTEM_CACHE_HOME: path.join(os.tmpdir(), 'unused-f1-cache'),
+      },
+    });
     cleanup.push(() => client.close());
-    const ping = await client.callTool({ name: 'brainstem_ping', arguments: {} });
+    const ping = await guard(client.callTool({ name: 'brainstem_ping', arguments: {} }));
     expect(ping.isError).toBeFalsy();
   }, 20_000);
 });
@@ -153,27 +144,17 @@ describe('F1: BRAINSTEM_CACHE_HOME inside the vault disables the cache but never
     });
     const cacheHome = path.join(root, 'cache-home'); // inside the vault, on purpose
 
-    const client = new Client(
-      { name: 'f1-cache-test', version: '0' },
-      { versionNegotiation: { mode: 'auto' } },
-    );
-    const transport = new StdioClientTransport({
-      command: process.execPath,
-      args: [STDIO_MAIN, '--vault', root],
-      env: { ...process.env, BRAINSTEM_STATE_HOME: stateHome, BRAINSTEM_CACHE_HOME: cacheHome },
-      stderr: 'pipe',
+    const { client, stderr, guard } = await startStdioClient({
+      clientName: 'f1-cache-test',
+      args: ['--vault', root],
+      env: { BRAINSTEM_STATE_HOME: stateHome, BRAINSTEM_CACHE_HOME: cacheHome },
     });
-    let err = '';
-    transport.stderr?.on('data', (d: Buffer) => {
-      err += d.toString();
-    });
-    await client.connect(transport);
     cleanup.push(() => client.close());
-    await until(() => err.includes('stdio server ready'));
+    await until(() => stderr().includes('stdio server ready'));
 
-    expect(err).toContain('running without an index cache');
-    expect(err).toContain('BRAINSTEM_CACHE_HOME');
-    const ping = await client.callTool({ name: 'brainstem_ping', arguments: {} });
+    expect(stderr()).toContain('running without an index cache');
+    expect(stderr()).toContain('BRAINSTEM_CACHE_HOME');
+    const ping = await guard(client.callTool({ name: 'brainstem_ping', arguments: {} }));
     expect(ping.isError).toBeFalsy();
     // Nothing under cache-home/ was ever created inside the vault (the folder itself may or may
     // not exist depending on how far resolution got, but it must hold nothing).
@@ -189,23 +170,13 @@ describe('F1: BRAINSTEM_CACHE_HOME inside the vault disables the cache but never
       await fs.rm(stateHome, { recursive: true, force: true });
     });
 
-    const client = new Client(
-      { name: 'f1-cache-reverse-test', version: '0' },
-      { versionNegotiation: { mode: 'auto' } },
-    );
-    const transport = new StdioClientTransport({
-      command: process.execPath,
-      args: [STDIO_MAIN, '--vault', root],
-      env: { ...process.env, BRAINSTEM_STATE_HOME: stateHome, BRAINSTEM_CACHE_HOME: cacheBase },
-      stderr: 'pipe',
+    const { client, stderr } = await startStdioClient({
+      clientName: 'f1-cache-reverse-test',
+      args: ['--vault', root],
+      env: { BRAINSTEM_STATE_HOME: stateHome, BRAINSTEM_CACHE_HOME: cacheBase },
     });
-    let err = '';
-    transport.stderr?.on('data', (d: Buffer) => {
-      err += d.toString();
-    });
-    await client.connect(transport);
     cleanup.push(() => client.close());
-    await until(() => err.includes('stdio server ready'));
-    expect(err).toContain('running without an index cache');
+    await until(() => stderr().includes('stdio server ready'));
+    expect(stderr()).toContain('running without an index cache');
   }, 20_000);
 });

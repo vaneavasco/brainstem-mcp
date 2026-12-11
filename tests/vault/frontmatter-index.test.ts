@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { sha256hex } from '../../src/auth/hash.ts';
+import { WATCH_REFRESH_CONCURRENCY } from '../../src/storage/limits.ts';
 import { LocalFSAdapter } from '../../src/storage/local-fs.ts';
 import type { StorageAdapter } from '../../src/storage/types.ts';
 import {
@@ -10,6 +11,7 @@ import {
   INDEX_CACHE_SCHEMA,
   type IndexEntry,
 } from '../../src/vault/frontmatter-index.ts';
+import { proveWatching, skipWithoutFreeWatches } from '../helpers/watch-ready.ts';
 
 const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -314,22 +316,50 @@ describe('mutation helpers', () => {
   });
 });
 
+async function waitUntil(condition: () => boolean, ms: number): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline && !condition()) await new Promise((r) => setTimeout(r, 25));
+}
+
+async function canary(
+  adapter: LocalFSAdapter,
+  write: (name: string) => Promise<unknown>,
+  seen: (name: string) => boolean,
+  ext = '.md',
+): Promise<void> {
+  await proveWatching({
+    write,
+    seen,
+    stats: () => adapter.watchStats(),
+    ext,
+    probeMs: 250,
+    totalMs: 10_000,
+  });
+}
+
 describe('attach', () => {
-  it('follows filesystem changes through the adapter watcher', async () => {
+  it('follows filesystem changes through the adapter watcher', async (ctx) => {
     const index = await FrontmatterIndex.build(vault);
     const detach = index.attach(vault);
-    await new Promise((r) => setTimeout(r, 300));
-    await vault.write('live.md', '---\ntype: live\n---\n');
-    const deadline = Date.now() + 5000;
-    while (Date.now() < deadline && !index.get('live.md'))
-      await new Promise((r) => setTimeout(r, 50));
-    expect(index.get('live.md')?.frontmatter).toEqual({ type: 'live' });
-    await fs.rm(path.join(root, 'live.md'));
-    const deadline2 = Date.now() + 5000;
-    while (Date.now() < deadline2 && index.get('live.md'))
-      await new Promise((r) => setTimeout(r, 50));
-    expect(index.get('live.md')).toBeUndefined();
-    detach();
+    try {
+      await vault.watchReady();
+      skipWithoutFreeWatches(ctx, vault.watchStats());
+      // A file created before the watcher's first scan ends counts as already there: write a
+      // fresh canary until the index sees one, which proves new files are tracked.
+      await canary(
+        vault,
+        (name) => vault.write(name, '---\ntype: canary\n---\n'),
+        (name) => index.get(name) !== undefined,
+      );
+      await vault.write('live.md', '---\ntype: live\n---\n');
+      await waitUntil(() => index.get('live.md') !== undefined, 5000);
+      expect(index.get('live.md')?.frontmatter).toEqual({ type: 'live' });
+      await fs.rm(path.join(root, 'live.md'));
+      await waitUntil(() => index.get('live.md') === undefined, 5000);
+      expect(index.get('live.md')).toBeUndefined();
+    } finally {
+      detach();
+    }
   });
 });
 
@@ -356,6 +386,186 @@ describe('attach, asset events', () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(index.assets().has('late.png')).toBe(false);
     detach();
+  });
+});
+
+describe('attach, note events', () => {
+  type Ev = { type: string; path: string };
+  interface Read {
+    path: string;
+    settle(hash: string): void;
+    fail(): void;
+  }
+
+  /** A watching adapter whose every `read` stays pending until the test settles it. */
+  function controlled() {
+    let emit: (event: Ev) => void = () => {};
+    const reads: Read[] = [];
+    let inFlight = 0;
+    let peak = 0;
+    const adapter = {
+      capabilities: () => ({ watch: true }),
+      watch: (cb: (event: Ev) => void) => {
+        emit = cb;
+        return () => {};
+      },
+      read: (p: string) =>
+        new Promise((resolve, reject) => {
+          inFlight += 1;
+          peak = Math.max(peak, inFlight);
+          reads.push({
+            path: p,
+            settle: (hash) => {
+              inFlight -= 1;
+              resolve({
+                path: p,
+                content: hash,
+                frontmatter: {},
+                body: hash,
+                hasFrontmatter: false,
+                meta: { size: hash.length, modifiedAt: new Date(0).toISOString() },
+                hash,
+              });
+            },
+            fail: () => {
+              inFlight -= 1;
+              reject(new Error('transient'));
+            },
+          });
+        }),
+    } as unknown as StorageAdapter;
+    return {
+      adapter,
+      reads,
+      emit: (e: Ev) => emit(e),
+      peak: () => peak,
+    };
+  }
+  const tick = () => new Promise((r) => setTimeout(r, 10));
+
+  it('200 creates never have more than WATCH_REFRESH_CONCURRENCY reads in flight, and all are indexed', async () => {
+    const index = FrontmatterIndex.empty();
+    const c = controlled();
+    const detach = index.attach(c.adapter);
+    try {
+      for (let i = 0; i < 200; i += 1) c.emit({ type: 'create', path: `n${i}.md` });
+      let done = 0;
+      while (done < 200) {
+        await tick();
+        expect(c.reads.length - done).toBeLessThanOrEqual(WATCH_REFRESH_CONCURRENCY);
+        for (; done < c.reads.length; done += 1) c.reads[done]?.settle(`h${done}`);
+      }
+      await tick();
+      expect(c.peak()).toBe(WATCH_REFRESH_CONCURRENCY);
+      for (let i = 0; i < 200; i += 1) expect(index.get(`n${i}.md`)).toBeDefined();
+    } finally {
+      detach();
+    }
+  });
+
+  it('two events for a path that is waiting start one read', async () => {
+    const index = FrontmatterIndex.empty();
+    const c = controlled();
+    const detach = index.attach(c.adapter);
+    try {
+      for (let i = 0; i < WATCH_REFRESH_CONCURRENCY; i += 1)
+        c.emit({ type: 'create', path: `busy${i}.md` });
+      c.emit({ type: 'create', path: 'w.md' });
+      c.emit({ type: 'update', path: 'w.md' });
+      for (const r of [...c.reads]) r.settle('x');
+      await tick();
+      expect(c.reads.filter((r) => r.path === 'w.md').length).toBe(1);
+    } finally {
+      detach();
+    }
+  });
+
+  it('an event during the read queues one more read, and the later result wins', async () => {
+    const index = FrontmatterIndex.empty();
+    const c = controlled();
+    const detach = index.attach(c.adapter);
+    try {
+      c.emit({ type: 'create', path: 'a.md' });
+      await tick();
+      c.emit({ type: 'update', path: 'a.md' });
+      c.emit({ type: 'update', path: 'a.md' });
+      await tick();
+      expect(c.reads.length).toBe(1);
+      c.reads[0]?.settle('first');
+      await tick();
+      expect(c.reads.length).toBe(2);
+      c.reads[1]?.settle('second');
+      await tick();
+      expect(c.reads.length).toBe(2);
+      expect(index.get('a.md')?.hash).toBe('second');
+    } finally {
+      detach();
+    }
+  });
+
+  it('a delete while the refresh is waiting means no read', async () => {
+    const index = FrontmatterIndex.empty();
+    const c = controlled();
+    const detach = index.attach(c.adapter);
+    try {
+      for (let i = 0; i < WATCH_REFRESH_CONCURRENCY; i += 1)
+        c.emit({ type: 'create', path: `busy${i}.md` });
+      c.emit({ type: 'create', path: 'gone.md' });
+      c.emit({ type: 'delete', path: 'gone.md' });
+      for (const r of [...c.reads]) r.settle('x');
+      await tick();
+      expect(c.reads.some((r) => r.path === 'gone.md')).toBe(false);
+      expect(index.get('gone.md')).toBeUndefined();
+    } finally {
+      detach();
+    }
+  });
+
+  it('a delete while the read is pending leaves the entry absent', async () => {
+    const index = FrontmatterIndex.empty();
+    const c = controlled();
+    const detach = index.attach(c.adapter);
+    try {
+      c.emit({ type: 'create', path: 'gone.md' });
+      await tick();
+      c.emit({ type: 'delete', path: 'gone.md' });
+      c.reads[0]?.settle('late');
+      await tick();
+      expect(index.get('gone.md')).toBeUndefined();
+      expect(c.reads.length).toBe(1);
+    } finally {
+      detach();
+    }
+  });
+
+  it('after unsubscribe no further read starts', async () => {
+    const index = FrontmatterIndex.empty();
+    const c = controlled();
+    const detach = index.attach(c.adapter);
+    for (let i = 0; i < WATCH_REFRESH_CONCURRENCY + 5; i += 1)
+      c.emit({ type: 'create', path: `n${i}.md` });
+    detach();
+    for (const r of [...c.reads]) r.settle('x');
+    await tick();
+    expect(c.reads.length).toBe(WATCH_REFRESH_CONCURRENCY);
+  });
+
+  it('a failed refresh does not stop the pool', async () => {
+    const index = FrontmatterIndex.empty();
+    const c = controlled();
+    const detach = index.attach(c.adapter);
+    try {
+      for (let i = 0; i < WATCH_REFRESH_CONCURRENCY + 1; i += 1)
+        c.emit({ type: 'create', path: `n${i}.md` });
+      c.reads[0]?.fail();
+      await tick();
+      expect(c.reads.length).toBe(WATCH_REFRESH_CONCURRENCY + 1);
+      c.reads[WATCH_REFRESH_CONCURRENCY]?.settle('ok');
+      await tick();
+      expect(index.get(`n${WATCH_REFRESH_CONCURRENCY}.md`)?.hash).toBe('ok');
+    } finally {
+      detach();
+    }
   });
 });
 
@@ -420,32 +630,33 @@ describe('assets via watch', () => {
     const wVault = await LocalFSAdapter.create(wRoot, { ripgrepPath: null, watchPollMs: 300 });
     const index = await FrontmatterIndex.build(wVault);
     const detach = index.attach(wVault);
-    await new Promise((r) => setTimeout(r, 400));
+    try {
+      await canary(
+        wVault,
+        (name) => wVault.writeBinary(name, PNG_BYTES, 'image/png'),
+        (name) => index.assets().has(name),
+        '.png',
+      );
 
-    await wVault.writeBinary('img2.png', PNG_BYTES, 'image/png');
-    const created = Date.now() + 5000;
-    while (Date.now() < created && !index.assets().has('img2.png'))
-      await new Promise((r) => setTimeout(r, 50));
-    expect(index.assets().has('img2.png')).toBe(true);
+      await wVault.writeBinary('img2.png', PNG_BYTES, 'image/png');
+      await waitUntil(() => index.assets().has('img2.png'), 5000);
+      expect(index.assets().has('img2.png')).toBe(true);
 
-    await wVault.move('img2.png', 'moved/img2.png');
-    const moved = Date.now() + 5000;
-    while (
-      Date.now() < moved &&
-      (index.assets().has('img2.png') || !index.assets().has('moved/img2.png'))
-    )
-      await new Promise((r) => setTimeout(r, 50));
-    expect(index.assets().has('img2.png')).toBe(false);
-    expect(index.assets().has('moved/img2.png')).toBe(true);
+      await wVault.move('img2.png', 'moved/img2.png');
+      await waitUntil(
+        () => !index.assets().has('img2.png') && index.assets().has('moved/img2.png'),
+        5000,
+      );
+      expect(index.assets().has('img2.png')).toBe(false);
+      expect(index.assets().has('moved/img2.png')).toBe(true);
 
-    await wVault.softDelete('moved/img2.png', true);
-    const deleted = Date.now() + 5000;
-    while (Date.now() < deleted && index.assets().has('moved/img2.png'))
-      await new Promise((r) => setTimeout(r, 50));
-    expect(index.assets().has('moved/img2.png')).toBe(false);
-
-    detach();
-    await fs.rm(wRoot, { recursive: true, force: true });
+      await wVault.softDelete('moved/img2.png', true);
+      await waitUntil(() => !index.assets().has('moved/img2.png'), 5000);
+      expect(index.assets().has('moved/img2.png')).toBe(false);
+    } finally {
+      detach();
+      await fs.rm(wRoot, { recursive: true, force: true });
+    }
   });
 });
 
@@ -721,6 +932,73 @@ describe('a refresh started by a watcher event never resurrects a note a tool re
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('a refresh whose read fails honours a tool that changed the path meanwhile', () => {
+  let root: string;
+  let adapter: LocalFSAdapter;
+  let index: FrontmatterIndex;
+  let release: () => void;
+
+  /** The refresh's read waits for the gate, then reads the disk as it is by then. */
+  beforeEach(async () => {
+    root = await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-index-race3-'));
+    await fs.writeFile(path.join(root, 'a.md'), '---\nk: 1\n---\nold');
+    adapter = await LocalFSAdapter.create(root, { ripgrepPath: null });
+    index = await FrontmatterIndex.build(adapter);
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    const read = adapter.read.bind(adapter);
+    adapter.read = async (p) => {
+      await held;
+      return read(p);
+    };
+  });
+
+  afterEach(async () => {
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('NOT_FOUND after a tool applied a fresh note: the entry stays', async () => {
+    const refresh = index.refreshPath(adapter, 'a.md');
+    const tool = await LocalFSAdapter.create(root, { ripgrepPath: null });
+    const written = await tool.write('a.md', '---\nk: 2\n---\nnew');
+    await fs.rm(path.join(root, 'a.md')); // another program removes it before the read happens
+    index.applyNote(written);
+    release();
+    await refresh;
+    expect(index.get('a.md')?.frontmatter).toEqual({ k: 2 });
+  });
+
+  it('ENCODING after a tool applied a fresh note: the entry stays and is not unreadable', async () => {
+    const refresh = index.refreshPath(adapter, 'a.md');
+    const tool = await LocalFSAdapter.create(root, { ripgrepPath: null });
+    const written = await tool.write('a.md', '---\nk: 2\n---\nnew');
+    await fs.writeFile(path.join(root, 'a.md'), Buffer.from([0xff, 0xfe, 0xfd, 0x80]));
+    index.applyNote(written);
+    release();
+    await refresh;
+    expect(index.get('a.md')?.frontmatter).toEqual({ k: 2 });
+    expect(index.unreadableCount()).toBe(0);
+  });
+
+  it('without a tool change in between, a read that fails NOT_FOUND still removes the entry', async () => {
+    const refresh = index.refreshPath(adapter, 'a.md');
+    await fs.rm(path.join(root, 'a.md'));
+    release();
+    await refresh;
+    expect(index.get('a.md')).toBeUndefined();
+  });
+
+  it('without a tool change in between, a read that fails ENCODING still removes it, as unreadable', async () => {
+    const refresh = index.refreshPath(adapter, 'a.md');
+    await fs.writeFile(path.join(root, 'a.md'), Buffer.from([0xff, 0xfe, 0xfd, 0x80]));
+    release();
+    await refresh;
+    expect(index.get('a.md')).toBeUndefined();
+    expect(index.unreadableCount()).toBe(1);
   });
 });
 

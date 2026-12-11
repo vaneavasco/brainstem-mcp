@@ -1,4 +1,4 @@
-import { MAX_BATCH, MAX_INDEX_BYTES } from '../storage/limits.ts';
+import { MAX_BATCH, MAX_INDEX_BYTES, WATCH_REFRESH_CONCURRENCY } from '../storage/limits.ts';
 import { isMarkdownPath, isReservedPath } from '../storage/path-policy.ts';
 import { type Note, type StorageAdapter, type Unsubscribe, VaultError } from '../storage/types.ts';
 import {
@@ -32,6 +32,12 @@ export interface IndexEntry {
   headings: Heading[];
   blockIds: BlockId[];
   wordCount: number;
+}
+
+/** The paths one version bump touched. */
+export interface IndexChange {
+  notes: readonly string[];
+  assets: readonly string[];
 }
 
 export interface FrontmatterQuery {
@@ -139,7 +145,10 @@ export class FrontmatterIndex {
   private _version = 0;
   private onOverBudget: ((state: IndexBudgetState) => void) | undefined;
   private _budgetBytes = MAX_INDEX_BYTES;
+  /** An `IndexEntry` object is never mutated once stored here (`upsert` stores a new object,
+   *  `rename` a copy), so a holder of an old entry can compare it with the current one. */
   private readonly entries = new Map<string, IndexEntry>();
+  private readonly listeners = new Set<(change: IndexChange) => void>();
   private readonly assetPaths = new Set<string>();
   private bytes = 0;
   private overBudgetLogged = false;
@@ -169,8 +178,18 @@ export class FrontmatterIndex {
     return this._version;
   }
 
-  private bumpVersion(): void {
+  /** The listener runs synchronously inside the mutation, once per version bump, after the
+   *  index's own state is consistent. Returns the unsubscribe function. */
+  subscribe(listener: (change: IndexChange) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private bumpVersion(change: IndexChange): void {
     this._version += 1;
+    for (const listener of [...this.listeners]) listener(change);
   }
 
   private entrySize(entry: IndexEntry): number {
@@ -331,7 +350,7 @@ export class FrontmatterIndex {
     this.entries.set(entry.path, entry);
     this.unreadablePaths.delete(entry.path); // it was just read
     this.bytes += this.entrySize(entry);
-    this.bumpVersion();
+    this.bumpVersion({ notes: [entry.path], assets: [] });
     this.checkByteBudget();
   }
 
@@ -342,7 +361,7 @@ export class FrontmatterIndex {
     if (!existing) return;
     this.bytes -= this.entrySize(existing);
     this.entries.delete(path);
-    this.bumpVersion();
+    this.bumpVersion({ notes: [path], assets: [] });
     this.checkByteBudget();
   }
 
@@ -360,7 +379,7 @@ export class FrontmatterIndex {
     const renamed = { ...existing, path: to };
     this.entries.set(to, renamed);
     this.bytes += this.entrySize(renamed);
-    this.bumpVersion();
+    this.bumpVersion({ notes: [from, to], assets: [] });
     this.checkByteBudget();
   }
 
@@ -400,17 +419,22 @@ export class FrontmatterIndex {
     return new Set(this.assetPaths);
   }
 
+  /** Membership test without copying the asset set. */
+  hasAsset(path: string): boolean {
+    return this.assetPaths.has(path);
+  }
+
   addAsset(path: string): void {
     if (isDotOrReservedPath(path)) return;
     if (this.assetPaths.has(path)) return;
     this.assetPaths.add(path);
-    this.bumpVersion();
+    this.bumpVersion({ notes: [], assets: [path] });
   }
 
   removeAsset(path: string): void {
     if (!this.assetPaths.has(path)) return;
     this.assetPaths.delete(path);
-    this.bumpVersion();
+    this.bumpVersion({ notes: [], assets: [path] });
   }
 
   renameAsset(from: string, to: string): void {
@@ -418,7 +442,7 @@ export class FrontmatterIndex {
     if (isDotOrReservedPath(to)) return;
     this.assetPaths.delete(from);
     this.assetPaths.add(to);
-    this.bumpVersion();
+    this.bumpVersion({ notes: [], assets: [from, to] });
   }
 
   query(q: FrontmatterQuery): FrontmatterHit[] {
@@ -443,15 +467,18 @@ export class FrontmatterIndex {
 
   async refreshPath(adapter: StorageAdapter, path: string): Promise<void> {
     if (!isMarkdownPath(path)) return;
-    // A tool that removes or renames this path while the read below is in flight must win: on
-    // macOS a rename into .trash reaches the watcher as a change, whose refresh had read the
-    // note before the move and would have put it back after vault_delete's index.remove.
+    // A tool that writes, removes or renames this path while the read below is in flight must
+    // win: on macOS a rename into .trash reaches the watcher as a change, whose refresh had read
+    // the note before the move and would have put it back after vault_delete's index.remove.
     const withdrawn = this.withdrawals.get(path) ?? 0;
     try {
       const note = await adapter.read(path);
       if ((this.withdrawals.get(path) ?? 0) !== withdrawn) return;
       this.upsert(FrontmatterIndex.fromNote(note));
     } catch (error) {
+      // A tool changed this path while the read was in flight: whatever the read found (or
+      // failed to find) is stale, and the tool's own entry stands.
+      if ((this.withdrawals.get(path) ?? 0) !== withdrawn) return;
       // Gone, or not a file at all (a folder, a FIFO or socket named like a note: no listing
       // ever shows those, only a watcher event can bring one here): not a note, so not counted.
       if (
@@ -578,7 +605,32 @@ export class FrontmatterIndex {
     // create must not finish after a later delete of the same path and re-add it, and a burst of
     // events must not start an unbounded number of concurrent checks.
     let assetChain: Promise<void> = Promise.resolve();
-    return adapter.watch((event) => {
+    // Note events: at most WATCH_REFRESH_CONCURRENCY refreshes in flight. A path waits at most
+    // once; an event for a path being refreshed queues exactly one more refresh after it (what
+    // is on disk last wins).
+    const waiting = new Set<string>();
+    const inFlight = new Set<string>();
+    const again = new Set<string>();
+    let closed = false;
+    const pump = (): void => {
+      while (!closed && inFlight.size < WATCH_REFRESH_CONCURRENCY) {
+        const next = waiting.values().next();
+        if (next.done) return;
+        const path = next.value;
+        waiting.delete(path);
+        inFlight.add(path);
+        void this.refreshPath(adapter, path)
+          .catch(() => {
+            /* a transient read failure leaves the previous entry in place; the next event or the reconcile pass fixes it */
+          })
+          .finally(() => {
+            inFlight.delete(path);
+            if (again.delete(path) && !closed) waiting.add(path);
+            pump();
+          });
+      }
+    };
+    const unwatch = adapter.watch((event) => {
       if (!isMarkdownPath(event.path)) {
         const path = event.path;
         assetChain = assetChain.then(async () => {
@@ -596,12 +648,21 @@ export class FrontmatterIndex {
         return;
       }
       if (event.type === 'delete') {
+        // applied at once; remove() also makes an in-flight refresh of this path drop its result
+        waiting.delete(event.path);
+        again.delete(event.path);
         this.remove(event.path);
         return;
       }
-      void this.refreshPath(adapter, event.path).catch(() => {
-        /* a transient read failure leaves the previous entry in place; the next event or TTL rebuild fixes it */
-      });
+      if (inFlight.has(event.path)) again.add(event.path);
+      else waiting.add(event.path);
+      pump();
     }, onError);
+    return () => {
+      closed = true;
+      waiting.clear();
+      again.clear();
+      unwatch();
+    };
   }
 }

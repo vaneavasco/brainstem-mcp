@@ -10,10 +10,10 @@ import {
 import path from 'node:path';
 import readline from 'node:readline';
 import { promisify } from 'node:util';
-import { watch as chokidarWatch } from 'chokidar';
 import picomatch from 'picomatch';
 import { sha256hex } from '../auth/hash.ts';
 import { compileSafeSearch, type SafeSearchMatcher } from '../vault/safe-regex.ts';
+import { FolderWatcher } from './folder-watch.ts';
 import {
   applyFrontmatterUpdate,
   joinFrontmatter,
@@ -63,6 +63,7 @@ import {
   type TextPatch,
   type Unsubscribe,
   VaultError,
+  type WatchStats,
   type WriteOpts,
 } from './types.ts';
 import { assertExpectedHash } from './write-gate.ts';
@@ -76,6 +77,9 @@ const defaultRealpathNative = promisify(realpathCallback.native);
 export interface LocalFSOptions {
   ripgrepPath?: string | null;
   watchPollMs?: number | null;
+  /** Events mode: delay of the watcher's retry timer (`FolderWatcher`'s `retryMs`). Default
+   *  `WATCH_RETRY_MS`; for tests. */
+  watchRetryMs?: number;
   /** Cap for `writeBinary`. Defaults to `MAX_BINARY_BYTES`; text writes are unaffected. */
   maxBinaryBytes?: number;
   /** Forces whether the vault's filesystem folds letter case, instead of the one-time detection
@@ -86,7 +90,8 @@ export interface LocalFSOptions {
    *  on-disk spelling. For tests only, together with `caseInsensitive: true`. */
   realpathNative?: (absPath: string) => Promise<string>;
   /** Replaces the stat that learns a folder's identity (device + file number) for the check that
-   *  recognises the reserved folder under another name. `null` means no identity. For tests only. */
+   *  recognises the reserved folder under another name. `null` means no identity. For tests
+   *  only. */
   identityOf?: (absPath: string) => Promise<FileIdentity | null>;
   /** Replaces the folder listing (`fs.readdir`) the short-name check compares a typed component
    *  against. For tests only: it lets a disk that hides short names from its listings be faked. */
@@ -135,11 +140,11 @@ function flipCase(name: string): string | null {
  * Detects, once, and without writing anything (a read-only vault must stay read-only), whether
  * the filesystem holding the vault folds letter case. Stats a case-flipped spelling of a name
  * already known to exist and compares dev+ino with the original: the same file both times means
- * the OS folded the case. Tries the vault root's own last segment first, then — a root name with
- * no letter to flip, e.g. a hash or a number — the first directory entry that has one. Undecidable
- * (no letter anywhere, or the stat failed for an unrelated reason) assumes case-insensitive on
- * win32/darwin and case-sensitive elsewhere, the same default the real end-to-end proof (the
- * macOS/Windows CI legs) then either confirms or corrects.
+ * the OS folded the case. Tries the vault root's own last segment first, then — a root name
+ * with no letter to flip, e.g. a hash or a number — the first directory entry that has one.
+ * Undecidable (no letter anywhere, or the stat failed for an unrelated reason) assumes
+ * case-insensitive on win32/darwin and case-sensitive elsewhere, the same default the real
+ * end-to-end proof (the macOS/Windows CI legs) then either confirms or corrects.
  */
 async function detectCaseInsensitive(root: string): Promise<boolean> {
   const probe = async (dir: string, name: string): Promise<boolean | null> => {
@@ -212,10 +217,12 @@ function isUnreadableFolderError(error: unknown): boolean {
   return code === 'EACCES' || code === 'EPERM';
 }
 
-/** Windows can report any of these for a rename into (or over) a directory another process — the
- *  file watcher, most often — still holds a handle inside: none of them mean the rename is wrong,
- *  only that it needs a moment. Named platform-neutrally because nothing here is Windows-specific,
- *  even though only Windows is expected to ever actually hit it. */
+/** Windows can report any of these for a rename into (or over) a directory another program (a
+ *  sync client, an antivirus scan) still holds a handle inside: none of them mean the rename is
+ *  wrong, only that it needs a moment. (The vault watcher holds no handle below the vault folder
+ *  there: its folders share one OS watch on the vault folder.) Named platform-neutrally because
+ *  nothing here is Windows-specific, even though only Windows is expected to ever actually hit
+ *  it. */
 function isRetryableRenameError(error: unknown): boolean {
   const code =
     typeof error === 'object' && error !== null ? (error as { code?: string }).code : undefined;
@@ -240,9 +247,6 @@ async function renameWithRetry(from: string, to: string): Promise<void> {
   }
 }
 
-/** Every regular file under `dir`, keyed by its path relative to `dir`, valued by its size — cheap
- *  enough to call twice (source and copy) and specific enough to catch a copy that silently
- *  dropped or truncated a file, without hashing every byte of a folder that may hold attachments. */
 /** Every file under `dir`, relative path → SHA-256 of its bytes. */
 async function collectFileHashes(dir: string, base = dir): Promise<Map<string, string>> {
   const out = new Map<string, string>();
@@ -325,6 +329,9 @@ export class LocalFSAdapter implements StorageAdapter {
   readonly caseInsensitive: boolean;
   private readonly rg: string | null;
   private readonly watchPollMs: number | null;
+  /** Set once by `create`. */
+  private watchRetryMs: number | undefined;
+  private watcher: FolderWatcher | null = null;
   private readonly maxBinaryBytes: number;
   private readonly realpathNative: (absPath: string) => Promise<string>;
   private readonly identityOf: (absPath: string) => Promise<FileIdentity | null>;
@@ -355,7 +362,7 @@ export class LocalFSAdapter implements StorageAdapter {
     const root = await fs.realpath(rootDir);
     const rg = await resolveRipgrepOption(opts.ripgrepPath);
     const caseInsensitive = opts.caseInsensitive ?? (await detectCaseInsensitive(root));
-    return new LocalFSAdapter(
+    const adapter = new LocalFSAdapter(
       root,
       rg,
       opts.watchPollMs ?? null,
@@ -365,6 +372,8 @@ export class LocalFSAdapter implements StorageAdapter {
       opts.identityOf ?? defaultIdentityOf,
       opts.listNames ?? ((absDir) => fs.readdir(absDir)),
     );
+    adapter.watchRetryMs = opts.watchRetryMs;
+    return adapter;
   }
 
   capabilities(): Caps {
@@ -639,11 +648,15 @@ export class LocalFSAdapter implements StorageAdapter {
     return this.noteFrom(p, this.decodeText(p, bytes), stat);
   }
 
-  /** Builds a Note for text this adapter just wrote to `p` — fresh stat, no content re-read. */
+  /** Builds a Note for text this adapter just wrote to `p` — fresh stat, no content re-read.
+   *  The content goes through the same decoding as a read of the bytes just written
+   *  (`decodeText`: a leading U+FEFF is stripped, a lone surrogate is already U+FFFD on disk), so
+   *  the returned content and hash are exactly what a read answers; the bytes on disk are not
+   *  touched. */
   private async noteForWritten(p: string, content: string): Promise<Note> {
     const stat = await this.statOrNull(this.abs(p));
     if (!stat) throw new VaultError('IO', `Failed to stat ${p} after writing it.`);
-    return this.noteFrom(p, content, stat);
+    return this.noteFrom(p, this.decodeText(p, Buffer.from(content, 'utf8')), stat);
   }
 
   private noteFrom(p: string, content: string, stat: Stats): Note {
@@ -717,11 +730,21 @@ export class LocalFSAdapter implements StorageAdapter {
     const stat = await this.statOrNull(abs);
     if (!stat?.isFile()) return null; // a folder, or a FIFO/socket/device that would never end
     if ((await this.findCaseMismatch(p)) !== null) return null; // case-only near-miss: not this file
-    const bytes = await fs.readFile(abs);
+    let bytes: Buffer;
+    try {
+      bytes = await fs.readFile(abs);
+    } catch (error) {
+      // As `read` does: gone between the stat and the read is "does not exist" (null here);
+      // anything else (no permission, a file another program holds locked) is an IO failure
+      // that names the vault path only, never a raw error carrying the absolute one.
+      if (isEnoent(error)) return null;
+      throw new VaultError('IO', `Could not read ${p}.`);
+    }
     return this.hashForBytes(p, bytes);
   }
 
-  /** Same rule `hashOf` documents: decoded text when the bytes are valid UTF-8, raw bytes otherwise. */
+  /** Same rule `hashOf` documents: decoded text when the bytes are valid UTF-8, raw bytes
+   *  otherwise. */
   private hashForBytes(p: string, bytes: Uint8Array): string {
     try {
       return sha256hex(this.decodeText(p, bytes));
@@ -741,8 +764,8 @@ export class LocalFSAdapter implements StorageAdapter {
     try {
       await fs.writeFile(tmp, bytes, { flag: 'wx' });
       // Every write goes through this rename — the same transient EPERM/EBUSY/EACCES a folder
-      // delete can hit on Windows (a held handle, most often the watcher's) can just as well land
-      // on an ordinary write's tmp-to-real rename; observed on CI as an occasional `IO` on a plain
+      // delete can hit on Windows (a handle another program holds) can just as well land on an
+      // ordinary write's tmp-to-real rename; observed on CI as an occasional `IO` on a plain
       // vault_write/canvas update with nothing else wrong.
       await renameWithRetry(tmp, abs);
     } catch {
@@ -1025,10 +1048,10 @@ export class LocalFSAdapter implements StorageAdapter {
     try {
       await renameWithRetry(fromAbs, toAbs);
     } catch (error) {
-      // A folder rename can still lose to a handle held open past the whole retry window (the
-      // file watcher, most often, on Windows): fall back to copying the tree instead of moving
-      // it, rather than failing the delete outright. A file has no such fallback — and needs
-      // none, a single rename is not expected to be held open this long.
+      // A folder rename can still lose to a handle held open past the whole retry window (on
+      // Windows, another program's: a sync client, an antivirus scan): fall back to copying the
+      // tree instead of moving it, rather than failing the delete outright. A file has no such
+      // fallback — and needs none, a single rename is not expected to be held open this long.
       if (!fromStat.isDirectory() || !isRetryableRenameError(error)) {
         throw new VaultError('IO', `Failed to move ${p} to trash.`);
       }
@@ -1386,36 +1409,34 @@ export class LocalFSAdapter implements StorageAdapter {
   // ---- watch ---------------------------------------------------------------
 
   watch(onChange: (event: ChangeEvent) => void, onError?: (error: unknown) => void): Unsubscribe {
-    const watcher = chokidarWatch(this.root, {
-      ignoreInitial: true,
-      // Links are kept out of the watch today only because the `ignored` callback below drops
-      // anything that is not a plain file or a folder; this states it outright, so a link that
-      // leads into the reserved or a hidden folder is never walked.
-      followSymlinks: false,
-      ignored: (absPath: string, stats?: Stats) => {
-        if (absPath === this.root) return false;
-        if (path.basename(absPath).startsWith('.')) return true;
-        // chokidar puts an fs.watch on every file it tracks; on macOS that OPENS the file (kqueue
-        // needs a descriptor), and opening a FIFO blocks until a writer comes — never, here. So
-        // anything that is not a plain file or a folder is not watched at all (a FIFO or socket
-        // named like a note was never a note: no listing shows it). Measured: a FIFO in the vault
-        // froze the whole suite on macOS, three runs in a row, while Linux never noticed.
-        if (stats !== undefined && !stats.isFile() && !stats.isDirectory()) return true;
-        return isReservedName(path.relative(this.root, absPath).split(path.sep)[0] as string);
-      },
-      awaitWriteFinish: false,
-      ...(this.watchPollMs
-        ? { usePolling: true, interval: this.watchPollMs, binaryInterval: this.watchPollMs }
-        : {}),
+    const watcher = new FolderWatcher({
+      root: this.root,
+      pollMs: this.watchPollMs,
+      ...(this.watchRetryMs !== undefined ? { retryMs: this.watchRetryMs } : {}),
+      onChange,
+      ...(onError ? { onError } : {}),
     });
-    watcher.on('add', (abs) => onChange({ type: 'create', path: this.rel(abs) }));
-    watcher.on('change', (abs) => onChange({ type: 'update', path: this.rel(abs) }));
-    watcher.on('unlink', (abs) => onChange({ type: 'delete', path: this.rel(abs) }));
-    // chokidar's own inotify/fsevents/polling backend surfaces a queue overflow or similar here —
-    // never thrown, so an unhandled listener is silent unless a caller wires this in.
-    if (onError) watcher.on('error', onError);
+    this.watcher = watcher;
     return () => {
-      void watcher.close();
+      watcher.close();
+      if (this.watcher === watcher) this.watcher = null;
     };
+  }
+
+  /** Resolves when the most recent `watch()`'s first scan is done; at once when there is none. */
+  async watchReady(): Promise<void> {
+    try {
+      await this.watcher?.ready;
+    } catch {
+      /* a failed first scan is the watcher's own error event's business, not a reason to wait */
+    }
+  }
+
+  /**
+   * Stats of the watcher the most recent `watch()` started, and of that one only. Once it is
+   * stopped this returns `null`, even if an earlier watcher is still running.
+   */
+  watchStats(): WatchStats | null {
+    return this.watcher ? this.watcher.stats() : null;
   }
 }

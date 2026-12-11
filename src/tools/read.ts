@@ -2,6 +2,7 @@ import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import {
   CLIENT_SAFE_RESULT_CHARS,
+  DOCUMENT_RESULT_SIZE_HINT_CHARS,
   MAX_BATCH,
   MAX_READ_SECTIONS,
   MAX_RESULT_CHARS,
@@ -223,6 +224,7 @@ export function registerReadTools(server: McpServer, tc: ToolContext): void {
         hint: z.string().optional(),
       }),
       annotations: READ_ONLY,
+      _meta: { 'anthropic/maxResultSizeChars': DOCUMENT_RESULT_SIZE_HINT_CHARS },
     },
     ({ path, section, sections, maxChars }) =>
       guarded(tc.log, async () => {

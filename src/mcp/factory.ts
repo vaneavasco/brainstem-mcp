@@ -64,9 +64,20 @@ const PingOutput = z.looseObject({
     indexed: z.number(),
     /** Notes the current fill found to index; 0 until the initial listing finishes. */
     total: z.number(),
-    /** Notes the background build could not read (no permission, a lock held by another program, not UTF-8). They are in
-     *  neither `indexed` nor `notes`; the reconcile pass picks up the ones that become readable. */
+    /** Notes the background build could not read (no permission, a lock held by another
+     *  program, not UTF-8). They are in neither `indexed` nor `notes`; the reconcile pass picks
+     *  up the ones that become readable. */
     unreadable: z.number().optional(),
+    /** The vault watcher while one runs: `events` (an OS watch per folder; on Windows they
+     *  share one recursive OS watch on the vault folder) or `polling`;
+     *  `failed` counts folders without a live OS watch (events mode) or whose last listing failed
+     *  or could not be confirmed (either mode, until a later one succeeds); the reconcile covers
+     *  them. `failed` equal to `folders` means every folder counts, for one of three reasons: the
+     *  vault folder itself is unreachable (renamed away, a drive that went offline); no watch could
+     *  be opened at all (for example at the system's limit on watches); or a small vault whose
+     *  only sub-folder fails, which counts as one of one. The count goes back down when the
+     *  watcher recovers. */
+    watch: z.looseObject({ mode: z.string(), folders: z.number(), failed: z.number() }).optional(),
     /** THIS boot's use of the machine-local index cache (stdio only — see
      *  `src/storage/local-cache.ts`); absent when no cache was configured (the HTTP server, or
      *  `BRAINSTEM_INDEX_CACHE=off`). */
@@ -150,6 +161,7 @@ export async function createVaultServer(
     () =>
       tracked({ runtime }, async (): Promise<CallToolResult> => {
         const indexState = runtime.indexState();
+        const watchStats = runtime.adapter.watchStats?.(); // once: a stats read lists nothing, but two reads can differ
         const out = {
           server: SERVER_INFO.name,
           version: SERVER_INFO.version,
@@ -166,6 +178,7 @@ export async function createVaultServer(
             indexed: indexState.done,
             total: indexState.total,
             ...(indexState.unreadable ? { unreadable: indexState.unreadable } : {}),
+            ...(watchStats ? { watch: watchStats } : {}),
             ...(runtime.indexCacheStats() ? { cache: runtime.indexCacheStats() } : {}),
           },
           readOnly,
@@ -216,6 +229,7 @@ export async function createVaultServer(
   registerVaultTools(server, {
     runtime,
     log: (error) => deps.logger.error({ err: error }, 'tool failure'),
+    warn: (message) => deps.logger.warn(message),
     readOnly,
   });
   registerVaultPrompts(server, { readOnly });

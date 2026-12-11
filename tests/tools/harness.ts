@@ -91,3 +91,15 @@ export function text(result: CallToolResult): string {
   const first = result.content[0];
   return first && first.type === 'text' ? first.text : '';
 }
+
+/** The hits of a `vault_search` result as one flat list, in the order the grouped `files` carry
+ *  them (the result itself has no flat list: every hit travels once). */
+export function flatHits(result: CallToolResult): { path: string; line: number; text: string }[] {
+  const files =
+    (
+      result.structuredContent as {
+        files?: { path: string; matches: { line: number; text: string }[] }[];
+      }
+    ).files ?? [];
+  return files.flatMap((f) => f.matches.map((m) => ({ path: f.path, line: m.line, text: m.text })));
+}

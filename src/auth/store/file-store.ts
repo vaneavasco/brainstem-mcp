@@ -1,14 +1,18 @@
 import { randomBytes } from 'node:crypto';
-import { promises as fs } from 'node:fs';
+import { type BigIntStats, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import {
   type ClientRecord,
+  type CodeExchangeResult,
+  type CodeGrant,
   type CodeRecord,
   type PendingRecord,
+  type RefreshRotateResult,
   StoreCorruptError,
   type TokenRecord,
   type TokenStore,
+  type TokenWrite,
 } from './types.ts';
 
 const Client = z
@@ -89,18 +93,58 @@ const EMPTY: Doc = { version: 1, clients: {}, pending: {}, codes: {}, tokens: {}
  */
 const MAX_PENDING = 16;
 
+/** Identity of the file's content: the temp file's inode travels with the rename, so a write by
+ *  another process changes it even when it keeps the size and the modification time. */
 interface Stamp {
-  mtimeMs: number;
-  size: number;
+  ino: bigint;
+  mtimeNs: bigint;
+  size: bigint;
+}
+
+const NO_FILE: Stamp = { ino: 0n, mtimeNs: 0n, size: -1n };
+
+const sameStamp = (a: Stamp, b: Stamp): boolean =>
+  a.ino === b.ino && a.mtimeNs === b.mtimeNs && a.size === b.size;
+
+const stampOf = (st: { ino: bigint; mtimeNs: bigint; size: bigint }): Stamp => ({
+  ino: st.ino,
+  mtimeNs: st.mtimeNs,
+  size: st.size,
+});
+
+/** Revokes every live token of `familyId`; returns how many this call newly revoked. */
+function revokeFamilyIn(doc: Doc, familyId: string, now: number): number {
+  let count = 0;
+  for (const rec of Object.values(doc.tokens)) {
+    if (rec.familyId === familyId && rec.revokedAt === undefined) {
+      rec.revokedAt = now;
+      count++;
+    }
+  }
+  return count;
+}
+
+function serialize(doc: Doc): string {
+  return `${JSON.stringify(doc, null, 2)}\n`;
+}
+
+function storeWrites(doc: Doc, writes: TokenWrite[]): void {
+  for (const w of writes) doc.tokens[w.hash] = { ...w.record };
 }
 
 /**
  * Single-user OAuth state persisted as one JSON file inside the vault
- * (`<vault>/_brainstem/state.json`). Every mutation runs through a private
- * promise queue so concurrent callers never interleave writes, and every
- * read (and each queued mutation, before it applies) re-`stat`s the file so
- * an external rewrite (Obsidian Sync, Syncthing, another process) is picked
- * up instead of silently overwritten.
+ * (`<vault>/_brainstem/state.json`).
+ *
+ * Every read and every write runs through ONE promise queue, so the in-memory document is only
+ * ever touched by one step at a time and a read can never replace the document under a write
+ * (a read used to reload the file outside the queue and could undo the write queued after it).
+ * Each step re-`stat`s the file first (inode, modification time, size) so an external rewrite
+ * (Obsidian Sync, Syncthing, another process) is picked up instead of silently overwritten. The
+ * guarantee is per instance and the server opens exactly one (`src/main.ts`); a write by another
+ * process (`./brainstem revoke-all`, a sync client) is noticed at the next step, and one that
+ * lands between a step's reload and its rename can still be overwritten (a documented limit).
+ * Every OAuth decision that reads and then writes is a single method of this class.
  */
 export class FileTokenStore implements TokenStore {
   private readonly filePath: string;
@@ -116,29 +160,28 @@ export class FileTokenStore implements TokenStore {
 
   static async open(filePath: string): Promise<FileTokenStore> {
     await fs.mkdir(path.dirname(filePath), { recursive: true });
+    // Stat first, then read (as `reloadIfChanged` does): a replacement landing between the two
+    // then pairs newer content with an older stamp, and the next step reloads it.
     let text: string | null = null;
+    let st: BigIntStats | null = null;
     try {
+      st = await fs.stat(filePath, { bigint: true });
       text = await fs.readFile(filePath, 'utf8');
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
     }
-    if (text === null) {
-      await writeAtomic(filePath, EMPTY);
-      const st = await fs.stat(filePath);
-      return new FileTokenStore(filePath, structuredClone(EMPTY), {
-        mtimeMs: st.mtimeMs,
-        size: st.size,
-      });
+    if (text === null || st === null) {
+      const stamp = await writeAtomic(filePath, EMPTY);
+      return new FileTokenStore(filePath, structuredClone(EMPTY), stamp);
     }
     const doc = parseDoc(filePath, text);
-    const st = await fs.stat(filePath);
-    return new FileTokenStore(filePath, doc, { mtimeMs: st.mtimeMs, size: st.size });
+    return new FileTokenStore(filePath, doc, stampOf(st));
   }
 
   private async reloadIfChanged(): Promise<void> {
-    let st: Awaited<ReturnType<typeof fs.stat>>;
+    let st: BigIntStats;
     try {
-      st = await fs.stat(this.filePath);
+      st = await fs.stat(this.filePath, { bigint: true });
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
         // The file is gone (`revoke-all --reset` on an older build, a sync
@@ -148,27 +191,48 @@ export class FileTokenStore implements TokenStore {
         // token the removal was meant to destroy. Silent by design: the
         // owner asked for this, and getToken() is on the hot path.
         this.doc = structuredClone(EMPTY);
-        this.stamp = { mtimeMs: 0, size: -1 };
+        this.stamp = NO_FILE;
       }
       // Any other stat failure (EACCES, EIO) is transient as far as we know —
       // keep serving what we have rather than throwing away live tokens.
       return;
     }
-    if (st.mtimeMs !== this.stamp.mtimeMs || st.size !== this.stamp.size) {
+    const seen = stampOf(st);
+    if (!sameStamp(seen, this.stamp)) {
       this.doc = parseDoc(this.filePath, await fs.readFile(this.filePath, 'utf8'));
-      this.stamp = { mtimeMs: st.mtimeMs, size: st.size };
+      this.stamp = seen;
     }
   }
 
+  /** Appends `run` to the one queue; a rejected step does not stop the ones behind it. */
+  private enqueue<T>(run: () => Promise<T>): Promise<T> {
+    const next = this.queue.then(run, run);
+    this.queue = next.catch(() => undefined);
+    return next;
+  }
+
+  /** A read: reloads if the file changed, then answers a copy of what `fn` picks. */
+  private read<T>(fn: (doc: Doc) => T): Promise<T> {
+    return this.enqueue(async () => {
+      await this.reloadIfChanged();
+      return structuredClone(fn(this.doc));
+    });
+  }
+
   private mutate<T>(fn: (doc: Doc) => T): Promise<T> {
-    const run = async (): Promise<T> => {
+    return this.enqueue(async () => {
       await this.reloadIfChanged();
       const snapshot = structuredClone(this.doc);
+      const before = serialize(this.doc);
       try {
         const result = fn(this.doc);
-        await writeAtomic(this.filePath, this.doc);
-        const st = await fs.stat(this.filePath);
-        this.stamp = { mtimeMs: st.mtimeMs, size: st.size };
+        // Write only when the document changed: a request that changes nothing (an unknown
+        // refresh token, a sweep of nothing) must not rewrite the synced file, and must still
+        // answer when the disk is read-only or full. After the rename inside writeAtomic
+        // nothing here can throw.
+        if (serialize(this.doc) !== before) {
+          this.stamp = await writeAtomic(this.filePath, this.doc);
+        }
         return result;
       } catch (err) {
         // The mutation was applied to `this.doc` in place but never (successfully)
@@ -177,15 +241,11 @@ export class FileTokenStore implements TokenStore {
         this.doc = snapshot;
         throw err;
       }
-    };
-    const next = this.queue.then(run, run);
-    this.queue = next.catch(() => undefined);
-    return next;
+    });
   }
 
-  async getClient(clientId: string): Promise<ClientRecord | undefined> {
-    await this.reloadIfChanged();
-    return this.doc.clients[clientId];
+  getClient(clientId: string): Promise<ClientRecord | undefined> {
+    return this.read((doc) => doc.clients[clientId]);
   }
 
   putClient(rec: ClientRecord): Promise<void> {
@@ -207,9 +267,8 @@ export class FileTokenStore implements TokenStore {
     });
   }
 
-  async getPending(id: string): Promise<PendingRecord | undefined> {
-    await this.reloadIfChanged();
-    return this.doc.pending[id];
+  getPending(id: string): Promise<PendingRecord | undefined> {
+    return this.read((doc) => doc.pending[id]);
   }
 
   deletePending(id: string): Promise<void> {
@@ -218,51 +277,100 @@ export class FileTokenStore implements TokenStore {
     });
   }
 
+  /** Seeds a store (tests, tooling). Not on `TokenStore`: no handler can reach it. */
   putCode(hash: string, rec: CodeRecord): Promise<void> {
     return this.mutate((doc) => {
       doc.codes[hash] = rec;
     });
   }
 
-  consumeCode(hash: string, now: number): Promise<CodeRecord | undefined> {
-    return this.mutate((doc) => {
-      const rec = doc.codes[hash];
-      if (!rec || rec.usedAt !== undefined || rec.expiresAt <= now) return undefined;
-      rec.usedAt = now;
-      return { ...rec };
-    });
-  }
-
+  /** Seeds a store (tests, tooling). Not on `TokenStore`: no handler can reach it. */
   putToken(hash: string, rec: TokenRecord): Promise<void> {
     return this.mutate((doc) => {
       doc.tokens[hash] = rec;
     });
   }
 
-  async getToken(hash: string): Promise<TokenRecord | undefined> {
-    await this.reloadIfChanged();
-    return this.doc.tokens[hash];
+  issueCode(pendingId: string, codeHash: string, rec: CodeRecord): Promise<boolean> {
+    return this.mutate((doc) => {
+      if (!doc.pending[pendingId]) return false;
+      delete doc.pending[pendingId];
+      doc.codes[codeHash] = rec;
+      return true;
+    });
   }
 
-  updateToken(hash: string, patch: Partial<TokenRecord>): Promise<void> {
+  exchangeCode(
+    hash: string,
+    now: number,
+    familyId: string,
+    grant: CodeGrant,
+  ): Promise<CodeExchangeResult> {
+    return this.mutate((doc): CodeExchangeResult => {
+      const rec = doc.codes[hash];
+      if (!rec || rec.expiresAt <= now) return { status: 'invalid' };
+      if (rec.usedAt !== undefined) {
+        if (!grant.bound({ ...rec })) return { status: 'invalid' };
+        return { status: 'reused', revoked: revokeFamilyIn(doc, familyId, now) };
+      }
+      rec.usedAt = now;
+      if (!grant.bound({ ...rec })) return { status: 'invalid' };
+      storeWrites(doc, grant.mint({ ...rec }));
+      return { status: 'ok', record: { ...rec } };
+    });
+  }
+
+  rotateRefresh(
+    hash: string,
+    clientId: string,
+    now: number,
+    graceMs: number,
+    mint: (rec: TokenRecord) => TokenWrite[],
+  ): Promise<RefreshRotateResult> {
+    return this.mutate((doc): RefreshRotateResult => {
+      const rec = doc.tokens[hash];
+      if (!rec) return { status: 'unknown' };
+      if (
+        rec.kind !== 'refresh' ||
+        rec.revokedAt !== undefined ||
+        rec.expiresAt <= now ||
+        rec.clientId !== clientId
+      ) {
+        return {
+          status: 'rejected',
+          familyId: rec.familyId,
+          revoked: revokeFamilyIn(doc, rec.familyId, now),
+        };
+      }
+      if (rec.rotatedAt !== undefined && now - rec.rotatedAt > graceMs) {
+        return {
+          status: 'reused',
+          familyId: rec.familyId,
+          revoked: revokeFamilyIn(doc, rec.familyId, now),
+        };
+      }
+      // First rotation wins: a retry inside the grace window must not push the
+      // grace deadline further out each time it's hit.
+      if (rec.rotatedAt === undefined) rec.rotatedAt = now;
+      storeWrites(doc, mint({ ...rec }));
+      return { status: 'ok', record: { ...rec } };
+    });
+  }
+
+  getToken(hash: string): Promise<TokenRecord | undefined> {
+    return this.read((doc) => doc.tokens[hash]);
+  }
+
+  touchToken(hash: string, lastUsedAt: number): Promise<void> {
     return this.mutate((doc) => {
       const rec = doc.tokens[hash];
-      if (rec) Object.assign(rec, patch);
+      if (rec) rec.lastUsedAt = lastUsedAt;
     });
   }
 
   /** Returns the number of tokens newly revoked by this call. */
   revokeFamily(familyId: string, now: number): Promise<number> {
-    return this.mutate((doc) => {
-      let count = 0;
-      for (const rec of Object.values(doc.tokens)) {
-        if (rec.familyId === familyId && rec.revokedAt === undefined) {
-          rec.revokedAt = now;
-          count++;
-        }
-      }
-      return count;
-    });
+    return this.mutate((doc) => revokeFamilyIn(doc, familyId, now));
   }
 
   /**
@@ -289,7 +397,7 @@ export class FileTokenStore implements TokenStore {
         if (v.expiresAt <= now) delete doc.pending[k];
       }
       for (const [k, v] of Object.entries(doc.codes)) {
-        if (v.expiresAt <= now || v.usedAt !== undefined) delete doc.codes[k];
+        if (v.expiresAt <= now) delete doc.codes[k];
       }
       for (const [k, v] of Object.entries(doc.tokens)) {
         if (v.expiresAt <= now) delete doc.tokens[k];
@@ -306,10 +414,11 @@ export { StoreCorruptError };
 /**
  * Atomically writes the empty v1 document to `filePath` (creating its parent
  * directory), which is how `revoke-all --reset` clears the auth state and how
- * a corrupt file is recovered. Deliberately a *write*, not an unlink: a
- * running app only notices a change through the file's mtime/size, so a
- * deleted file would leave its in-memory document — and every token in it —
- * untouched.
+ * a corrupt file is recovered. Deliberately a *write*, not an unlink: builds
+ * before the missing-file check in `reloadIfChanged` kept their in-memory
+ * document — and every token in it — when the file vanished, and a running app
+ * otherwise notices a change through the file's stamp (inode, modification
+ * time and size), which a write through the same tmp+rename path changes.
  */
 export async function writeEmptyStateFile(filePath: string): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
@@ -335,11 +444,25 @@ function parseDoc(filePath: string, text: string): Doc {
   return parsed.data;
 }
 
-async function writeAtomic(filePath: string, doc: Doc): Promise<void> {
+/**
+ * Writes `doc` to a temp file in the same folder and renames it over `filePath`. Returns the
+ * stamp of what it wrote, taken from the temp file BEFORE the rename (the rename keeps the inode
+ * and the modification time), so nothing after the rename can fail. A failed write or stat
+ * removes the temp file (best effort) and rethrows.
+ */
+async function writeAtomic(filePath: string, doc: Doc): Promise<Stamp> {
   // Unique per write (pid + random suffix) so two FileTokenStore instances on
   // the same file — the running server and, e.g., a future `revoke-all` CLI —
   // can't race each other's rename with a shared `<file>.tmp` name.
   const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  await fs.writeFile(tmp, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
-  await fs.rename(tmp, filePath);
+  let stamp: Stamp;
+  try {
+    await fs.writeFile(tmp, serialize(doc), { mode: 0o600 });
+    stamp = stampOf(await fs.stat(tmp, { bigint: true }));
+    await fs.rename(tmp, filePath);
+  } catch (err) {
+    await fs.rm(tmp, { force: true }).catch(() => undefined);
+    throw err;
+  }
+  return stamp;
 }

@@ -4,10 +4,11 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { OAuthError, OAuthErrorCode } from '@modelcontextprotocol/server';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/app.ts';
-import { sha256hex } from '../../src/auth/hash.ts';
+import { randomToken, sha256hex } from '../../src/auth/hash.ts';
 import type { FileTokenStore } from '../../src/auth/store/file-store.ts';
+import type { TokenRecord, TokenStore } from '../../src/auth/store/types.ts';
 import { loadConfig } from '../../src/config.ts';
 import { createLogger } from '../../src/logger.ts';
 import { createLocalRuntime, type VaultRuntime } from '../../src/vault/runtime.ts';
@@ -28,6 +29,17 @@ type Tokens = {
   scope: string;
 };
 
+/** Delegates every member to `s` except the ones in `over`. */
+function wrapStore(s: FileTokenStore, over: Partial<TokenStore>): TokenStore {
+  return new Proxy(s, {
+    get(target, key) {
+      if (key in over) return over[key as keyof TokenStore];
+      const v = Reflect.get(target, key, target);
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  }) as unknown as TokenStore;
+}
+
 interface AppCtx {
   server: Server;
   base: string;
@@ -36,7 +48,10 @@ interface AppCtx {
   store: FileTokenStore;
 }
 
-async function startApp(nowFn: () => number): Promise<AppCtx> {
+async function startApp(
+  nowFn: () => number,
+  wrapStore?: (s: FileTokenStore) => TokenStore,
+): Promise<AppCtx> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-token-'));
   const runtime = await createLocalRuntime({ vaultPath: root, ripgrepPath: null });
   const { auth, store } = await createTestAuth(config, root, {
@@ -54,6 +69,7 @@ async function startApp(nowFn: () => number): Promise<AppCtx> {
           : Promise.reject(new OAuthError(OAuthErrorCode.InvalidClient, 'nope')),
     },
   });
+  if (wrapStore) auth.store = wrapStore(store);
   const { app } = createApp(config, createLogger('fatal'), async () => runtime, auth);
   const server = await new Promise<Server>((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
@@ -286,6 +302,310 @@ describe('POST /oauth/token', () => {
     const unsupported = await post({ grant_type: 'client_credentials' });
     expect(unsupported.status).toBe(400);
     expect(((await unsupported.json()) as { error: string }).error).toBe('unsupported_grant_type');
+  });
+});
+
+describe('a reused authorization code', () => {
+  // The SDK's bearer gate compares token expiry with the real clock, so these tests run
+  // the injected clock from the real time (still advanced by hand where a test needs it).
+  beforeEach(async () => {
+    await stopApp(ctx);
+    now = Date.now();
+    ctx = await startApp(() => now);
+    base = ctx.base;
+    store = ctx.store;
+  });
+
+  const exchangeBody = (code: string, over: Record<string, string> = {}) => ({
+    grant_type: 'authorization_code',
+    code,
+    client_id: CLIENT,
+    redirect_uri: REDIRECT,
+    code_verifier: VERIFIER,
+    ...over,
+  });
+  const mcpStatus = async (token: string) =>
+    (
+      await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+      })
+    ).status;
+  const refreshStatus = async (t: Tokens) =>
+    (await post({ grant_type: 'refresh_token', refresh_token: t.refresh_token, client_id: CLIENT }))
+      .status;
+
+  it('a second valid exchange revokes the tokens of the first', async () => {
+    const code = await getCode();
+    const first = await exchange(code);
+    expect(await mcpStatus(first.access_token)).not.toBe(401);
+    const again = await post(exchangeBody(code));
+    expect(again.status).toBe(400);
+    expect(((await again.json()) as { error: string }).error).toBe('invalid_grant');
+    expect(await mcpStatus(first.access_token)).toBe(401);
+    expect(await refreshStatus(first)).toBe(400);
+  });
+
+  it('a second exchange that is not fully valid ends nothing', async () => {
+    const overrides: Record<string, string>[] = [
+      { code_verifier: 'x'.repeat(43) },
+      { client_id: 'https://claude.ai/oauth/other' },
+      { redirect_uri: 'http://localhost:1/other' },
+      { resource: 'https://other/mcp' },
+    ];
+    const code = await getCode();
+    const first = await exchange(code);
+    for (const over of overrides) {
+      const res = await post(exchangeBody(code, over));
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toBe('invalid_grant');
+    }
+    expect(await mcpStatus(first.access_token)).not.toBe(401);
+    expect(await refreshStatus(first)).toBe(200);
+  });
+
+  it('a valid second exchange after the code expired ends nothing', async () => {
+    const code = await getCode();
+    const first = await exchange(code);
+    now += 61_000;
+    const res = await post(exchangeBody(code));
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toBe('invalid_grant');
+    expect(await refreshStatus(first)).toBe(200);
+  });
+
+  it('a first exchange with a wrong verifier spends the code and revokes nothing', async () => {
+    const before = await exchange(await getCode()); // a session that existed before
+    const code = await getCode();
+    const bad = await post(exchangeBody(code, { code_verifier: 'x'.repeat(43) }));
+    expect(bad.status).toBe(400);
+    const later = await post(exchangeBody(code));
+    expect(later.status).toBe(400);
+    expect(((await later.json()) as { error: string }).error).toBe('invalid_grant');
+    expect(await mcpStatus(before.access_token)).not.toBe(401);
+    expect(await refreshStatus(before)).toBe(200);
+  });
+
+  it('two valid exchanges of one code at once: one 200, and no token of the family works', async () => {
+    const code = await getCode();
+    const results = await Promise.all([post(exchangeBody(code)), post(exchangeBody(code))]);
+    expect(results.map((r) => r.status).sort()).toEqual([200, 400]);
+    const winner = results.find((r) => r.status === 200);
+    const t = (await winner?.json()) as Tokens;
+    expect(await mcpStatus(t.access_token)).toBe(401);
+    expect(await refreshStatus(t)).toBe(400);
+  });
+
+  describe('a refresh held just before its store step', () => {
+    // The wrapper reports that the refresh reached the store, then waits for `release()`; no
+    // sleep decides the order.
+    let entered: Promise<void>;
+    let release: () => void;
+    const gated = (s: FileTokenStore): TokenStore => {
+      let signal: () => void = () => {};
+      entered = new Promise<void>((resolve) => {
+        signal = resolve;
+      });
+      const open = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return wrapStore(s, {
+        rotateRefresh: async (...args: Parameters<TokenStore['rotateRefresh']>) => {
+          signal();
+          await open;
+          return s.rotateRefresh(...args);
+        },
+      });
+    };
+    const restartGated = async (): Promise<void> => {
+      await stopApp(ctx);
+      now = Date.now();
+      ctx = await startApp(() => now, gated);
+      base = ctx.base;
+      store = ctx.store;
+    };
+    const stateTokens = async (): Promise<TokenRecord[]> =>
+      Object.values(
+        (
+          JSON.parse(
+            await fs.readFile(path.join(ctx.root, '_brainstem', 'state.json'), 'utf8'),
+          ) as { tokens: Record<string, TokenRecord> }
+        ).tokens,
+      );
+
+    /** Rejects with `what` when `p` has not settled after `ms`; never leaves a timer behind. */
+    const within = async <T>(p: Promise<T>, ms: number, what: string): Promise<T> => {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        return await Promise.race([
+          p,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(what)), ms);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    it('while /oauth/revoke runs: the refresh fails and no token is accepted', async () => {
+      await restartGated();
+      const first = await exchange(await getCode());
+      const refresh = post({
+        grant_type: 'refresh_token',
+        refresh_token: first.refresh_token,
+        client_id: CLIENT,
+      });
+      try {
+        await within(entered, 5_000, 'the refresh never reached the store step');
+        const revoked = await fetch(`${base}/oauth/revoke`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ token: first.access_token }),
+        });
+        expect(revoked.status).toBe(200);
+      } finally {
+        release();
+        await refresh.catch(() => undefined); // nothing outlives the test
+      }
+      const res = await refresh;
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toBe('invalid_grant');
+      for (const rec of await stateTokens()) expect(rec.revokedAt).toBeTypeOf('number');
+    });
+
+    it('while the family code is presented again: the refresh fails and no token is accepted', async () => {
+      await restartGated();
+      const code = await getCode();
+      const first = await exchange(code);
+      const refresh = post({
+        grant_type: 'refresh_token',
+        refresh_token: first.refresh_token,
+        client_id: CLIENT,
+      });
+      try {
+        await within(entered, 5_000, 'the refresh never reached the store step');
+        expect((await post(exchangeBody(code))).status).toBe(400);
+      } finally {
+        release();
+        await refresh.catch(() => undefined); // nothing outlives the test
+      }
+      expect((await refresh).status).toBe(400);
+      for (const rec of await stateTokens()) expect(rec.revokedAt).toBeTypeOf('number');
+    });
+  });
+
+  it('a refresh with an unknown token answers invalid_grant and writes no state file', async () => {
+    const statePath = path.join(ctx.root, '_brainstem', 'state.json');
+    await exchange(await getCode());
+    const realRename = fs.rename.bind(fs);
+    let stateWrites = 0;
+    const spy = vi.spyOn(fs, 'rename').mockImplementation((async (a: string, b: string) => {
+      if (b === statePath) stateWrites++;
+      return realRename(a, b);
+    }) as never);
+    try {
+      const res = await post({
+        grant_type: 'refresh_token',
+        refresh_token: randomToken(),
+        client_id: CLIENT,
+      });
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toBe('invalid_grant');
+    } finally {
+      spy.mockRestore();
+    }
+    expect(stateWrites).toBe(0);
+  });
+
+  it('every row of a state file produced by real grants has only the 0.9.0 keys', async () => {
+    const first = await exchange(await getCode());
+    const second = (await (
+      await post({
+        grant_type: 'refresh_token',
+        refresh_token: first.refresh_token,
+        client_id: CLIENT,
+      })
+    ).json()) as Tokens;
+    await store.touchToken(sha256hex(second.access_token), now);
+    await fetch(`${base}/oauth/revoke`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ token: second.access_token }),
+    });
+    const doc = JSON.parse(
+      await fs.readFile(path.join(ctx.root, '_brainstem', 'state.json'), 'utf8'),
+    ) as {
+      codes: Record<string, object>;
+      tokens: Record<string, Record<string, unknown>>;
+    };
+    expect(Object.keys(doc).sort()).toEqual(['clients', 'codes', 'pending', 'tokens', 'version']);
+    const codeKeys = [
+      'clientId',
+      'clientName',
+      'codeChallenge',
+      'expiresAt',
+      'pendingId',
+      'redirectUri',
+      'resource',
+      'scope',
+      'usedAt',
+    ];
+    const rows = Object.values(doc.codes);
+    expect(rows).toHaveLength(1);
+    expect(Object.keys(rows[0] ?? {}).sort()).toEqual(codeKeys);
+    const required = [
+      'clientId',
+      'clientName',
+      'expiresAt',
+      'familyId',
+      'kind',
+      'resource',
+      'scope',
+    ];
+    const optional = ['lastUsedAt', 'revokedAt', 'rotatedAt'];
+    const tokens = Object.values(doc.tokens);
+    expect(tokens).toHaveLength(4);
+    for (const row of tokens) {
+      const keys = Object.keys(row);
+      for (const k of required) expect(keys).toContain(k);
+      for (const k of keys) expect([...required, ...optional]).toContain(k);
+    }
+    // the optional fields each appeared on a real row
+    for (const k of optional) expect(tokens.some((r) => k in r)).toBe(true);
+  });
+
+  it('two refreshes of one token at once inside the grace window each get a pair', async () => {
+    const first = await exchange(await getCode());
+    const body = {
+      grant_type: 'refresh_token',
+      refresh_token: first.refresh_token,
+      client_id: CLIENT,
+    };
+    const [a, b] = await Promise.all([post(body), post(body)]);
+    expect([a.status, b.status]).toEqual([200, 200]);
+    now += 61_000; // outside the window: reuse
+    const late = await post(body);
+    expect(late.status).toBe(400);
+    expect(await refreshStatus((await a.json()) as Tokens)).toBe(400); // family revoked
+  });
+
+  it('an access token presented as refresh_token is refused and ends the session', async () => {
+    const first = await exchange(await getCode());
+    const res = await post({
+      grant_type: 'refresh_token',
+      refresh_token: first.access_token,
+      client_id: CLIENT,
+    });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toBe('invalid_grant');
+    expect(await refreshStatus(first)).toBe(400);
+    expect(await mcpStatus(first.access_token)).toBe(401);
   });
 });
 

@@ -203,21 +203,19 @@ describe('unresolved and ambiguous', () => {
 });
 
 describe('freshness', () => {
-  it('rebuilds derived maps only when index.version changes', () => {
+  it('updates the derived maps incrementally, and only when index.version changes', () => {
     expect(graph.orphans()).toContain('lonely.md');
-    const rebuildsAfterFirst = (graph as unknown as { rebuilds: number }).rebuilds;
-    expect(rebuildsAfterFirst).toBeGreaterThan(0);
+    expect(graph.stats()).toEqual({ rebuilds: 1, updates: 0 });
 
     graph.orphans(); // no index mutation in between
-    expect((graph as unknown as { rebuilds: number }).rebuilds).toBe(rebuildsAfterFirst);
+    expect(graph.stats()).toEqual({ rebuilds: 1, updates: 0 });
 
     index.upsert(entry('lonely.md', '[[a]]')); // bumps index.version
     expect(graph.orphans()).not.toContain('lonely.md');
-    const rebuildsAfterUpsert = (graph as unknown as { rebuilds: number }).rebuilds;
-    expect(rebuildsAfterUpsert).toBe(rebuildsAfterFirst + 1);
+    expect(graph.stats()).toEqual({ rebuilds: 1, updates: 1 });
 
     graph.orphans();
-    expect((graph as unknown as { rebuilds: number }).rebuilds).toBe(rebuildsAfterUpsert);
+    expect(graph.stats()).toEqual({ rebuilds: 1, updates: 1 });
   });
 });
 

@@ -3,6 +3,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { CLIENT_SAFE_RESULT_CHARS } from '../../src/storage/limits.ts';
@@ -18,7 +19,7 @@ import { type Harness, startHarness } from '../tools/harness.ts';
  * It asserts what this seed measures, with about 1.4x of headroom on memory (time bounds are loose:
  * a CI runner is several times slower than a workstation):
  *   index    ~2.0 KB serialized per note                          → under 2.8 KB
- *   memory   ~3.4 KB of heap per note, ~5.8 KB with the graph     → under 4.8 KB and 8 KB
+ *   memory   ~3.4 KB of heap per note, ~6.7 KB with the graph     → under 4.8 KB and 8 KB
  *   heap / serialized ~1.7                                        → under 2.5
  *   build    17–28 s                                              → under 240 s
  *   idle reconcile pass 2–5 s, re-reads nothing                   → under 30 s, 0 changes
@@ -109,10 +110,13 @@ async function seed(root: string): Promise<void> {
   }
 }
 
+/** An `import` specifier (a quoted file URL) for a repo file: a bare absolute path is not valid on Windows. */
+const fileUrl = (file: string) => JSON.stringify(pathToFileURL(path.resolve(file)).href);
+
 /** Runs in a child with an exposed GC: heap can only be measured honestly there. */
 const MEASURE = `
 import { performance } from 'node:perf_hooks';
-import { createLocalRuntime } from ${JSON.stringify(path.resolve('src/vault/runtime.ts'))};
+import { createLocalRuntime } from ${fileUrl('src/vault/runtime.ts')};
 const heap = () => { global.gc(); global.gc(); return process.memoryUsage().heapUsed; };
 const before = heap();
 const t0 = performance.now();
@@ -121,11 +125,120 @@ const buildMs = performance.now() - t0;
 const afterIndex = heap();
 runtime.graph.backlinks('hub.md');
 const afterGraph = heap();
+// The runtime runs one pass of its own once the watcher's first scan is done; let it finish, so
+// the idle pass timed below runs alone (reconciledAt is set when a pass ends).
+for (let i = 0; i < 2400 && runtime.index.reconciledAt === null; i += 1) {
+  await new Promise((r) => setTimeout(r, 25));
+}
 const pass = await runtime.index.reconcile(runtime.adapter);
+const reconciledAt = runtime.index.reconciledAt?.getTime();
+const { FolderWatcher } = await import(${fileUrl('src/storage/folder-watch.ts')});
+const tw = performance.now();
+const watcher = new FolderWatcher({ root: process.argv[1], onChange: () => {} });
+let watch;
+try {
+  await watcher.ready;
+  watch = { readyMs: performance.now() - tw, folders: watcher.stats().folders };
+} finally {
+  watcher.close();
+}
 const out = {
-  notes: runtime.index.size(), buildMs, indexBytes: runtime.index.byteSize(),
+  watch, notes: runtime.index.size(), buildMs, indexBytes: runtime.index.byteSize(),
   indexHeap: afterIndex - before, withGraphHeap: afterGraph - before, pass,
 };
+// The graph measurements come last and run in one synchronous stretch (no await between an
+// upsert, its query and the stats read): a background reconcile pass (the runtime answers a
+// watcher error with one) cannot remove the synthetic note in between, and nothing above
+// describes a vault that holds it. A pass during the watcher's startup is reported, not hidden.
+// The plan vault_move makes before taking its lock, for a move of hub.md (every note links to
+// it); the plan it makes under the lock is timed below, after one write.
+const { planMove, replanInLock } = await import(${fileUrl('src/tools/move.ts')});
+const warnings = [];
+const tc = { runtime, log: () => {}, warn: (m) => warnings.push(m), readOnly: false };
+const tf0 = performance.now();
+const firstPlan = await planMove(tc, 'hub.md', 'moved/hub.md', [], undefined);
+const hubFirstMs = performance.now() - tf0;
+const passDuringWatch = runtime.index.reconciledAt?.getTime() !== reconciledAt;
+const sample = runtime.index.all()[1234];
+const t1 = performance.now();
+runtime.index.upsert({ ...sample, links: [...sample.links], hash: 'changed' });
+runtime.graph.resolve('hub', sample.path);
+const resolveAfterWriteMs = performance.now() - t1;
+const t2 = performance.now();
+runtime.index.upsert({ ...sample, path: 'zz-new-note.md', links: [...sample.links] });
+runtime.graph.backlinks('hub.md');
+const backlinksAfterAddMs = performance.now() - t2;
+// A full rebuild, as the first build and an overflow past MAX_INCREMENTAL_CHANGES pay it.
+const t3 = performance.now();
+runtime.graph.refresh();
+runtime.graph.backlinks('hub.md');
+const fullRebuildMs = performance.now() - t3;
+const graphStats = runtime.graph.stats();
+// The graph's part of a move after one write: the plan vault_move makes under its lock, which
+// reads hub.md's backlinks from the incremental graph (no full rebuild) and checks every link
+// against its note's current index entry.
+runtime.index.upsert({ ...sample, links: [...sample.links], hash: 'before-move' });
+const t4 = performance.now();
+const movePlan = replanInLock(tc, firstPlan, []);
+const planAfterWriteMs = performance.now() - t4;
+const planSources = movePlan.rewritesBySource.size;
+// An ordinary single-note move (a few backlinks), for what the scan under the lock costs there.
+const tn0 = performance.now();
+const oneFirst = await planMove(tc, 'area-007/working-note-00007.md', 'moved/one.md', [], undefined);
+const noteFirstMs = performance.now() - tn0;
+const t6 = performance.now();
+replanInLock(tc, oneFirst, []);
+const notePlanMs = performance.now() - t6;
+// A folder move: one of the 200 folders (200 notes), planned before and under the lock.
+const inFolder = runtime.index.all().filter((e) => e.path.startsWith('area-007/'));
+const underFolder = inFolder.map((e) => ({ path: e.path, kind: 'note' }));
+const tfo0 = performance.now();
+const folderFirst = await planMove(tc, 'area-007', 'moved-area', underFolder, undefined);
+const folderFirstMs = performance.now() - tfo0;
+const t5 = performance.now();
+const folderPlan = replanInLock(tc, folderFirst, underFolder);
+const folderPlanMs = performance.now() - t5;
+const folderSources = folderPlan.rewritesBySource.size;
+// The scan found nothing the graph had not listed: no warning, and no rebuild after the one
+// timed above.
+const statsAfterPlans = runtime.graph.stats();
+// Every entry replaced (an external tool or a sync client rewriting the vault) with no graph
+// query in between: what the graph keeps of the replaced entries until its next query.
+const beforeChurn = heap();
+for (const e of runtime.index.all()) runtime.index.upsert({ ...structuredClone(e), hash: 'churn' });
+const churnGrowth = heap() - beforeChurn;
+Object.assign(out, {
+  resolveAfterWriteMs, backlinksAfterAddMs, fullRebuildMs, graphStats, passDuringWatch,
+  churnGrowth, planAfterWriteMs, planSources, folderPlanMs, folderSources, notePlanMs,
+  hubFirstMs, noteFirstMs, folderFirstMs, statsAfterPlans, warnings,
+});
+// Polling mode, through the adapter as the server uses it, after the figures above (the change
+// it makes reaches the index): from the subscription to the end of the first pass (one listing
+// per folder and one lstat per file, what every later pass does), then one change made after
+// ready and the time until its event, with the shortest period: at most one period plus one
+// steady pass.
+const { LocalFSAdapter } = await import(${fileUrl('src/storage/local-fs.ts')});
+const { promises: fsp } = await import('node:fs');
+const pollMs = 250;
+const polling = await LocalFSAdapter.create(process.argv[1], { ripgrepPath: null, watchPollMs: pollMs });
+let seen = null;
+const tp = performance.now();
+const stop = polling.watch((e) => { if (e.path === seen) seen = true; });
+let poll;
+try {
+  await polling.watchReady();
+  const readyMs = performance.now() - tp;
+  const mode = polling.watchStats().mode;
+  const target = runtime.index.all()[777].path;
+  seen = target;
+  const tc = performance.now();
+  await fsp.appendFile(process.argv[1] + '/' + target, 'polling pass\\n');
+  for (let i = 0; i < 1200 && seen !== true; i += 1) await new Promise((r) => setTimeout(r, 25));
+  poll = { readyMs, mode, pollMs, changeMs: seen === true ? performance.now() - tc : -1 };
+} finally {
+  stop();
+}
+out.poll = poll;
 await runtime.close();
 console.log(JSON.stringify(out));
 `;
@@ -137,9 +250,9 @@ import { performance } from 'node:perf_hooks';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createLocalRuntime } from ${JSON.stringify(path.resolve('src/vault/runtime.ts'))};
-import { createIndexCacheHandle, resolveLocalCacheDir } from ${JSON.stringify(path.resolve('src/storage/local-cache.ts'))};
-import { evaluateQuery } from ${JSON.stringify(path.resolve('src/vault/query.ts'))};
+import { createLocalRuntime } from ${fileUrl('src/vault/runtime.ts')};
+import { createIndexCacheHandle, resolveLocalCacheDir } from ${fileUrl('src/storage/local-cache.ts')};
+import { evaluateQuery } from ${fileUrl('src/vault/query.ts')};
 
 const heap = () => { global.gc(); global.gc(); return process.memoryUsage().heapUsed; };
 const root = process.argv[1];
@@ -226,19 +339,102 @@ describe(`a vault of ${NOTES} notes`, () => {
       indexBytes: number;
       indexHeap: number;
       withGraphHeap: number;
+      watch: { readyMs: number; folders: number };
+      poll: { readyMs: number; mode: string; pollMs: number; changeMs: number };
+      resolveAfterWriteMs: number;
+      backlinksAfterAddMs: number;
+      fullRebuildMs: number;
+      churnGrowth: number;
+      planAfterWriteMs: number;
+      planSources: number;
+      folderPlanMs: number;
+      notePlanMs: number;
+      hubFirstMs: number;
+      noteFirstMs: number;
+      folderFirstMs: number;
+      statsAfterPlans: { rebuilds: number; updates: number };
+      warnings: string[];
+      folderSources: number;
+      graphStats: { rebuilds: number; updates: number };
+      passDuringWatch: boolean;
       pass: { refreshed: number; removed: number; added: number; durationMs: number };
     };
     const perNote = (n: number): number => Math.round(n / m.notes);
     console.log(
       `[scale] build ${Math.round(m.buildMs)} ms · index ${perNote(m.indexBytes)} B/note serialized, ` +
         `${perNote(m.indexHeap)} B/note heap, ${perNote(m.withGraphHeap)} B/note with the graph · ` +
-        `idle reconcile ${Math.round(m.pass.durationMs)} ms`,
+        `idle reconcile ${Math.round(m.pass.durationMs)} ms · ` +
+        `watcher ready in ${Math.round(m.watch.readyMs)} ms over ${m.watch.folders} folders · ` +
+        `polling (${m.poll.pollMs} ms period): first pass ${Math.round(m.poll.readyMs)} ms, a change seen after at most ${Math.round(m.poll.changeMs)} ms · ` +
+        `graph: resolve after a write ${Math.round(m.resolveAfterWriteMs)} ms, ` +
+        `backlinks after an added note ${Math.round(m.backlinksAfterAddMs)} ms, ` +
+        `full rebuild ${Math.round(m.fullRebuildMs)} ms, ` +
+        `planning a move of hub.md before the lock ${Math.round(m.hubFirstMs)} ms, under it after a write ${Math.round(m.planAfterWriteMs)} ms, ` +
+        `of one ordinary note ${Math.round(m.noteFirstMs)} / ${Math.round(m.notePlanMs)} ms, of a 200-note folder ${Math.round(m.folderFirstMs)} / ${Math.round(m.folderPlanMs)} ms, ` +
+        `${perNote(m.churnGrowth)} B/note more after every entry was replaced unqueried · ` +
+        `reconcile pass during the watcher start: ${m.passDuringWatch}`,
     );
+    // After the first build a write is an update, never a rebuild; the second rebuild is the
+    // explicit refresh() timed above.
+    expect(m.graphStats).toEqual({ rebuilds: 2, updates: 2 });
+    expect(m.resolveAfterWriteMs).toBeLessThan(50);
+    expect(m.backlinksAfterAddMs).toBeLessThan(200);
+    // One full rebuild (what vault_move pays before rewriting links) plus the query after it:
+    // 787, 813 and 1,042 ms in three runs on the development machine. The CI runner measures
+    // this run's other timings about 2.3x slower (idle reconcile 1,801 ms there against 782 ms
+    // here, build 32.7 s against 20.4 s), so about 2.4 s is expected there. The bound is meant
+    // to catch a rebuild that stopped being linear, not noise.
+    expect(m.fullRebuildMs).toBeLessThan(6_000);
+    // Every note links to hub.md, and every one is in the plan (zz-new-note.md, added after the
+    // first plan chose the lock set, is refused, not planned).
+    expect(m.planSources).toBe(NOTES);
+    // The plan a move of hub.md (40,000 linking notes, four links each) makes under its lock
+    // after one write, from the incremental graph: 105, 95 and 102 ms in three runs here before
+    // the scan of the index for backlinks the graph did not list was added to it, 228 to 258 ms
+    // with it (the scan itself 50 to 60 ms; the rest is the set of the 160,000 listed links the
+    // scan is compared with), against about 0.8 s for the full rebuild the plan replaced. The
+    // scan runs before the lock too: 161 to 205 ms. With CI about 2.3x slower, about 0.6 s is
+    // expected there; the bounds catch a plan that started paying a rebuild again, not noise.
+    // Such a move then rewrites 40,000 notes under the same lock, so the plan is not what it
+    // waits for. An ordinary note's move pays the fixed pass over 40,000 entries and their
+    // links, 35 to 45 ms of it (index.all() is 1 to 2 ms of that): 71 to 73 ms before the lock,
+    // 32 to 35 under it; a 200-note folder 73 to 78 and 43 to 46.
+    expect(m.hubFirstMs).toBeLessThan(600);
+    expect(m.planAfterWriteMs).toBeLessThan(800);
+    expect(m.noteFirstMs).toBeLessThan(220);
+    expect(m.notePlanMs).toBeLessThan(110);
+    expect(m.folderFirstMs).toBeLessThan(230);
+    expect(m.folderPlanMs).toBeLessThan(140);
+    // The folder's plan has sources (other notes link into it), so its scan had links to skip.
+    expect(m.folderSources).toBeGreaterThan(0);
+    // The scan stayed silent at 40,000 notes (it found nothing the graph had not listed) and no
+    // plan paid a rebuild: the only rebuilds are the first build and the explicit refresh().
+    expect(m.warnings).toEqual([]);
+    expect(m.statsAfterPlans.rebuilds).toBe(2);
+    // Every entry replaced with no query in between: more paths than MAX_INCREMENTAL_CHANGES,
+    // so the graph releases its tables (and the old entries they held) until its next query.
+    // Measured here, B/note, three runs each: -2,937 with the release alone; -2,809 once the
+    // base-name lists were sized to fit; -3,239 once the move-plan timing above ran before it.
+    // Without the release (and before the lists were sized) one run measured +3,620. So the
+    // bound is "no growth".
+    expect(perNote(m.churnGrowth)).toBeLessThan(0);
+    // the generator's folders plus the vault root
+    expect(m.watch.folders).toBe(FOLDERS + 1);
+    expect(m.watch.readyMs).toBeLessThan(10_000);
+    // One polling pass at 40,000 notes on a local disk takes about a quarter of a second here, and
+    // a change is seen within about 0.3 s (the 250 ms period is inside that). The bounds are a
+    // few seconds, so a slow runner passes and a pass that stopped being linear (a rescan per
+    // file would cost many seconds at this size) does not.
+    expect(m.poll.mode).toBe('polling');
+    expect(m.poll.readyMs).toBeLessThan(3_000);
+    expect(m.poll.changeMs).toBeGreaterThan(0); // the change was seen
+    expect(m.poll.changeMs).toBeLessThan(3_000);
     expect(m.notes).toBe(NOTES + 1);
     expect(m.buildMs).toBeLessThan(240_000);
-    // Bounds sit about 1.4x above what this seed measures (2.0 KB serialized, 3.4 KB and 5.8 KB
-    // of heap). With the copy in FrontmatterIndex.fromNote disabled the same seed measures
-    // 11.4 KB and 13.9 KB, so the retention bug fails all three heap assertions.
+    // Bounds sit about 1.4x above what this seed measures (2.0 KB serialized, 3.4 KB of heap),
+    // except the graph's: 6.7 KB with the incremental graph, so 8 KB leaves only about 1.19x.
+    // With the copy in FrontmatterIndex.fromNote disabled the same seed measures 11.4 KB and
+    // 13.9 KB, so the retention bug fails all three heap assertions.
     expect(perNote(m.indexBytes)).toBeLessThan(2_800);
     expect(perNote(m.indexHeap)).toBeLessThan(4_800);
     expect(perNote(m.withGraphHeap)).toBeLessThan(8_000);

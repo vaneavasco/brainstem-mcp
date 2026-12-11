@@ -1,8 +1,10 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { CLIENT_SAFE_RESULT_CHARS, MAX_SEARCH_RESULTS } from '../../src/storage/limits.ts';
+import { truncatedHint } from '../../src/tools/search.ts';
 import { TEST_RIPGREP } from '../helpers/ripgrep.ts';
-import { type Harness, startHarness, text } from './harness.ts';
+import { flatHits, type Harness, startHarness, text } from './harness.ts';
 
 function deferred<T>(): { promise: Promise<T>; resolve: (v: T) => void } {
   let resolve!: (v: T) => void;
@@ -46,19 +48,17 @@ describe('vault_search', () => {
   it('returns literal matches with a truncation flag and honors limit/prefix', async () => {
     const r = await h.call('vault_search', { query: 'milk' });
     expect(r.structuredContent).toMatchObject({ query: 'milk', truncated: false });
-    const matches = (
-      r.structuredContent as { matches: { path: string; line: number; text: string }[] }
-    ).matches;
+    const matches = flatHits(r);
     expect(matches.map((m) => m.path)).toEqual(['00-inbox/todo.md', '02-areas/health.md']);
     const limited = await h.call('vault_search', { query: 'milk', limit: 1 });
     expect(limited.structuredContent).toMatchObject({ truncated: true });
     const scoped = await h.call('vault_search', { query: 'milk', pathPrefix: '02-areas' });
-    expect((scoped.structuredContent as { matches: unknown[] }).matches).toHaveLength(1);
+    expect(flatHits(scoped)).toHaveLength(1);
     const empty = await h.call('vault_search', { query: '  ' });
     expect(empty.isError).toBe(true);
   });
 
-  it('adds a hint only on zero hits, and only advice that is true for the call', async () => {
+  it('adds the zero-hit hint only on zero hits, and only advice that is true for the call', async () => {
     const zero = await h.call('vault_search', { query: 'nonexistentword' });
     expect((zero.structuredContent as { total: number }).total).toBe(0);
     expect((zero.structuredContent as { hint?: string }).hint).toContain('spelling');
@@ -69,6 +69,45 @@ describe('vault_search', () => {
     expect((some.structuredContent as { hint?: string }).hint).toBeUndefined();
   });
 
+  it('a truncated search with hits carries a hint saying what was cut and how to narrow; an uncut one carries none', async () => {
+    type Sc = { total: number; truncated: boolean; hint?: string };
+    // cut by limit
+    const limited = (await h.call('vault_search', { query: 'milk', limit: 1 })).structuredContent;
+    expect(limited).toMatchObject({ total: 1, truncated: true });
+    const limitHint = (limited as Sc).hint ?? '';
+    expect(limitHint.length).toBeGreaterThan(0);
+    expect(limitHint).toContain('pathPrefix');
+    expect(limitHint).toContain('raise limit'); // the caller's own small limit: raising it helps
+    // cut by the result budget: the adapter answers fifty hits too big to send together (a real
+    // vault needs paths past what Windows allows to get there, so the answer is injected)
+    const adapter = h.runtime.adapter;
+    const real = adapter.search.bind(adapter);
+    adapter.search = async () =>
+      Array.from({ length: 50 }, (_, i) => ({
+        path: `${'deep-folder-name/'.repeat(50)}note-${i}.md`,
+        line: 1,
+        text: 'budgetcut '.repeat(40),
+      }));
+    try {
+      const cut = (await h.call('vault_search', { query: 'budgetcut', limit: 50 }))
+        .structuredContent as Sc;
+      expect(cut.truncated).toBe(true);
+      expect(cut.total).toBeGreaterThan(0);
+      expect(cut.total).toBeLessThan(50);
+      expect((cut.hint ?? '').length).toBeGreaterThan(0);
+      expect(cut.hint).toContain('did not fit');
+      expect(cut.hint).not.toContain('raise limit'); // raising limit does not help against the budget
+      expect(cut.hint).toContain('pathPrefix');
+      expect(JSON.stringify(cut).length).toBeLessThanOrEqual(CLIENT_SAFE_RESULT_CHARS);
+    } finally {
+      adapter.search = real;
+    }
+    // not cut: no hint
+    const whole = (await h.call('vault_search', { query: 'milk' })).structuredContent as Sc;
+    expect(whole).toMatchObject({ truncated: false });
+    expect(whole.hint).toBeUndefined();
+  });
+
   it('reports total and truncated alongside the matches', async () => {
     const r = await h.call('vault_search', { query: 'milk' });
     expect(r.structuredContent).toMatchObject({ total: 2, truncated: false });
@@ -76,21 +115,45 @@ describe('vault_search', () => {
     expect(limited.structuredContent).toMatchObject({ total: 1, truncated: true });
   });
 
-  it('groups matches per file under "files" while keeping the flat "matches" array', async () => {
+  it('returns each hit once: grouped per file under "files", with no flat "matches" list', async () => {
     await h.call('vault_write', { path: 'multi.md', content: 'milk one\nmilk two\n' });
     const r = await h.call('vault_search', { query: 'milk' });
     const sc = r.structuredContent as {
       files: { path: string; matches: { line: number; text: string }[] }[];
-      matches: { path: string; line: number }[];
     };
+    expect('matches' in sc).toBe(false);
     const multi = sc.files.find((f) => f.path === 'multi.md');
     expect(multi?.matches.map((m) => m.line)).toEqual([1, 2]);
-    expect(sc.matches.filter((m) => m.path === 'multi.md').map((m) => m.line)).toEqual([1, 2]);
+    expect(multi?.matches.map((m) => m.text)).toEqual(['milk one', 'milk two']);
     expect(sc.files.map((f) => f.path)).toEqual([
       '00-inbox/todo.md',
       '02-areas/health.md',
       'multi.md',
     ]);
+    const tools = (await h.client.listTools()).tools;
+    const schema = tools.find((t) => t.name === 'vault_search')?.outputSchema as {
+      properties: Record<string, unknown>;
+    };
+    expect(Object.keys(schema.properties)).not.toContain('matches');
+  });
+
+  it('keeps all fifty long hits in long paths within the client-safe size', async () => {
+    const folder = 'deeply-nested-folder-name/'.repeat(5);
+    await fs.mkdir(path.join(h.root, folder), { recursive: true });
+    for (let i = 0; i < 50; i++) {
+      await fs.writeFile(
+        path.join(h.root, folder, `a-fairly-long-note-name-${i}.md`),
+        `${'x'.repeat(190)} budgetword ${'y'.repeat(190)}\n`,
+      );
+    }
+    await h.runtime.index.reconcile(h.runtime.adapter);
+    const r = await h.call('vault_search', { query: 'budgetword', limit: 50 });
+    const sc = r.structuredContent as { total: number; truncated: boolean };
+    expect(sc.total).toBe(50);
+    expect(flatHits(r)).toHaveLength(50);
+    expect(JSON.stringify(r.structuredContent).length).toBeLessThanOrEqual(
+      CLIENT_SAFE_RESULT_CHARS,
+    );
   });
 
   it('narrows candidates by tags before searching text', async () => {
@@ -103,8 +166,8 @@ describe('vault_search', () => {
       content: '---\ntags: [other]\n---\nmilk on the shelf\n',
     });
     const r = await h.call('vault_search', { query: 'milk', tags: { any: ['proj'] } });
-    const sc = r.structuredContent as { matches: { path: string }[] };
-    expect(sc.matches.map((m) => m.path)).toEqual(['03-tagged/a.md']);
+    const hits = flatHits(r);
+    expect(hits.map((m) => m.path)).toEqual(['03-tagged/a.md']);
   });
 
   it('narrows candidates by a where condition before searching text', async () => {
@@ -114,8 +177,8 @@ describe('vault_search', () => {
     });
     // '00-inbox/todo.md' has status:open and contains "milk"; '02-areas/health.md' has no
     // frontmatter at all, so the where condition excludes it even though it also matches "milk".
-    const sc = r.structuredContent as { matches: { path: string }[] };
-    expect(sc.matches.map((m) => m.path)).toEqual(['00-inbox/todo.md']);
+    const hits = flatHits(r);
+    expect(hits.map((m) => m.path)).toEqual(['00-inbox/todo.md']);
   });
 
   it('narrows candidates by a where "contains" array value (any of) before searching text', async () => {
@@ -124,23 +187,23 @@ describe('vault_search', () => {
       query: 'milk',
       where: [{ field: 'status', op: 'contains', value: ['zzz', 'ope'] }],
     });
-    const sc = r.structuredContent as { matches: { path: string }[] };
-    expect(sc.matches.map((m) => m.path)).toEqual(['00-inbox/todo.md']);
+    const hits = flatHits(r);
+    expect(hits.map((m) => m.path)).toEqual(['00-inbox/todo.md']);
   });
 
   it('narrows candidates by glob before searching text', async () => {
     await h.call('vault_write', { path: 'note.txt', content: 'milk in a plain text file\n' });
     const r = await h.call('vault_search', { query: 'milk', glob: '**/*.md' });
-    const sc = r.structuredContent as { matches: { path: string }[] };
-    expect(sc.matches.map((m) => m.path)).not.toContain('note.txt');
-    expect(sc.matches.map((m) => m.path)).toContain('00-inbox/todo.md');
+    const hits = flatHits(r);
+    expect(hits.map((m) => m.path)).not.toContain('note.txt');
+    expect(flatHits(r).map((m) => m.path)).toContain('00-inbox/todo.md');
   });
 
   it('regex:true without ripgrep now runs through the builtin engine (this harness runs the JS fallback)', async () => {
     const r = await h.call('vault_search', { query: 'mi.k', regex: true });
     expect(r.isError).toBeFalsy();
-    const sc = r.structuredContent as { matches: { path: string }[] };
-    expect(sc.matches.map((m) => m.path)).toContain('00-inbox/todo.md');
+    const hits = flatHits(r);
+    expect(hits.map((m) => m.path)).toContain('00-inbox/todo.md');
   });
 
   // Regression: candidate filtering used to run one unscoped, alphabetically-ordered
@@ -175,10 +238,10 @@ describe('vault_search', () => {
       await writeTagged(tagged, 'x');
 
       const r = await h.call('vault_search', { query: 'needle', tags: { any: ['x'] } });
-      const sc = r.structuredContent as { matches: { path: string }[]; truncated: boolean };
-      expect(sc.matches.length).toBeGreaterThan(0);
-      expect(sc.matches.every((m) => m.path.startsWith('z-tagged-'))).toBe(true);
-      expect(sc.truncated).toBe(true);
+      const hits = flatHits(r);
+      expect(hits.length).toBeGreaterThan(0);
+      expect(hits.every((m) => m.path.startsWith('z-tagged-'))).toBe(true);
+      expect((r.structuredContent as { truncated: boolean }).truncated).toBe(true);
     }, 30_000);
 
     it('still finds matches via the full-scan fallback when the candidate set exceeds MAX_QUERY_ROWS', async () => {
@@ -186,10 +249,10 @@ describe('vault_search', () => {
       await writeTagged(tagged, 'y');
 
       const r = await h.call('vault_search', { query: 'needle', tags: { any: ['y'] } });
-      const sc = r.structuredContent as { matches: { path: string }[]; truncated: boolean };
-      expect(sc.matches.length).toBeGreaterThan(0);
-      expect(sc.matches.every((m) => m.path.startsWith('big-'))).toBe(true);
-      expect(sc.truncated).toBe(true);
+      const hits = flatHits(r);
+      expect(hits.length).toBeGreaterThan(0);
+      expect(hits.every((m) => m.path.startsWith('big-'))).toBe(true);
+      expect((r.structuredContent as { truncated: boolean }).truncated).toBe(true);
     }, 30_000);
   });
 });
@@ -209,8 +272,8 @@ describe.each(regexToolBackends)('vault_search regex ($name)', ({ ripgrepPath })
       await regexHarness.call('vault_write', { path: 'r.md', content: 'a cat and a dog\n' });
       const r = await regexHarness.call('vault_search', { query: 'cat|dog', regex: true });
       expect(r.structuredContent).toMatchObject({ regex: true, truncated: false });
-      const sc = r.structuredContent as { matches: { path: string }[] };
-      expect(sc.matches.map((m) => m.path)).toEqual(['r.md']);
+      const hits = flatHits(r);
+      expect(hits.map((m) => m.path)).toEqual(['r.md']);
     } finally {
       await regexHarness.close();
     }
@@ -223,8 +286,7 @@ describe.each(regexToolBackends)('vault_search regex ($name)', ({ ripgrepPath })
     try {
       await regexHarness.call('vault_write', { path: 'w.md', content: 'keep me   \nplain\n' });
       const r = await regexHarness.call('vault_search', { query: 'keep', regex: true });
-      const sc = r.structuredContent as { matches: { text: string }[] };
-      expect(sc.matches[0]?.text).toBe('keep me   ');
+      expect(flatHits(r)[0]?.text).toBe('keep me   ');
     } finally {
       await regexHarness.close();
     }
@@ -280,7 +342,7 @@ describe('vault_search_frontmatter', () => {
     const r = await h.call('vault_search_frontmatter', { field: 'status', equals: 'open' });
     const sc = r.structuredContent as { hits: unknown[]; truncated: boolean };
     expect(sc.hits).toHaveLength(500);
-    expect(sc.truncated).toBe(true);
+    expect((r.structuredContent as { truncated: boolean }).truncated).toBe(true);
   });
 });
 
@@ -327,7 +389,7 @@ describe('vault_list', () => {
     expect(sc.entries.length).toBeGreaterThan(100);
     expect(sc.entries.length).toBeLessThanOrEqual(2000);
     expect(JSON.stringify(sc).length).toBeLessThanOrEqual(48_000);
-    expect(sc.truncated).toBe(true);
+    expect((r.structuredContent as { truncated: boolean }).truncated).toBe(true);
     expect(sc.hint).toContain('of 2005 entries');
   }, 60_000);
 });
@@ -362,7 +424,7 @@ describe('vault_move / vault_delete', () => {
       base64: png,
       mimeType: 'image/png',
     });
-    // The chokidar watcher registers new assets asynchronously; do it deterministically here.
+    // The folder watcher registers new assets asynchronously; do it deterministically here.
     h.runtime.index.addAsset('att/img.png');
     h.runtime.index.addAsset('more/deep/img2.png');
     await h.call('vault_write', { path: 'uses.md', content: '![[att/img.png]]\n' });
@@ -461,5 +523,35 @@ describe('vault_move / vault_delete', () => {
 
     expect(await fs.readFile(path.join(h.root, '.trash/projG/plan.md'), 'utf8')).toBe('original\n');
     expect(text(await h.call('vault_read', { path: 'projG/plan.md' }))).toBe('concurrent\n');
+  });
+});
+
+describe('truncatedHint names what cut the result', () => {
+  it('the caller limit: raise it or narrow', () => {
+    const hint = truncatedHint(10, 'limit', 10);
+    expect(hint).toContain('your limit of 10');
+    expect(hint).toContain(`raise limit (up to ${MAX_SEARCH_RESULTS})`);
+    expect(hint).toContain('pathPrefix');
+  });
+
+  it('the caller limit already at the maximum: only narrow', () => {
+    const hint = truncatedHint(MAX_SEARCH_RESULTS, 'limit', MAX_SEARCH_RESULTS);
+    expect(hint).toContain('limit');
+    expect(hint).not.toContain('raise limit');
+    expect(hint).toContain('pathPrefix');
+  });
+
+  it('the result budget: narrow, raising limit does not help', () => {
+    const hint = truncatedHint(20, 'budget', MAX_SEARCH_RESULTS);
+    expect(hint).toContain('did not fit the result size');
+    expect(hint).not.toContain('raise limit');
+    expect(hint).toContain('pathPrefix');
+  });
+
+  it('the scan limit of a filtered search: narrow, raising limit does not help', () => {
+    const hint = truncatedHint(5, 'scan', 10);
+    expect(hint).toContain('scan limit');
+    expect(hint).not.toContain('raise limit');
+    expect(hint).toContain('pathPrefix');
   });
 });

@@ -1,5 +1,6 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
+import { DOCUMENT_RESULT_SIZE_HINT_CHARS } from '../storage/limits.ts';
 import { VaultError } from '../storage/types.ts';
 import {
   DEFAULT_DAILY_TEMPLATE,
@@ -79,6 +80,7 @@ export function registerDailyTools(server: McpServer, tc: ToolContext): void {
         truncated: z.boolean(),
       }),
       annotations: READ_ONLY,
+      _meta: { 'anthropic/maxResultSizeChars': DOCUMENT_RESULT_SIZE_HINT_CHARS },
     },
     ({ date }) =>
       guarded(tc.log, async () => {

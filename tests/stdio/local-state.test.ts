@@ -4,13 +4,12 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Client } from '@modelcontextprotocol/client';
-import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import type { Client } from '@modelcontextprotocol/client';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { afterEach, describe, expect, it } from 'vitest';
 import { sha256hex } from '../../src/auth/hash.ts';
 import { removeMachineHomes, testMachineHomeEnv } from '../helpers/state-home.ts';
-import { STDIO_ENTRY as STDIO_MAIN } from '../helpers/stdio-entry.ts';
+import { startStdioClient } from '../helpers/stdio-client.ts';
 
 function structured(result: CallToolResult): Record<string, unknown> {
   return result.structuredContent as Record<string, unknown>;
@@ -51,18 +50,11 @@ interface Session {
 async function start(env: Record<string, string> = {}): Promise<Session> {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-ls-')));
   const homes = testMachineHomeEnv();
-  const client = new Client(
-    { name: 'local-state-test', version: '0' },
-    { versionNegotiation: { mode: 'auto' } },
-  );
-  await client.connect(
-    new StdioClientTransport({
-      command: process.execPath,
-      args: [STDIO_MAIN, '--vault', root],
-      env: { ...process.env, ...homes, ...env },
-      stderr: 'pipe',
-    }),
-  );
+  const { client } = await startStdioClient({
+    clientName: 'local-state-test',
+    args: ['--vault', root],
+    env: { ...homes, ...env },
+  });
   return {
     client,
     root,
@@ -115,19 +107,15 @@ describe('the stdio server keeps its own working state on the machine, not in th
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-ls-override-'));
     const homes = testMachineHomeEnv();
     const overrideDir = path.join(root, '_brainstem'); // vault-local, exactly the pre-feature spot
-    const client = new Client(
-      { name: 'override-test', version: '0' },
-      { versionNegotiation: { mode: 'auto' } },
-    );
+    let client: Client | undefined;
     try {
-      await client.connect(
-        new StdioClientTransport({
-          command: process.execPath,
-          args: [STDIO_MAIN, '--vault', root],
-          env: { ...process.env, ...homes, STATE_DIR: overrideDir },
-          stderr: 'pipe',
-        }),
-      );
+      client = (
+        await startStdioClient({
+          clientName: 'override-test',
+          args: ['--vault', root],
+          env: { ...homes, STATE_DIR: overrideDir },
+        })
+      ).client;
       await client.callTool({ name: 'vault_write', arguments: { path: 'a.md', content: '# A\n' } });
       const tx = await client.callTool({
         name: 'vault_transaction',
@@ -140,7 +128,7 @@ describe('the stdio server keeps its own working state on the machine, not in th
       const localHash = sha256hex(await fs.realpath(root)).slice(0, 16);
       await expect(fs.stat(path.join(homes.BRAINSTEM_STATE_HOME, localHash))).rejects.toThrow();
     } finally {
-      await client.close();
+      await client?.close();
       await fs.rm(root, { recursive: true, force: true });
       await removeMachineHomes(homes);
     }
@@ -160,22 +148,18 @@ describe('the stdio server keeps its own working state on the machine, not in th
       JSON.stringify({ pid: deadPid, startedAt: new Date().toISOString(), version: '0.0.0' }),
     );
 
-    const client = new Client(
-      { name: 'stale-prune-test', version: '0' },
-      { versionNegotiation: { mode: 'auto' } },
-    );
+    let client: Client | undefined;
     try {
-      await client.connect(
-        new StdioClientTransport({
-          command: process.execPath,
-          args: [STDIO_MAIN, '--vault', root],
-          env: { ...process.env, ...homes },
-          stderr: 'pipe',
-        }),
-      );
+      client = (
+        await startStdioClient({
+          clientName: 'stale-prune-test',
+          args: ['--vault', root],
+          env: homes,
+        })
+      ).client;
       await expect(fs.stat(staleFile)).rejects.toThrow();
     } finally {
-      await client.close();
+      await client?.close();
       await fs.rm(root, { recursive: true, force: true });
       await removeMachineHomes(homes);
     }
@@ -189,28 +173,21 @@ describe('journals left inside the vault by an older session or by the HTTP serv
     const old = path.join(root, '_brainstem', 'tx', 'tx-left-behind');
     await fs.mkdir(old, { recursive: true });
     await fs.writeFile(path.join(old, 'manifest.json'), JSON.stringify({ state: 'applying' }));
-    const client = new Client(
-      { name: 'old-journal-test', version: '0' },
-      { versionNegotiation: { mode: 'auto' } },
-    );
-    const transport = new StdioClientTransport({
-      command: process.execPath,
-      args: [STDIO_MAIN, '--vault', root],
-      env: { ...process.env, ...homes },
-      stderr: 'pipe',
-    });
-    let err = '';
-    transport.stderr?.on('data', (d: Buffer) => {
-      err += d.toString();
-    });
+    let client: Client | undefined;
     try {
-      await client.connect(transport);
-      await until(() => err.includes('stdio server ready'));
-      expect(err).toContain('transaction journal left behind');
-      expect(err).toContain('tx-left-behind');
+      const session = await startStdioClient({
+        clientName: 'old-journal-test',
+        args: ['--vault', root],
+        env: homes,
+      });
+      client = session.client;
+      const err = session.stderr;
+      await until(() => err().includes('stdio server ready'));
+      expect(err()).toContain('transaction journal left behind');
+      expect(err()).toContain('tx-left-behind');
       await expect(fs.stat(path.join(old, 'manifest.json'))).resolves.toBeDefined(); // untouched
     } finally {
-      await client.close();
+      await client?.close();
       await fs.rm(root, { recursive: true, force: true });
       await removeMachineHomes(homes);
     }
@@ -232,21 +209,11 @@ describe('several stdio processes on one vault, on one machine, are normal', () 
     const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-ls-peers-')));
     const homes = testMachineHomeEnv();
     try {
-      const transportA = new StdioClientTransport({
-        command: process.execPath,
-        args: [STDIO_MAIN, '--vault', root],
-        env: { ...process.env, ...homes },
-        stderr: 'pipe',
+      const { client: clientA, stderr: errA } = await startStdioClient({
+        clientName: 'peer-a',
+        args: ['--vault', root],
+        env: homes,
       });
-      let errA = '';
-      transportA.stderr?.on('data', (d: Buffer) => {
-        errA += d.toString();
-      });
-      const clientA = new Client(
-        { name: 'peer-a', version: '0' },
-        { versionNegotiation: { mode: 'auto' } },
-      );
-      await clientA.connect(transportA);
       cleanupChildren.push(clientA);
       const pingA1 = await clientA.callTool({ name: 'brainstem_ping', arguments: {} });
       expect(structured(pingA1).localPeers).toBe(0);
@@ -255,29 +222,19 @@ describe('several stdio processes on one vault, on one machine, are normal', () 
       // hand, to occasionally make the MCP client SDK abandon and respawn its transport under
       // this test's tight timing — a client-side retry, not a vault-state issue (the respawned
       // process's own boot and shutdown behaved correctly either way) — so this avoids racing it.
-      await until(() => errA.includes('stdio server ready'));
+      await until(() => errA().includes('stdio server ready'));
 
-      const transportB = new StdioClientTransport({
-        command: process.execPath,
-        args: [STDIO_MAIN, '--vault', root],
-        env: { ...process.env, ...homes },
-        stderr: 'pipe',
+      const { client: clientB, stderr: errB } = await startStdioClient({
+        clientName: 'peer-b',
+        args: ['--vault', root],
+        env: homes,
       });
-      let errB = '';
-      transportB.stderr?.on('data', (d: Buffer) => {
-        errB += d.toString();
-      });
-      const clientB = new Client(
-        { name: 'peer-b', version: '0' },
-        { versionNegotiation: { mode: 'auto' } },
-      );
-      await clientB.connect(transportB);
       cleanupChildren.push(clientB);
 
       await untilLocalPeers(clientA, 1);
       await untilLocalPeers(clientB, 1);
-      expect(errB).toContain('already running on this vault on this machine');
-      expect(errB).toContain('CONFLICT');
+      expect(errB()).toContain('already running on this vault on this machine');
+      expect(errB()).toContain('CONFLICT');
 
       // A's shutdown (stdin closing) is asynchronous from clientA.close() resolving, so B's view
       // of the peers folder is polled until A's clean-shutdown removal of its own instance file

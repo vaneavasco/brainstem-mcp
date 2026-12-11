@@ -6,6 +6,187 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-12-11
+
+### Added
+
+- `vault_read` and `vault_daily_note_read` declare `_meta["anthropic/maxResultSizeChars"]` (200,000) in
+  `tools/list`: Claude Code saves a tool result longer than 50,000 characters to a file unless the
+  tool declares it, and a whole-note read can be about 155,000 characters.
+- The Claude Desktop extension has a fourth setting, "Check for changes by scanning (ms)"
+  (`VAULT_WATCH_POLL_MS` for the local server): for a vault on a network drive, where changes
+  made outside Claude can show up late. `0`, the default, is off; the local server brings a
+  value outside 250 to 60,000 to the nearest limit with a warning instead of refusing to start.
+- `brainstem_ping` reports the vault watcher as `index.watch`: `mode` (`events` or `polling`),
+  `folders` tracked, and `failed`, the folders it cannot watch right now, whose last listing
+  failed or could not be confirmed, or that hold a sub-folder it could not list yet. `failed`
+  equal to `folders` means every folder counts: the vault folder itself is unreachable, no folder
+  can be watched at all (for example at the system's watch limit), or, in a small vault, its only
+  sub-folder cannot be listed. A
+  watcher error is now logged as one warning line with the error's code only, as `errorCode`
+  (never a path; at most once per code per reconcile gap), before the index reconciles; when
+  watching resumes, one info line says so.
+
+### Changed
+
+- **Affects everyone running the Docker stack:** the app's port is now published on `127.0.0.1`
+  only (it was on every interface of the host). Through a tunnel nothing changes. If you reach the
+  server from another machine without a tunnel, set `BIND_ADDRESS=0.0.0.0` in `.env` and run
+  `./brainstem up` again; an IPv6 address is written in brackets (`[::1]`). `./brainstem up`,
+  `status`, `url` and `doctor` reach the app on that address (the health request goes to loopback
+  when it is `0.0.0.0` or `::`). `127.0.0.1` is the IPv4 loopback address only, and the port
+  answered on IPv6 too before: a client that tries only `::1` for `localhost` no longer connects
+  (curl, Node and browsers fall back to IPv4; this case was not run).
+- **Breaking:** `vault_search` no longer returns the top-level `matches` list; every hit now comes
+  once, grouped per file in `files` (`files[].matches[]` keeps `line` and `text`). The result budget
+  measures what is sent, so about twice as many hits fit. A client holding the previous tool list
+  may reject search results until it refreshes it.
+- The vault watcher now holds one OS watch per folder instead of one per file (a vault of about
+  37,700 notes in 76 folders needed about 37,800 watches against a Linux per-user limit of 65,536,
+  and macOS opened one file per note); chokidar is no longer a dependency. With `VAULT_WATCH_POLL_MS`
+  set, polling is a timed scan of the folders (`0` now means off, as a blank value does; before,
+  `0` was refused at start). One scan of 40,000 notes takes about a quarter of a second on a
+  local disk.
+  - On Windows the watcher holds one watch, on the vault folder, for the whole vault. Windows
+    refuses to rename a folder while a watch is open on a folder below it, so with a watch on
+    every folder a folder that holds sub-folders could not be moved or renamed while the server
+    ran: `vault_move` answered `IO`, and Obsidian's or Explorer's own rename was refused. 0.9.0
+    held a watch on every folder too (through chokidar), so it very likely had this as well;
+    that was not checked by running it. One watch has one event buffer for the whole vault: a
+    burst of changes overflows it sooner than a buffer per folder did, and then every folder is
+    listed again and the index reconciles. Linux and macOS keep one watch per folder.
+  - A vault folder whose path is gone for a moment (renamed away and back; a drive that takes its
+    path with it when it is disconnected, as on macOS and Windows) no longer empties the index:
+    the watcher keeps what it knows, reports the error once, and picks the folder up again (with
+    OS events it looks again after one second, then every 30 seconds; in polling mode at the next
+    pass). A link or a file left at the vault's path is treated the same way: the first look that
+    shows the path is not a real folder marks it lost, nothing below it is read from then on, and
+    the watcher picks up again when a real folder is back there.
+  - Where the path stays behind as an empty folder (a Linux mount point after an unmount) the
+    index follows the disk, as before: the notes go, and come back when the drive does. With OS
+    events the watcher looks at the vault folder's path every 30 seconds for that case: Linux
+    sends no event when a drive is mounted over a watched folder, so without the look the
+    watcher would go on watching the empty folder underneath until a restart.
+  - A folder it cannot watch (for example at the system's watch limit), or whose watch broke, is
+    tried again every 30 seconds and checked meanwhile: notes created, deleted and edited in it
+    are reported within those 30 seconds (an edit by its size and modification time, as in
+    polling mode), and folders created inside it are tracked. A watch that keeps failing is logged
+    once when it fails and once when it works again (code `WATCH_RESUMED`, with one index check),
+    not on every retry, however often it breaks. A folder whose listing failed is reported the
+    same way, whether the retry or an event's own listing is the one that works again. In polling
+    mode a pass that finds the vault folder again, or gets through a folder whose failure it had
+    reported, reports the resume once too.
+  - A sub-folder that cannot be listed at the moment it is first seen (it answers gone, or is
+    found replaced by another of the same name) is remembered by its parent, counted in
+    `index.watch.failed`, reported once, and tried again every 30 seconds until it is watched or
+    no longer there.
+  - With OS events, a folder replaced by another of the same name is noticed: the old content is
+    reported deleted, the new content created, and the new folder is watched.
+  - With OS events, a rename always has its folder listed again, so a rename the system reports
+    with the old name alone, and a case-only rename on a disk that ignores letter case, come out
+    as the old name deleted and the new one created. A burst of changes in a large folder lists
+    it at most once per coalescing period, however long a listing takes.
+  - A folder moved into the vault is read at most 16 notes at a time instead of all at once.
+- A write no longer rebuilds the whole link graph: it updates only the notes that changed and the
+  links that depend on them (on a 40,000-note vault a write used to cost a full rebuild, and moving
+  a folder one per note). Backlinks, unresolved and ambiguous links come back in a stable order:
+  by source path, then position in the note. The graph costs more memory than before: about 6.7 KB
+  of heap per note with the graph on the 40,000-note scale run (5.8 KB in 0.9.0). It keeps at most
+  one previous version of a note changed since its last query, and releases its tables when more
+  than 2,000 notes changed in between (a sync client rewriting the vault while the server is idle).
+- `vault_move` no longer rebuilds the whole link graph before rewriting links (about 0.9 s on a
+  40,000-note vault, under the write lock): it plans from the graph as kept up to date, which a
+  test holds equal to a full rebuild. At each of its two plans (before the write lock, and again
+  under it) it makes one pass over the index's own links and checks that the graph listed every
+  link to what is moved; a link the graph had missed makes it rebuild the graph and plan again,
+  so the link is rewritten, and a note that then still cannot be rewritten safely is listed in
+  `failed`. On a 40,000-note vault the two plans of an ordinary move take about 0.1 s together;
+  for a note that 40,000 notes link to, about 0.45 s, of which 0.25 s under the write lock.
+
+### Fixed
+
+- **`vault_move` could damage a note that was being written at the same moment** (every earlier
+  version): it planned its link rewrites before taking the write lock and then replaced text at
+  the planned positions in whatever the note held by then, so a note written in between (by
+  another tool call or another program) could lose text while the move reported success. A move
+  now plans again under its lock, rewrites a note only if it still holds exactly the text the
+  plan was made from, and otherwise leaves it as it is and lists it in `failed` with what to do.
+- **`vault_move` could damage a note in which one link sits inside another** (every earlier
+  version): a Markdown link written inside a wikilink's alias, both pointing at the moved note,
+  was rewritten twice over. Such a note is now left as it is and listed in `failed`.
+- `vault_move`'s text now names the notes it did not update (up to five, then a count) and points
+  at `failed`; some clients show the model only that text.
+- `vault_move` no longer rewrites a link that the link index attributes to the moved note but
+  that does not resolve to it: such a note is left as it is and listed in `failed`. A moved note
+  that another program's save or another tool call had taken out of the index while the move
+  ran, and that the move did carry to its new path, is also listed, instead of its links being
+  skipped in silence.
+- After a folder move, a moved note that a refresh still in flight had taken out of the index is
+  read again at once, instead of being missing until the watcher's next event (links to it were
+  written with the full path meanwhile).
+- `vault_move` of a note to a name that is not Markdown, or of an attachment to a `.md` name,
+  left the index as it was before the move in kind (a note entry under a name that is no note,
+  or a new note that search and the link graph did not hold) until a restart; the index now
+  holds what a fresh build holds. 0.9.0 had this too.
+- A link that `vault_move` rewrites is written with its path when its bare name would lead to
+  another note; before, it was written bare whenever the bare name led anywhere, which could
+  point it at a note of the same name elsewhere when the moved note was out of the index at
+  that moment.
+- `vault_append` with a heading and the canvas tools (add a node or an edge, update a node,
+  remove) no longer overwrite an edit another program made to the file in the moment between
+  reading it and writing it back: they answer `CONFLICT`, even when no `expectedHash` was given.
+  A caller's `expectedHash` is compared with what the tool itself read, before anything is
+  computed from it.
+- A watcher event for a note that could not be read at that moment (gone, or not valid text) no
+  longer takes out of the index what a tool wrote to, or moved onto, that path while the read
+  was under way (the entry was missing until the watcher's next event; 0.9.0 had this too).
+- A tool that checks a note's hash before writing it (a move's link rewrites, the canvas tools,
+  `vault_append` at a heading, a write, move or delete with `expectedHash`,
+  `vault_create_from_template`) answered `INTERNAL: unexpected error` when the file could not be
+  read at that moment (another program holding it, no permission). It now answers
+  `IO: Could not read <path>.`, and a move lists that note in `failed` and goes on with the others.
+- A `vault_write` of text that starts with a byte order mark answered a hash that no read of the
+  note reproduces, so that hash failed as `expectedHash` on the next write (`CONFLICT`; every
+  earlier version). A write now answers the content and hash a read of the file gives; the file
+  itself holds what was written.
+- A `vault_search` whose results are cut and that has hits now carries a `hint`, as a search with
+  no hits already did: it names what cut the result (the `limit`, the result size or the scan
+  limit) and how to narrow the search.
+- A note changed while the server was starting, after the index was filled and before the
+  watcher was ready, could stay stale until the first timed check five minutes later: the server
+  now checks the index once more as soon as the watcher has finished its first scan.
+- The OAuth state file is no longer rewritten when a step changes nothing: the ten-minute sweep
+  of an idle server with nothing expired, a token request with an unknown authorization code, and
+  revoking an already revoked family each rewrote it in the synced vault.
+- The local (stdio) server no longer exits when it cannot write its instance file at start (a
+  locked folder, an antivirus program holding the file): it logs one warning and goes on.
+- A log line for a failed operation now shows the error's code (for example `ENOSPC`) as
+  `errorCode`. Before, every error code was printed as `[REDACTED]`: the logger hides every field
+  named `code`, so that an OAuth code can never be logged, and that rule also hid error codes.
+  Only a code shaped like an identifier (capitals, digits, underscores) is shown.
+- The HTTP server had no limit on the time to receive a request (`requestTimeout` was 0, with a
+  comment claiming it protected long responses; it never did, it only limits receiving the
+  request). It is now Node's default of 5 minutes, so a client that sends a request very slowly
+  (a very large upload over a slow link, for example) is disconnected; an open response stream
+  (SSE) is not cut by it.
+
+### Security
+
+- A reused authorization code now revokes the tokens issued from it (OAuth 2.1): when a code that
+  was already exchanged is presented again with the right client, redirect URI, PKCE verifier and
+  resource, every token of the first exchange is revoked and the request gets `invalid_grant`. A
+  second request without the right verifier (or client, redirect URI, resource) only gets
+  `invalid_grant` and ends nothing, so seeing a code is not enough to close the owner's session. A
+  used code is kept until it expires (60 s) so a second presentation can be recognised; the state
+  file keeps its 0.9.0 format.
+- The token store could lose a write when a request read it between two writes (every earlier
+  release), which could drop a revocation or a freshly issued token. Fixed: every read and write
+  now runs through one queue, and every grant (code exchange, refresh rotation, consent approval)
+  is a single step, so two requests at once cannot undo each other. The price: the check of a
+  bearer token waits for the writes queued before it, so a write that hangs (a vault on a network
+  share that stopped answering) holds every `/mcp` request until it ends; `SECURITY.md` lists
+  this with the store's other limits.
+
 ## [0.9.0] — 2026-12-10
 
 ### Security
@@ -890,6 +1071,7 @@ claude.ai web; see *Status* in `README.md` for what is not yet verified.
 - Docker Compose deployment (app + tunnel), CI with unit/integration suites
   and a Docker smoke test, `npm run mcp:call` headless client for developers.
 
+[0.10.0]: https://github.com/vaneavasco/brainstem-mcp/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/vaneavasco/brainstem-mcp/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/vaneavasco/brainstem-mcp/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/vaneavasco/brainstem-mcp/compare/v0.7.0...v0.7.1

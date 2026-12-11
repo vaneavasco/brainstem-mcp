@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.ts';
 import { loadConfig } from '../src/config.ts';
 import { createLogger } from '../src/logger.ts';
+import { LocalFSAdapter } from '../src/storage/local-fs.ts';
 import { createLocalRuntime, type VaultRuntime } from '../src/vault/runtime.ts';
 import { createTestAuth } from './helpers/auth.ts';
 import { baseEnv } from './helpers/env.ts';
@@ -30,7 +31,21 @@ let auth: Awaited<ReturnType<typeof createTestAuth>>;
 
 beforeAll(async () => {
   vaultRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-app-'));
-  runtime = await createLocalRuntime({ vaultPath: vaultRoot, ripgrepPath: null });
+  runtime = await createLocalRuntime({
+    vaultPath: vaultRoot,
+    ripgrepPath: null,
+    // The runtime runs one pass once the watcher's first scan is done, which would set
+    // `reconciledAt` at a moment these tests do not control; they check it is null until their
+    // own reconcile. A watcher that never reports ready keeps that pass from ever starting.
+    createAdapter: async (...args) => {
+      const adapter = await LocalFSAdapter.create(...args);
+      // a stub watcher too: a machine without free OS watches reports an error, and the
+      // runtime answers every watcher error with a pass
+      adapter.watch = () => () => {};
+      adapter.watchReady = () => new Promise<void>(() => {});
+      return adapter;
+    },
+  });
   auth = await createTestAuth(config, vaultRoot);
   token = await auth.issueAccessToken();
   const { app } = createApp(config, logger, async () => runtime, auth.auth, {
@@ -53,6 +68,32 @@ afterAll(async () => {
 });
 
 describe('GET /health', () => {
+  it('shows a non-null reconciledAt soon after boot: the pass that follows the watcher first scan', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-app-pass-'));
+    // polling mode: the watcher needs no OS watches, so a machine without free ones is no excuse
+    const live = await createLocalRuntime({ vaultPath: root, ripgrepPath: null, watchPollMs: 50 });
+    const { app } = createApp(config, logger, async () => live, auth.auth, {
+      reconciledAt: () => live.index.reconciledAt,
+    });
+    const srv = await new Promise<Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    try {
+      const url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}/health`;
+      let reconciledAt: unknown = null;
+      for (let i = 0; i < 200 && reconciledAt === null; i += 1) {
+        const body = (await (await fetch(url)).json()) as { vault: { reconciledAt: unknown } };
+        reconciledAt = body.vault.reconciledAt;
+        if (reconciledAt === null) await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(typeof reconciledAt).toBe('string');
+    } finally {
+      await new Promise<void>((resolve, reject) => srv.close((e) => (e ? reject(e) : resolve())));
+      await live.close();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('reports ok with server identity and no secrets', async () => {
     const res = await fetch(`${baseUrl}/health`);
     expect(res.status).toBe(200);
@@ -108,7 +149,9 @@ describe('/mcp with a 2026-07-28 (modern) client', () => {
       expect(body.index.budgetBytes).toBe(runtime.index.budgetBytes);
       expect(body.index.overBudget).toBe(false);
       expect(() => new Date(body.index.builtAt).toISOString()).not.toThrow();
-      expect(body.index.reconciledAt).toBeNull(); // reconcile() hasn't run in this test
+      // null only because the stub watcher above holds back the pass that follows the watcher's
+      // first scan; a real server shows a date soon after boot (see the polling test above)
+      expect(body.index.reconciledAt).toBeNull();
     } finally {
       await client.close();
     }

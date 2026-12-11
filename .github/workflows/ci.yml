@@ -37,6 +37,9 @@ jobs:
       - run: npm test
         env:
           BRAINSTEM_REQUIRE_RIPGREP: '1'
+          # tests/storage/folder-watch-mount.test.ts: real tmpfs mounts with sudo (this runner
+          # has it without a password); it skips itself everywhere else.
+          BRAINSTEM_MOUNT_TEST: '1'
       - run: npm run test:scale
       - run: npm audit --omit=dev --audit-level=moderate
       - run: npm run build

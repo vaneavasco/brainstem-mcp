@@ -17,7 +17,7 @@ import {
   ripgrepAbsentInstructionsNote,
   writeInstructionsTemplateIfMissing,
 } from './vault/instructions.ts';
-import { createLocalRuntime } from './vault/runtime.ts';
+import { createLocalRuntime, watchReportOf } from './vault/runtime.ts';
 
 const PUBLIC_URL_WAIT_TIMEOUT_MS = 120_000;
 const PUBLIC_URL_WAIT_POLL_MS = 1_000;
@@ -119,6 +119,10 @@ async function main(): Promise<void> {
           'that much heap; see brainstem_ping',
       ),
     onReconcileError: () => logger.warn('index reconcile failed; the next pass will retry'),
+    onWatchError: (error) => {
+      const report = watchReportOf(error);
+      logger[report.level](report.fields, report.message);
+    },
     onReconcile: (result) => {
       // Only a reconcile that actually changed something is worth a line — never paths, just
       // what moved and how long the sweep took.

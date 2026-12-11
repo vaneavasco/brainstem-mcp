@@ -241,9 +241,10 @@ describe('end-to-end OAuth with the SDK client', () => {
     // Force a refresh by expiring the access token server-side; the next
     // tool call should 401, silently refresh via the rotated refresh token,
     // and retry.
-    await store.updateToken(sha256hex(provider.tokens()?.access_token ?? ''), {
-      expiresAt: Date.now() - 1,
-    });
+    const accessHash = sha256hex(provider.tokens()?.access_token ?? '');
+    const live = await store.getToken(accessHash);
+    if (!live) throw new Error('the access token is not stored');
+    await store.putToken(accessHash, { ...live, expiresAt: Date.now() - 1 });
     const again = await client.callTool({ name: 'brainstem_ping', arguments: {} });
     expect(again.isError).toBeFalsy();
     expect(provider.tokens()?.refresh_token).not.toBe(before);

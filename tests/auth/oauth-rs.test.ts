@@ -194,7 +194,7 @@ describe('resource server', () => {
     await rpc({ authorization: `Bearer ${token}` });
     const { sha256hex } = await import('../../src/auth/hash.ts');
     const hash = sha256hex(token);
-    // The verifier stamps lastUsedAt fire-and-forget (`void store.updateToken(...)`)
+    // The verifier stamps lastUsedAt fire-and-forget (`void store.touchToken(...)`)
     // so the response can beat the disk write; poll briefly instead of assuming
     // it lands synchronously with the request.
     let lastUsedAt: number | undefined;

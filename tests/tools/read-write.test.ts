@@ -49,6 +49,20 @@ describe('tool surface', () => {
 });
 
 describe('vault_write / vault_read', () => {
+  it('the hash a vault_write answers (a mark first) is accepted as expectedHash by the next write', async () => {
+    const first = await h.call('vault_write', { path: 'bom.md', content: '\uFEFF# One\n' });
+    expect(first.isError).toBeFalsy();
+    const hash = (first.structuredContent as { hash: string }).hash;
+    const read = await h.call('vault_read', { path: 'bom.md' });
+    expect((read.structuredContent as { hash: string }).hash).toBe(hash);
+    const second = await h.call('vault_write', {
+      path: 'bom.md',
+      content: '# Two\n',
+      expectedHash: hash,
+    });
+    expect(second.isError).toBeFalsy();
+  });
+
   it('writes then reads a note, exposing frontmatter and body', async () => {
     const w = await h.call('vault_write', {
       path: '01-projects/plan.md',

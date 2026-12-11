@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type { McpRequestContext } from '@modelcontextprotocol/server';
+import { WATCH_RESUMED_CODE } from '../storage/folder-watch.ts';
 import {
   DEFAULT_RECONCILE_MIN_GAP_MS,
   DEFAULT_RECONCILE_MS,
@@ -150,6 +151,10 @@ export interface LocalRuntimeOptions {
   /** Called when a background reconcile pass failed. It gets no error on purpose (an fs error
    *  carries an absolute path); log that it happened, `brainstem_ping` shows `reconciledAt` stall. */
   onReconcileError?: () => void;
+  /** Called with the watcher's error, the first time and then at most once per
+   *  `reconcileMinGapMs`, before the reconcile pass it triggers is requested. The error is the raw
+   *  object, and a file-system error carries an absolute path: callers log only its `code`. */
+  onWatchError?: (error: unknown) => void;
   /** Serialized size of the index above which `onIndexOverBudget` is called; defaults to
    *  MAX_INDEX_BYTES. A warning line, not a limit: see FrontmatterIndex.watchBudget. */
   indexBudgetBytes?: number;
@@ -207,6 +212,38 @@ export interface LocalRuntimeOptions {
   indexCacheShutdownBudgetMs?: number;
   /** Overrides INDEX_CACHE_DEAD_CLIENT_SKIP_NOTES; tests shrink it. */
   indexCacheDeadClientSkipNotes?: number;
+}
+
+/** The `code` of a watcher error when it is a string, `'unknown'` otherwise: the only part of a
+ *  file-system error that is safe to log (the rest carries an absolute path). Besides system
+ *  codes this is the watcher's own `WATCH_RESUMED` (`WATCH_RESUMED_CODE`,
+ *  `src/storage/folder-watch.ts`): watching started again after a gap, so the reconcile pass that
+ *  every reported error starts is what catches up with changes made meanwhile. */
+export function watchErrorCode(error: unknown): string {
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  return typeof code === 'string' ? code : 'unknown';
+}
+
+/** What to log for a watcher report: the error's code only (the rest of a file-system error
+ *  carries an absolute path), under `errorCode`: the logger redacts any field named `code`,
+ *  which is the OAuth authorization code. WATCH_RESUMED is good news, so it is an info line, not a warning. */
+export function watchReportOf(error: unknown): {
+  level: 'info' | 'warn';
+  fields: { errorCode: string };
+  message: string;
+} {
+  const code = watchErrorCode(error);
+  return code === WATCH_RESUMED_CODE
+    ? {
+        level: 'info',
+        fields: { errorCode: code },
+        message: 'vault watcher is watching again; the index reconciles to catch up',
+      }
+    : {
+        level: 'warn',
+        fields: { errorCode: code },
+        message: 'vault watcher error; the index reconciles instead',
+      };
 }
 
 export function mergeSettings(overrides: LocalRuntimeOptions['settings']): VaultSettings {
@@ -285,7 +322,9 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
     return result;
   };
 
-  // One reconcile at a time. The timer simply skips a tick while a pass runs (the next tick is
+  // INVARIANT: one reconcile at a time, for every caller of `startPass` (the timer, watcher
+  // errors, the settling loop): a caller that finds `inFlight` set must wait for it or leave a
+  // trigger in `pending`, never start a second pass beside it. The timer simply skips a tick while a pass runs (the next tick is
   // soon enough). A watcher error is different: it means events were lost, so it is never
   // dropped. During a pass it is remembered and answered by one more pass; within `minGapMs` of
   // the last pass it is answered by one trailing pass when the gap ends, because a watcher that
@@ -293,6 +332,11 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
   let inFlight: Promise<void> | null = null;
   let pending = false;
   let closed = false;
+  let signalClosed: () => void = () => {};
+  /** Resolves when close() runs, so a wait on the watcher's first scan never holds it up. */
+  const closeSignal = new Promise<void>((resolve) => {
+    signalClosed = resolve;
+  });
   let lastPass = 0; // when the last pass started, then when it ended: the gap counts from its end
   let trailing: ReturnType<typeof setTimeout> | null = null;
   const minGapMs = opts.reconcileMinGapMs ?? DEFAULT_RECONCILE_MIN_GAP_MS;
@@ -366,7 +410,22 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
    *  event handled mid-fill can never be overwritten by the fill's own, older read of that file. */
   const startWatching = (): void => {
     index.watchBudget(opts.indexBudgetBytes ?? MAX_INDEX_BYTES, opts.onIndexOverBudget);
-    detach = index.attach(adapter, requestPass);
+    // Throttled per code: a failure followed by the watcher's WATCH_RESUMED within one gap must
+    // deliver both (an error without a code counts as one code, 'unknown').
+    const lastWatchReport = new Map<string, number>();
+    detach = index.attach(adapter, (error) => {
+      const now = Date.now();
+      const code = watchErrorCode(error);
+      if (now - (lastWatchReport.get(code) ?? Number.NEGATIVE_INFINITY) >= minGapMs) {
+        lastWatchReport.set(code, now);
+        try {
+          opts.onWatchError?.(error);
+        } catch {
+          /* logging only: a throwing callback must not stop the pass */
+        }
+      }
+      requestPass();
+    });
     reconcileTimer = reconcileMs > 0 ? setInterval(onTick, reconcileMs) : null;
     reconcileTimer?.unref();
   };
@@ -412,11 +471,23 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
         // watcher is never started behind a closed runtime's back.
         if (closed || filled.stopped) return;
         startWatching();
+        // The watcher is still attaching its watches: a note changed between this pass listing
+        // its folder and the watcher reaching it would be seen by neither. Start after its first
+        // scan. So readiness now includes that scan; `LocalFSAdapter`'s always settles (it never
+        // rejects), and an adapter without `watchReady` is not waited on.
+        if (adapter.watchReady) await Promise.race([adapter.watchReady(), closeSignal]);
+        if (closed) return;
         // The index is READY only once a pass over the disk has SUCCEEDED: that pass is what
         // catches a note created, changed or removed while the fill ran. A pass that failed
         // (proved: a folder unreadable for a moment) used to flip `ready` all the same, and a
         // count stayed wrong until the next timer pass, five minutes later.
         for (let attempt = 0; ; attempt += 1) {
+          // A pass may be running already (a watcher error during the first scan started one; a
+          // finishing pass can start the pending one from its `finally`): wait until none is, and
+          // start ours with nothing awaited between that check and `startPass()`. A pass that
+          // began before the first scan finished does not count as the settling pass.
+          while (inFlight) await inFlight;
+          if (closed) return;
           await startPass();
           if (lastPassOk) break;
           const wait = retryMs[attempt];
@@ -463,6 +534,13 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
     })();
   } else {
     startWatching();
+    // Nothing covers the time between the index build and the watcher's first scan but the
+    // timer: one pass once that scan is done. Boot does not wait for it.
+    if (adapter.watchReady) {
+      void Promise.race([adapter.watchReady(), closeSignal])
+        .catch(() => {})
+        .then(() => requestPass()); // a closed runtime starts nothing (requestPass checks)
+    }
     fillPromise = Promise.resolve();
   }
 
@@ -513,6 +591,7 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
     },
     async close(closeOpts) {
       closed = true;
+      signalClosed();
       await fillPromise; // a fill in flight finishes (and, per its own check above, never starts
       // the watcher afterwards) before tearing anything down
       if (reconcileTimer) clearInterval(reconcileTimer);

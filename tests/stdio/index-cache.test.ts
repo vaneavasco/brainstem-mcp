@@ -6,14 +6,13 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Client } from '@modelcontextprotocol/client';
-import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import type { Client } from '@modelcontextprotocol/client';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { afterEach, describe, expect, it } from 'vitest';
 import { vaultKey } from '../../src/storage/local-state.ts';
 import { INDEX_CACHE_SCHEMA } from '../../src/vault/frontmatter-index.ts';
 import { removeMachineHomes, testCacheHome, testMachineHomeEnv } from '../helpers/state-home.ts';
-import { STDIO_ENTRY as STDIO_MAIN } from '../helpers/stdio-entry.ts';
+import { startStdioClient } from '../helpers/stdio-client.ts';
 
 function structured(result: CallToolResult): Record<string, unknown> {
   return result.structuredContent as Record<string, unknown>;
@@ -54,28 +53,18 @@ async function connectAndWaitReady(
   root: string,
   env: Record<string, string>,
 ): Promise<{ client: Client; stderr: () => string }> {
-  const client = new Client(
-    { name: 'index-cache-test', version: '0' },
-    { versionNegotiation: { mode: 'auto' } },
-  );
-  const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [STDIO_MAIN, '--vault', root],
-    env: { ...(process.env as Record<string, string>), ...env },
-    stderr: 'pipe',
+  const { client, stderr, guard } = await startStdioClient({
+    clientName: 'index-cache-test',
+    args: ['--vault', root],
+    env,
   });
-  let err = '';
-  transport.stderr?.on('data', (d: Buffer) => {
-    err += d.toString();
-  });
-  await client.connect(transport);
   for (;;) {
-    const ping = await client.callTool({ name: 'brainstem_ping', arguments: {} });
+    const ping = await guard(client.callTool({ name: 'brainstem_ping', arguments: {} }));
     const index = (structured(ping) as { index: PingIndex }).index;
     if (!index.building) break;
     await new Promise((r) => setTimeout(r, 30));
   }
-  return { client, stderr: () => err };
+  return { client, stderr };
 }
 
 function cacheFilePath(cacheHome: string, vaultRealPath: string): string {

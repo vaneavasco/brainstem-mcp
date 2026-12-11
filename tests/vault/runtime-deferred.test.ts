@@ -145,7 +145,14 @@ describe('createLocalRuntime({ deferIndex: true })', () => {
       ripgrepPath: null,
       reconcileMs: 0,
       deferIndex: true,
-      createAdapter: slowAdapter(30),
+      createAdapter: async (...args) => {
+        const adapter = await slowAdapter(30)(...args);
+        // a stub watcher that is ready at once: with a real one on a machine without free OS
+        // watches, every error it reports would add a pass to the count
+        adapter.watch = () => () => {};
+        adapter.watchReady = async () => {};
+        return adapter;
+      },
       onReconcile: () => reconciles.push(Date.now()),
     });
     try {
@@ -408,4 +415,138 @@ describe('the unreadable set under a move and under a race', () => {
       }
     },
   );
+});
+
+/** A real adapter whose `watchReady` the test releases itself; `watching` resolves once the
+ *  runtime has started its watcher. */
+function gatedWatchAdapter() {
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let started: () => void = () => {};
+  const watching = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  const createAdapter: typeof LocalFSAdapter.create = async (...args) => {
+    const adapter = await LocalFSAdapter.create(...args);
+    // a stub watcher: a machine without free OS watches reports an error, and the runtime
+    // answers every watcher error with a pass, which would start one before the gate opens
+    adapter.watch = () => {
+      started();
+      return () => {};
+    };
+    adapter.watchReady = () => gate;
+    return adapter;
+  };
+  return { createAdapter, release, watching };
+}
+
+describe('the settling pass waits for the watcher first scan', () => {
+  it('does not start before watchReady resolves, and starts after', async () => {
+    const events: string[] = [];
+    const g = gatedWatchAdapter();
+    const runtime = await createLocalRuntime({
+      vaultPath: root,
+      ripgrepPath: null,
+      reconcileMs: 0,
+      deferIndex: true,
+      createAdapter: g.createAdapter,
+      onReconcile: () => events.push('pass'),
+    });
+    try {
+      await g.watching;
+      await new Promise((r) => setTimeout(r, 100)); // time for an early pass to show itself
+      expect(events).toEqual([]);
+      expect(runtime.indexState().ready).toBe(false);
+      events.push('released');
+      g.release();
+      await runtime.indexReady;
+      expect(events[0]).toBe('released');
+      expect(events).toContain('pass');
+      expect(runtime.indexState().ready).toBe(true);
+    } finally {
+      g.release();
+      await runtime.close();
+    }
+  });
+
+  it('close() while it waits ends the wait without a pass', async () => {
+    const passes: unknown[] = [];
+    const g = gatedWatchAdapter();
+    const runtime = await createLocalRuntime({
+      vaultPath: root,
+      ripgrepPath: null,
+      reconcileMs: 0,
+      deferIndex: true,
+      createAdapter: g.createAdapter,
+      onReconcile: (r) => passes.push(r),
+    });
+    await g.watching;
+    await runtime.close();
+    g.release();
+    await runtime.indexReady;
+    expect(passes).toEqual([]);
+  });
+});
+
+describe('one pass at a time, even around the watcher first scan', () => {
+  it('a watcher error during the first scan never makes two passes overlap, and close() waits for every pass', async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let reportError: (error: unknown) => void = () => {};
+    let watching: () => void = () => {};
+    const watchStarted = new Promise<void>((resolve) => {
+      watching = resolve;
+    });
+    const createAdapter: typeof LocalFSAdapter.create = async (...args) => {
+      const adapter = await LocalFSAdapter.create(...args);
+      // a stub watcher: this test is about the runtime's bookkeeping, not about OS watches
+      adapter.watch = (_onChange, onError) => {
+        if (onError) reportError = onError;
+        watching();
+        return () => {};
+      };
+      adapter.watchReady = () => gate;
+      return adapter;
+    };
+    const runtime = await createLocalRuntime({
+      vaultPath: root,
+      ripgrepPath: null,
+      reconcileMs: 0,
+      reconcileMinGapMs: 0,
+      deferIndex: true,
+      createAdapter,
+    });
+    let running = 0;
+    let peak = 0;
+    let started = 0;
+    const original = runtime.index.reconcile.bind(runtime.index);
+    runtime.index.reconcile = (async (adapter) => {
+      started += 1;
+      running += 1;
+      peak = Math.max(peak, running);
+      try {
+        await new Promise((r) => setTimeout(r, 150));
+        return await original(adapter);
+      } finally {
+        running -= 1;
+      }
+    }) as typeof runtime.index.reconcile;
+    try {
+      await watchStarted;
+      reportError(new Error('a folder the watcher cannot watch')); // during its first scan
+      await waitFor(() => started >= 1);
+      release(); // the first scan is done while the error's pass is still running
+      await runtime.indexReady;
+      expect(peak).toBe(1);
+      expect(runtime.indexState().ready).toBe(true);
+    } finally {
+      release();
+      await runtime.close();
+    }
+    expect(running).toBe(0); // close() returned only after every started pass had finished
+  });
 });

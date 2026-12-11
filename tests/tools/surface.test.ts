@@ -176,6 +176,27 @@ describe('tool surface parity', () => {
     ]);
   });
 
+  it('only the whole-note reads declare a result-size hint, and a maximal read fits under it', async () => {
+    const { tools } = await h.client.listTools();
+    const hinted = tools
+      .filter(
+        (t) =>
+          (t._meta as Record<string, unknown> | undefined)?.['anthropic/maxResultSizeChars'] !==
+          undefined,
+      )
+      .map((t) => [t.name, (t._meta as Record<string, unknown>)['anthropic/maxResultSizeChars']]);
+    expect(hinted.sort()).toEqual([
+      ['vault_daily_note_read', 200_000],
+      ['vault_read', 200_000],
+    ]);
+    const line = 'An ordinary sentence of prose with "quotes" and words, nothing special.\n';
+    const content = line.repeat(Math.ceil(120_000 / line.length)).slice(0, 120_000);
+    await h.call('vault_write', { path: 'long-prose.md', content });
+    const r = await h.call('vault_read', { path: 'long-prose.md' });
+    expect(r.isError).toBeFalsy();
+    expect(JSON.stringify(r.structuredContent).length).toBeLessThan(200_000);
+  });
+
   it('is deterministic across two listings (prompt-cache friendly)', async () => {
     const a = await h.client.listTools();
     const b = await h.client.listTools();

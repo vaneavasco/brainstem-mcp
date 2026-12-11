@@ -7,6 +7,7 @@ import { OAuthError, OAuthErrorCode } from '@modelcontextprotocol/server';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../../src/app.ts';
 import { matchesRedirectUri } from '../../src/auth/as/authorize.ts';
+import type { TokenStore } from '../../src/auth/store/types.ts';
 import { loadConfig } from '../../src/config.ts';
 import { createLogger } from '../../src/logger.ts';
 import { createLocalRuntime, type VaultRuntime } from '../../src/vault/runtime.ts';
@@ -21,15 +22,18 @@ interface AppCtx {
   base: string;
   root: string;
   runtime: VaultRuntime;
+  /** `timedOut`: a held read gave up waiting for the other approval. */
+  probe: { timedOut: boolean };
 }
 
 // A fresh app/auth instance per suite: the resource owner lockout is process-wide
 // state on `ownerAuth`, so a test that trips it must never share an instance with
 // tests that expect a clean slate.
-async function startApp(): Promise<AppCtx> {
+async function startApp(slowPendingRead = false): Promise<AppCtx> {
+  const probe = { timedOut: false };
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-authorize-'));
   const runtime = await createLocalRuntime({ vaultPath: root, ripgrepPath: null });
-  const { auth } = await createTestAuth(config, root, {
+  const { auth, store } = await createTestAuth(config, root, {
     cimd: {
       resolveClient: async (id: string) =>
         id === CLIENT
@@ -43,12 +47,43 @@ async function startApp(): Promise<AppCtx> {
           : Promise.reject(new OAuthError(OAuthErrorCode.InvalidClient, 'nope')),
     },
   });
+  if (slowPendingRead) {
+    // Both approvals read the pending row before either writes: each read waits until both
+    // requests have read it (no fixed sleep decides this).
+    let reads = 0;
+    let bothRead: () => void = () => {};
+    const both = new Promise<void>((resolve) => {
+      bothRead = resolve;
+    });
+    // The wait is bounded: if the second request never arrives, the held read is released and
+    // the test fails on `probe.timedOut` instead of hanging.
+    const bound = new Promise<void>((resolve) => {
+      setTimeout(() => {
+        probe.timedOut = true;
+        resolve();
+      }, 5_000).unref();
+    });
+    auth.store = new Proxy(store, {
+      get(target, key) {
+        if (key === 'getPending') {
+          return async (id: string) => {
+            const rec = await target.getPending(id);
+            if (++reads >= 2) bothRead();
+            await Promise.race([both, bound]);
+            return rec;
+          };
+        }
+        const v = Reflect.get(target, key, target);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    }) as unknown as TokenStore;
+  }
   const { app } = createApp(config, createLogger('fatal'), async () => runtime, auth);
   const server = await new Promise<Server>((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
   });
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  return { server, base, root, runtime };
+  return { server, base, root, runtime, probe };
 }
 
 async function stopApp(ctx: AppCtx): Promise<void> {
@@ -225,6 +260,23 @@ describe('oauth authorize + consent', () => {
       expect(replay.status).toBe(400);
       expect(replay.headers.get('location')).toBeNull();
     });
+  });
+});
+
+describe('POST /oauth/consent, two approvals at once', () => {
+  it('mints exactly one code; the other gets the Session expired page', async () => {
+    const ctx = await startApp(true);
+    try {
+      const form = formOf(await (await authorizeAt(ctx.base)).text());
+      const body = { ...form, action: 'approve', secret: TEST_OWNER_SECRET };
+      const results = await Promise.all([consentAt(ctx.base, body), consentAt(ctx.base, body)]);
+      expect(ctx.probe.timedOut, 'both approvals must reach the pending read').toBe(false);
+      expect(results.map((r) => r.status).sort()).toEqual([302, 400]);
+      const failed = results.find((r) => r.status === 400);
+      expect(await failed?.text()).toContain('Session expired');
+    } finally {
+      await stopApp(ctx);
+    }
   });
 });
 

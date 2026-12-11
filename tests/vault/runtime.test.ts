@@ -4,7 +4,12 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { LocalFSAdapter } from '../../src/storage/local-fs.ts';
 import type { ReconcileResult } from '../../src/vault/frontmatter-index.ts';
-import { createLocalRuntime, DEFAULT_VAULT_SETTINGS } from '../../src/vault/runtime.ts';
+import {
+  createLocalRuntime,
+  DEFAULT_VAULT_SETTINGS,
+  watchErrorCode,
+} from '../../src/vault/runtime.ts';
+import { proveWatching, skipWithoutFreeWatches } from '../helpers/watch-ready.ts';
 
 let root: string;
 
@@ -84,7 +89,13 @@ describe('index budget', () => {
   });
 });
 
-/** A real adapter whose watcher error callback the test can fire: injected, nothing is patched. */
+/**
+ * A real adapter whose watcher is a stub: it never touches the OS, so a machine with no free
+ * watches reports no error of its own, and the runtime's answer to every watcher error (a pass)
+ * cannot colour a test that counts passes. `fail` reports an error as the real watcher would.
+ * `watchReady` never resolves, so the pass that follows the watcher's
+ * first scan cannot stand in for the pass a test is waiting for.
+ */
 function adapterWithWatcherErrors(): {
   createAdapter: typeof LocalFSAdapter.create;
   fail: (error: unknown) => void;
@@ -93,11 +104,11 @@ function adapterWithWatcherErrors(): {
   return {
     createAdapter: async (...args) => {
       const adapter = await LocalFSAdapter.create(...args);
-      const watch = adapter.watch.bind(adapter);
-      adapter.watch = (onChange, onError) => {
+      adapter.watch = (_onChange, onError) => {
         onWatcherError = onError;
-        return watch(onChange, onError);
+        return () => {};
       };
+      adapter.watchReady = () => new Promise<void>(() => {});
       return adapter;
     },
     fail: (error) => onWatcherError?.(error),
@@ -131,10 +142,14 @@ describe('background reconcile', () => {
 
   it('reconcileMs: 0 disables the timer', async () => {
     const calls: ReconcileResult[] = [];
+    // A watcher whose first scan never ends: the pass that follows it is not the timer's, and
+    // must not stand in for one here.
+    const watcher = adapterWithWatcherErrors();
     const runtime = await createLocalRuntime({
       vaultPath: root,
       ripgrepPath: null,
       reconcileMs: 0,
+      createAdapter: watcher.createAdapter,
       onReconcile: (r) => calls.push(r),
     });
     try {
@@ -247,6 +262,79 @@ describe('background reconcile', () => {
     }
   });
 
+  it('onWatchError gets the first error, then at most one per gap', async () => {
+    const watcher = adapterWithWatcherErrors();
+    const reported: unknown[] = [];
+    const runtime = await createLocalRuntime({
+      vaultPath: root,
+      ripgrepPath: null,
+      reconcileMs: 0,
+      reconcileMinGapMs: 150,
+      createAdapter: watcher.createAdapter,
+      onWatchError: (e) => reported.push(e),
+    });
+    try {
+      const first = new Error('overflow');
+      watcher.fail(first);
+      for (let i = 0; i < 24; i += 1) watcher.fail(new Error(`again ${i}`));
+      expect(reported).toEqual([first]);
+      // Failures keep arriving until one is let through after the gap (bounded, no fixed sleep).
+      await waitFor(() => {
+        watcher.fail(new Error('after the gap'));
+        return reported.length === 2;
+      }, 3000);
+      expect(reported.length).toBe(2);
+      expect(reported[0]).toBe(first);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it('the report throttle is per code: a failure and then WATCH_RESUMED inside the gap are both delivered, once each', async () => {
+    const watcher = adapterWithWatcherErrors();
+    const reported: string[] = [];
+    const coded = (code: string) => Object.assign(new Error(code), { code });
+    const runtime = await createLocalRuntime({
+      vaultPath: root,
+      ripgrepPath: null,
+      reconcileMs: 0,
+      reconcileMinGapMs: 60_000, // everything below is inside one gap
+      createAdapter: watcher.createAdapter,
+      onWatchError: (e) => reported.push(watchErrorCode(e)),
+    });
+    try {
+      watcher.fail(coded('ENOSPC'));
+      watcher.fail(coded('ENOSPC'));
+      watcher.fail(coded('WATCH_RESUMED'));
+      watcher.fail(coded('WATCH_RESUMED'));
+      watcher.fail(new Error('no code'));
+      watcher.fail(new Error('no code either'));
+      expect(reported).toEqual(['ENOSPC', 'WATCH_RESUMED', 'unknown']);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it('an onWatchError that throws still leaves the pass requested', async () => {
+    const watcher = adapterWithWatcherErrors();
+    const runtime = await createLocalRuntime({
+      vaultPath: root,
+      ripgrepPath: null,
+      reconcileMs: 0,
+      createAdapter: watcher.createAdapter,
+      onWatchError: () => {
+        throw new Error('logger down');
+      },
+    });
+    try {
+      watcher.fail(new Error('overflow'));
+      await waitFor(() => runtime.index.reconciledAt !== null);
+      expect(runtime.index.reconciledAt).toBeInstanceOf(Date);
+    } finally {
+      await runtime.close();
+    }
+  });
+
   it('the gap counts from the end of a pass: a pass longer than the gap does not run back to back', async () => {
     const watcher = adapterWithWatcherErrors();
     const runtime = await createLocalRuntime({
@@ -323,6 +411,58 @@ describe('background reconcile', () => {
     }
   });
 
+  it('keeps the index while the vault folder is away, and re-reads a note changed meanwhile', async (ctx) => {
+    await fs.writeFile(path.join(root, 'n.md'), '---\nv: 1\n---\n');
+    const away = `${root}-away`;
+    let reconcileErrors = 0;
+    // Polling on Windows, which refuses to rename a folder that is being watched, and on macOS:
+    // in two CI runs there, a note changed while the vault folder was at another path was not
+    // reported after the folder came back, so only the timed reconcile (off here) would pick it
+    // up. Linux keeps the native route: its watch says the folder went away.
+    const polling = process.platform === 'win32' || process.platform === 'darwin';
+    const runtime = await createLocalRuntime({
+      vaultPath: root,
+      ripgrepPath: null,
+      reconcileMs: 0,
+      reconcileMinGapMs: 0,
+      watchPollMs: polling ? 50 : null,
+      createAdapter: (p, o) => LocalFSAdapter.create(p, { ...o, watchRetryMs: 50 }),
+      onReconcileError: () => {
+        reconcileErrors += 1;
+      },
+    });
+    let moved = false;
+    try {
+      // Native events on Linux: a machine with no free OS watches cannot run it.
+      await runtime.adapter.watchReady?.();
+      skipWithoutFreeWatches(ctx, runtime.adapter.watchStats?.());
+      await proveWatching({
+        write: (name) => fs.writeFile(path.join(root, name), 'x'),
+        seen: (name) => runtime.index.get(name) !== undefined,
+        stats: () => runtime.adapter.watchStats?.(),
+      });
+      const before = runtime.index.size();
+      const oldSize = runtime.index.get('n.md')?.size;
+      await fs.rename(root, away);
+      moved = true;
+      // Something changes in the folder while it is away.
+      await fs.writeFile(path.join(away, 'n.md'), '---\nv: 2\n---\nchanged while away\n');
+      // The watcher loses the root and asks for a reconcile, which fails without touching the
+      // index.
+      await waitFor(() => reconcileErrors >= 1, 10_000);
+      expect(reconcileErrors).toBeGreaterThanOrEqual(1);
+      expect(runtime.index.size()).toBe(before);
+      await fs.rename(away, root);
+      moved = false;
+      await waitFor(() => runtime.index.get('n.md')?.size !== oldSize, 10_000);
+      expect(runtime.index.get('n.md')?.frontmatter).toEqual({ v: 2 });
+      expect(runtime.index.size()).toBe(before);
+    } finally {
+      if (moved) await fs.rename(away, root);
+      await runtime.close();
+    }
+  }, 30_000);
+
   it('triggers one reconcile when the adapter watcher reports an error', async () => {
     const watcher = adapterWithWatcherErrors();
     const runtime = await createLocalRuntime({
@@ -339,5 +479,63 @@ describe('background reconcile', () => {
     } finally {
       await runtime.close();
     }
+  });
+});
+
+describe('the pass that follows the watcher first scan (no deferred index)', () => {
+  function gated() {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const createAdapter: typeof LocalFSAdapter.create = async (...args) => {
+      const adapter = await LocalFSAdapter.create(...args);
+      // a stub watcher, so a machine without free OS watches reports no error (and so no pass)
+      adapter.watch = () => () => {};
+      adapter.watchReady = () => gate;
+      return adapter;
+    };
+    return { createAdapter, release };
+  }
+  const settle = () => new Promise((r) => setTimeout(r, 100));
+
+  it('runs exactly one pass once watchReady resolves, and none before', async () => {
+    const g = gated();
+    const passes: unknown[] = [];
+    const runtime = await createLocalRuntime({
+      vaultPath: root,
+      ripgrepPath: null,
+      reconcileMs: 0,
+      createAdapter: g.createAdapter,
+      onReconcile: (r) => passes.push(r),
+    });
+    try {
+      await settle();
+      expect(passes).toHaveLength(0);
+      g.release();
+      const deadline = Date.now() + 3000;
+      while (passes.length === 0 && Date.now() < deadline) await settle();
+      await settle();
+      expect(passes).toHaveLength(1);
+    } finally {
+      g.release();
+      await runtime.close();
+    }
+  });
+
+  it('close() before watchReady resolves means no pass', async () => {
+    const g = gated();
+    const passes: unknown[] = [];
+    const runtime = await createLocalRuntime({
+      vaultPath: root,
+      ripgrepPath: null,
+      reconcileMs: 0,
+      createAdapter: g.createAdapter,
+      onReconcile: (r) => passes.push(r),
+    });
+    await runtime.close();
+    g.release();
+    await settle();
+    expect(passes).toHaveLength(0);
   });
 });

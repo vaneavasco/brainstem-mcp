@@ -10,7 +10,7 @@ import { isMarkdownPath, normalizeVaultPath, parentDir } from '../storage/path-p
 import { fitWithinBudget, roomBeside } from '../vault/budget.ts';
 import { MOVE_OR_DELETE, READ_ONLY } from './annotations.ts';
 import { ExpectedHashArg } from './args.ts';
-import { applyLinkRewrites, planMove } from './move.ts';
+import { applyLinkRewrites, leftTheIndex, planMove, replanInLock } from './move.ts';
 import { locked, type ToolContext, touch } from './register.ts';
 import { GUIDE_POINTER, guarded, okJson } from './results.ts';
 
@@ -191,7 +191,8 @@ export function registerManageTools(server: McpServer, tc: ToolContext): void {
         'By default, wikilinks, markdown links and canvas file nodes elsewhere in the vault that point ' +
         'at the moved note(s) are rewritten to the new location (mirroring Obsidian); set ' +
         'updateLinks:false to restore the old behaviour of never rewriting them. Links whose target is ' +
-        'ambiguous are reported, never guessed, and left untouched. expectedHash is only honoured when ' +
+        'ambiguous are reported, never guessed, and left untouched; a note that changes while the move ' +
+        'runs is listed in failed, not rewritten. expectedHash is only honoured when ' +
         'moving a single file (not a folder).',
       inputSchema: z.strictObject({
         from: z.string(),
@@ -220,26 +221,77 @@ export function registerManageTools(server: McpServer, tc: ToolContext): void {
         const src = normalizeVaultPath(from);
         const dst = normalizeVaultPath(to);
         // entriesUnder: folder contents, tagged by kind — empty when src is a single file.
-        const plan = await planMove(tc, src, dst, entriesUnder(src), updateLinks);
-        return locked(tc, plan.lockPaths, async () => {
+        // The first plan only chooses the lock set; the plan that is applied is made again under
+        // the lock, synchronously, right before the rename (see replanInLock in move.ts).
+        const first = await planMove(tc, src, dst, entriesUnder(src), updateLinks);
+        return locked(tc, first.lockPaths, async () => {
+          const plan = replanInLock(tc, first, entriesUnder(src));
           await adapter.move(src, dst, { expectedHash });
 
           // Keep the index coherent for a single note/asset or a whole folder — unconditionally,
           // independent of link rewriting.
+          // What a file is follows its path (a fresh build files `.md` as a note, anything else
+          // as an attachment), so a move that changes the extension across that line changes
+          // what the index holds: the note entry goes and the attachment is added, or the
+          // attachment goes and the note is read below.
           for (const m of plan.moved) {
-            if (m.kind === 'note') index.rename(m.oldPath, m.newPath);
+            const toNote = isMarkdownPath(m.newPath);
+            if (m.kind === 'note' && toNote) index.rename(m.oldPath, m.newPath);
+            else if (m.kind === 'note') {
+              index.remove(m.oldPath);
+              index.addAsset(m.newPath);
+            } else if (toNote) index.removeAsset(m.oldPath);
             else index.renameAsset(m.oldPath, m.newPath);
           }
-          if (plan.singleFile) await touch(tc, dst);
+          // From here on the move has happened: a READ that fails (a file another program holds
+          // open, no permission) must not turn it into a failed call. Such a note is read by the
+          // watcher or the reconcile later; nothing about its links went wrong.
+          let unread = 0;
+          const readQuietly = async (read: () => Promise<void>): Promise<void> => {
+            try {
+              await read();
+            } catch {
+              unread += 1;
+            }
+          };
+          if (plan.singleFile) await readQuietly(() => touch(tc, dst));
+          // A watcher refresh of an old path that began before the rename and read after it
+          // found nothing and removed the entry, so the rename above had nothing to carry: read
+          // every moved note the index does not hold at its new path, before the rewrites (whose
+          // bare-name checks need it). A source among them keeps its plan: the plan's hash names
+          // the text its offsets index, and applyLinkRewrites splices only that text.
+          for (const m of plan.moved) {
+            if (isMarkdownPath(m.newPath) && index.get(m.newPath) === undefined) {
+              await readQuietly(() => index.refreshPath(adapter, m.newPath));
+            }
+          }
+          if (unread > 0) {
+            tc.warn(
+              `vault_move: ${unread} moved note(s) could not be read after the rename; the ` +
+                'index reads them at the next watcher event or reconcile',
+            );
+          }
 
-          const { linksUpdated, failed } = await applyLinkRewrites(tc, plan);
+          const left = await leftTheIndex(tc, plan);
+          const { linksUpdated, failed } = await applyLinkRewrites(tc, {
+            ...plan,
+            failed: [...left, ...plan.failed],
+          });
 
-          // null for a moved folder; a real hash for a moved file.
-          const hash = await adapter.hashOf(dst);
+          // null for a moved folder (or a moved file that cannot be read this instant); a real
+          // hash for a moved file.
+          const hash = await adapter.hashOf(dst).catch(() => null);
+          // Some clients show the model only this text: a note left as it was must be named here,
+          // not only in `failed`.
+          const shown = failed.slice(0, 5).map((f) => f.path);
+          const more =
+            failed.length > shown.length ? `, and ${failed.length - shown.length} more` : '';
           const summary =
-            linksUpdated.length > 0
-              ? `Moved ${src} → ${dst}. Updated links in ${linksUpdated.length} note(s).`
-              : `Moved ${src} → ${dst}.`;
+            `Moved ${src} → ${dst}.` +
+            (linksUpdated.length > 0 ? ` Updated links in ${linksUpdated.length} note(s).` : '') +
+            (failed.length > 0
+              ? ` ${failed.length} note(s) NOT updated: ${shown.join(', ')}${more}; see \`failed\` for the reason.`
+              : '');
           return okJson({ from: src, to: dst, hash, linksUpdated, failed }, summary);
         });
       }),

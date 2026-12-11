@@ -42,6 +42,26 @@ function zeroHitsHint(why: { regex: boolean; noCandidates: boolean; truncated: b
   return 'No matches: this is a literal substring search. Try a spelling variant or a shorter word.';
 }
 
+/** What ended a search that found something. */
+type CutBy = 'limit' | 'budget' | 'scan';
+
+/** Attached when a search that found something was cut (ADR 0007: a cut is never silent): what
+ *  cut it, and the ways to narrow it that would help for that cause. Raising `limit` is offered
+ *  only when the caller's own `limit` ended the search and can still go up. */
+export function truncatedHint(shown: number, cutBy: CutBy, limit: number): string {
+  const narrow =
+    'narrow with pathPrefix (a folder), tags, where or glob, or search for something more specific';
+  if (cutBy === 'budget') {
+    return `${shown} matching lines are shown; more exist but did not fit the result size: ${narrow}. A higher limit does not help.`;
+  }
+  if (cutBy === 'scan') {
+    return `${shown} matching lines are shown; the search reached its scan limit before the filter was applied to everything, so more may exist: ${narrow}. A higher limit does not help.`;
+  }
+  return limit < MAX_SEARCH_RESULTS
+    ? `${shown} matching lines are shown, your limit of ${limit}; more may exist: raise limit (up to ${MAX_SEARCH_RESULTS}) or ${narrow}.`
+    : `${shown} matching lines are shown, the most a search returns (limit ${limit}); more may exist: ${narrow}.`;
+}
+
 interface CandidateOpts {
   tags?: Query['tags'];
   where?: Cond[];
@@ -164,7 +184,7 @@ async function searchScanAndFilter(
   baseOpts: SearchOpts,
   candidateOpts: CandidateOpts,
   max: number,
-): Promise<{ matches: Match[]; truncated: boolean }> {
+): Promise<{ matches: Match[]; truncated: boolean; scanCut: boolean }> {
   const scanned = await adapter.search(query, { ...baseOpts, limit: MAX_SEARCH_SCAN });
   const scannedEntries = [...new Set(scanned.map((m) => m.path))]
     .map((p) => index.get(p))
@@ -177,8 +197,9 @@ async function searchScanAndFilter(
     passing.add(p);
   }
   const filtered = scanned.filter((m) => passing.has(m.path));
-  const truncated = scanned.length >= MAX_SEARCH_SCAN || filtered.length > max;
-  return { matches: filtered.slice(0, max), truncated };
+  const limitCut = filtered.length > max;
+  const scanCut = scanned.length >= MAX_SEARCH_SCAN && !limitCut;
+  return { matches: filtered.slice(0, max), truncated: limitCut || scanCut, scanCut };
 }
 
 function groupByFile(
@@ -207,9 +228,8 @@ export function registerSearchTools(server: McpServer, tc: ToolContext): void {
         '[...]/[^...], quantifiers * + ? {m,n}, alternation | and grouping are supported (an ' +
         'unsupported construct is INVALID_INPUT). Narrow first with tags (any/all/none), where ' +
         '(vault_query conditions) and/or glob. ' +
-        `Returns up to ${MAX_SEARCH_RESULTS} matching lines grouped per file in "files" ` +
-        '(prefer this); "matches" is the same hits flat, kept for ' +
-        `compatibility. ${GUIDE_POINTER}`,
+        `Returns up to ${MAX_SEARCH_RESULTS} matching lines grouped per file in "files". ` +
+        GUIDE_POINTER,
       inputSchema: z.strictObject({
         query: z.string().min(1).max(MAX_SEARCH_QUERY_CHARS),
         regex: z
@@ -241,7 +261,6 @@ export function registerSearchTools(server: McpServer, tc: ToolContext): void {
             matches: z.array(z.looseObject({ line: z.number(), text: z.string() })),
           }),
         ),
-        matches: z.array(z.looseObject({ path: z.string(), line: z.number(), text: z.string() })),
         total: z.number(),
         truncated: z.boolean(),
         hint: z.string().optional(),
@@ -262,6 +281,7 @@ export function registerSearchTools(server: McpServer, tc: ToolContext): void {
         let matches: Match[];
         let truncated: boolean;
         let noCandidates = false;
+        let scanCut = false;
         if (!hasFilter) {
           matches = await adapter.search(query, baseOpts);
           truncated = matches.length >= max;
@@ -271,7 +291,7 @@ export function registerSearchTools(server: McpServer, tc: ToolContext): void {
           if (candidates.incomplete) {
             // More candidates than one path list may carry: `candidates.paths` is only a slice —
             // fall back to a bounded whole-vault scan, filtered per file.
-            ({ matches, truncated } = await searchScanAndFilter(
+            ({ matches, truncated, scanCut } = await searchScanAndFilter(
               adapter,
               index,
               graph,
@@ -301,19 +321,28 @@ export function registerSearchTools(server: McpServer, tc: ToolContext): void {
           }
         }
 
-        // The hits travel twice ("files" groups what "matches" lists flat), so fifty long lines
-        // in long paths outgrow what a client accepts: keep the longest run of hits whose two
-        // renderings fit together beside the rest of the result.
+        // Fifty long lines in long paths can outgrow what a client accepts: keep the longest run
+        // of hits whose grouped rendering (what is sent) fits beside the rest of the result.
         const room = roomBeside(
-          { query, regex: true, files: [], matches: [], total: matches.length, truncated: true },
+          {
+            query,
+            regex: true,
+            files: [],
+            total: matches.length,
+            truncated: true,
+            // the longest hint this result can carry, so what is sent still fits
+            hint: (['limit', 'budget', 'scan'] as const)
+              .map((cause) => truncatedHint(matches.length, cause, 1))
+              .reduce((a, b) => (b.length > a.length ? b : a)),
+          },
           CLIENT_SAFE_RESULT_CHARS,
         );
-        const weight = (count: number) => {
-          const kept = matches.slice(0, count);
-          return JSON.stringify(kept).length + JSON.stringify(groupByFile(kept)).length;
-        };
+        const weight = (count: number) =>
+          JSON.stringify(groupByFile(matches.slice(0, count))).length;
         let fit = matches.length;
+        let byBudget = false;
         if (weight(fit) > room) {
+          byBudget = true;
           let low = 0;
           let high = matches.length;
           while (low < high) {
@@ -330,12 +359,19 @@ export function registerSearchTools(server: McpServer, tc: ToolContext): void {
           query,
           regex: regex === true,
           files: groupByFile(matches),
-          matches,
           total: matches.length,
           truncated,
           ...(matches.length === 0
             ? { hint: zeroHitsHint({ regex: regex === true, noCandidates, truncated }) }
-            : {}),
+            : truncated
+              ? {
+                  hint: truncatedHint(
+                    matches.length,
+                    byBudget ? 'budget' : scanCut ? 'scan' : 'limit',
+                    max,
+                  ),
+                }
+              : {}),
         });
       }),
   );

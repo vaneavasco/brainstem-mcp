@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { CLIENT_SAFE_RESULT_CHARS } from '../../src/storage/limits.ts';
-import { type Harness, startHarness } from './harness.ts';
+import { flatHits, type Harness, startHarness } from './harness.ts';
 
 /**
  * ADR 0007: an argument that is echoed back counts against the result, so it is capped where it
@@ -89,19 +89,24 @@ describe('vault_batch_read pays for its truncation markers', () => {
 
 describe('vault_search is bounded too', () => {
   it('fifty hits in long paths stay within what a client accepts, and say when they were cut', async () => {
-    const folder = `${'s'.repeat(100)}/${'t'.repeat(100)}`;
+    const folder = ['s', 't', 'u', 'v', 'w'].map((c) => c.repeat(120)).join('/');
     await fs.mkdir(path.join(h.root, folder), { recursive: true });
     for (let i = 0; i < 50; i += 1) {
       await fs.writeFile(
         path.join(h.root, folder, `hit-${i}.md`),
-        `${'findme word '.repeat(60)}\n`,
+        `${'findme word '.repeat(100)}\n`,
       );
     }
     await h.runtime.index.reconcile(h.runtime.adapter);
     const r = await h.call('vault_search', { query: 'findme', limit: 50 });
     expect(size(r)).toBeLessThanOrEqual(CLIENT_SAFE_RESULT_CHARS);
-    const body = r.structuredContent as { matches: unknown[]; truncated: boolean };
-    expect(body.matches.length).toBeGreaterThan(5);
-    if (body.matches.length < 50) expect(body.truncated).toBe(true);
+    const body = r.structuredContent as { truncated: boolean; total: number };
+    const hits = flatHits(r);
+    // Fifty hits (about 1,200-character lines in deep folders) weigh more than the budget, so
+    // the character budget, not the fifty-hit limit, is what cuts the result.
+    expect(body.truncated).toBe(true);
+    expect(body.total).toBeLessThan(50);
+    expect(body.total).toBeGreaterThan(0);
+    expect(hits.length).toBe(body.total);
   });
 });

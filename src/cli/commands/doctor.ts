@@ -1,5 +1,6 @@
 import { decodeOwnerSecretBytes, OWNER_SECRET_MIN_BYTES } from '../../config.ts';
 import type { RipgrepProbe } from '../../storage/ripgrep-locate.ts';
+import { localBaseUrlOf, localPortOf, publishHostOf } from '../local-address.ts';
 import { parseMajor, type SystemProbe } from '../system.ts';
 import { type VaultPathContext, validateVaultPath } from '../vault-path.ts';
 
@@ -29,7 +30,6 @@ export interface DoctorDeps {
 }
 
 const MIN_NODE_MAJOR = 24;
-const DEFAULT_PORT = 3000;
 const HEALTH_TIMEOUT_MS = 2000;
 const DOCKER_DESKTOP_URL = 'https://docs.docker.com/desktop/';
 const DOCKER_ENGINE_URL = 'https://docs.docker.com/engine/install/';
@@ -69,22 +69,17 @@ function check(name: string, ok: boolean, detail: string, remedy?: string): Chec
   return remedy === undefined ? { name, ok, detail } : { name, ok, detail, remedy };
 }
 
-function localPortOf(env: Map<string, string>): number {
-  const port = Number(env.get('PORT'));
-  return Number.isInteger(port) && port > 0 ? port : DEFAULT_PORT;
-}
-
 async function portCheck(
   env: Map<string, string>,
   probe: SystemProbe,
   fetchImpl: typeof fetch,
 ): Promise<Check> {
   const port = localPortOf(env);
-  if (await probe.portFree(port)) {
+  if (await probe.portFree(port, publishHostOf(env))) {
     return check('port', true, `port ${port} is free`);
   }
 
-  const ownApp = await isOurHealthEndpoint(port, fetchImpl);
+  const ownApp = await isOurHealthEndpoint(localBaseUrlOf(env), fetchImpl);
   if (ownApp) {
     return check('port', true, `port ${port} in use by brainstem-mcp (already running)`);
   }
@@ -96,9 +91,9 @@ async function portCheck(
   );
 }
 
-async function isOurHealthEndpoint(port: number, fetchImpl: typeof fetch): Promise<boolean> {
+async function isOurHealthEndpoint(baseUrl: string, fetchImpl: typeof fetch): Promise<boolean> {
   try {
-    const res = await fetchImpl(`http://localhost:${port}/health`, {
+    const res = await fetchImpl(`${baseUrl}/health`, {
       signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
     });
     if (!res.ok) return false;

@@ -4,7 +4,7 @@ import type { Config } from '../../config.ts';
 import type { Logger } from '../../logger.ts';
 import { randomToken, sha256hex } from '../hash.ts';
 import type { AuthDeps } from '../mount.ts';
-import type { TokenRecord, TokenStore } from '../store/types.ts';
+import type { CodeRecord, TokenRecord, TokenWrite } from '../store/types.ts';
 
 export const ROTATION_GRACE_MS = 60_000;
 
@@ -63,31 +63,40 @@ interface TokenResponse {
 
 type IssueBase = Pick<TokenRecord, 'familyId' | 'clientId' | 'clientName' | 'resource' | 'scope'>;
 
-/** Mints a fresh access/refresh pair sharing `base`'s family and binding fields. */
-async function issuePair(
-  store: TokenStore,
+/** Both presentations of one code name the same family without the code row storing it. */
+export function familyIdForCode(codeHash: string): string {
+  return sha256hex(`family:${codeHash}`).slice(0, 32);
+}
+
+/**
+ * Makes a fresh access/refresh pair sharing `base`'s family and binding fields. Pure: it stores
+ * nothing; the store writes the two rows inside the step that decided to issue them.
+ */
+function mintPair(
   now: number,
   cfg: Config,
   base: IssueBase,
-): Promise<TokenResponse> {
+): { response: TokenResponse; writes: TokenWrite[] } {
   const access = randomToken();
   const refresh = randomToken();
-  await store.putToken(sha256hex(access), {
-    ...base,
-    kind: 'access',
-    expiresAt: now + cfg.accessTokenTtlS * 1000,
-  });
-  await store.putToken(sha256hex(refresh), {
-    ...base,
-    kind: 'refresh',
-    expiresAt: now + cfg.refreshTokenTtlS * 1000,
-  });
   return {
-    access_token: access,
-    token_type: 'Bearer',
-    expires_in: cfg.accessTokenTtlS,
-    refresh_token: refresh,
-    scope: base.scope,
+    response: {
+      access_token: access,
+      token_type: 'Bearer',
+      expires_in: cfg.accessTokenTtlS,
+      refresh_token: refresh,
+      scope: base.scope,
+    },
+    writes: [
+      {
+        hash: sha256hex(access),
+        record: { ...base, kind: 'access', expiresAt: now + cfg.accessTokenTtlS * 1000 },
+      },
+      {
+        hash: sha256hex(refresh),
+        record: { ...base, kind: 'refresh', expiresAt: now + cfg.refreshTokenTtlS * 1000 },
+      },
+    ],
   };
 }
 
@@ -110,28 +119,51 @@ async function handleAuthorizationCode(
   }
 
   const now = auth.now();
-  const rec = await auth.store.consumeCode(sha256hex(code), now);
-  if (
-    !rec ||
-    rec.clientId !== clientId ||
-    rec.redirectUri !== redirectUri ||
-    !verifyPkceS256(codeVerifier, rec.codeChallenge) ||
-    (resource && resource !== rec.resource)
-  ) {
+  const codeHash = sha256hex(code);
+  const familyId = familyIdForCode(codeHash);
+  let minted: ReturnType<typeof mintPair> | undefined;
+  const result = await auth.store.exchangeCode(codeHash, now, familyId, {
+    // Every comparison runs (no short-circuit), so the response time does not tell which
+    // of the four failed.
+    bound(rec: CodeRecord): boolean {
+      const checks = [
+        rec.clientId === clientId,
+        rec.redirectUri === redirectUri,
+        verifyPkceS256(codeVerifier, rec.codeChallenge),
+        !resource || resource === rec.resource,
+      ];
+      return checks.filter(Boolean).length === checks.length;
+    },
+    mint(rec: CodeRecord): TokenWrite[] {
+      minted = mintPair(now, config, {
+        familyId,
+        clientId: rec.clientId,
+        clientName: rec.clientName,
+        resource: rec.resource,
+        scope: rec.scope,
+      });
+      return minted.writes;
+    },
+  });
+
+  if (result.status === 'reused') {
+    // Only a complete, valid second request ends the session: someone who merely saw the code
+    // cannot close the owner's tokens (the store ran this only for a bound request).
+    logger.warn(
+      { familyId, revoked: result.revoked },
+      result.revoked > 0
+        ? 'oauth authorization code reused; family revoked'
+        : 'oauth authorization code reused',
+    );
     invalidGrant(res);
     return;
   }
-
-  const familyId = randomToken(16);
-  const pair = await issuePair(auth.store, now, config, {
-    familyId,
-    clientId: rec.clientId,
-    clientName: rec.clientName,
-    resource: rec.resource,
-    scope: rec.scope,
-  });
-  logger.info({ clientName: rec.clientName, familyId }, 'oauth token issued');
-  res.status(200).json(pair);
+  if (result.status === 'invalid' || !minted) {
+    invalidGrant(res);
+    return;
+  }
+  logger.info({ clientName: result.record.clientName, familyId }, 'oauth token issued');
+  res.status(200).json(minted.response);
 }
 
 async function handleRefreshToken(
@@ -150,46 +182,46 @@ async function handleRefreshToken(
   }
 
   const now = auth.now();
-  const hash = sha256hex(refreshToken);
-  const rec = await auth.store.getToken(hash);
-  if (!rec) {
+  let minted: ReturnType<typeof mintPair> | undefined;
+  const result = await auth.store.rotateRefresh(
+    sha256hex(refreshToken),
+    clientId,
+    now,
+    ROTATION_GRACE_MS,
+    (rec) => {
+      minted = mintPair(now, config, {
+        familyId: rec.familyId,
+        clientId: rec.clientId,
+        clientName: rec.clientName,
+        resource: rec.resource,
+        scope: rec.scope,
+      });
+      return minted.writes;
+    },
+  );
+  if (result.status === 'unknown') {
     invalidGrant(res);
     return;
   }
-  if (
-    rec.kind !== 'refresh' ||
-    rec.revokedAt !== undefined ||
-    rec.expiresAt <= now ||
-    rec.clientId !== clientId
-  ) {
-    await auth.store.revokeFamily(rec.familyId, now);
-    logger.warn({ familyId: rec.familyId }, 'oauth refresh token rejected; family revoked');
+  if (result.status !== 'ok') {
+    logger.warn(
+      { familyId: result.familyId },
+      result.status === 'rejected'
+        ? 'oauth refresh token rejected; family revoked'
+        : 'oauth refresh token reuse detected; family revoked',
+    );
     invalidGrant(res);
     return;
   }
-
-  if (rec.rotatedAt !== undefined && now - rec.rotatedAt > ROTATION_GRACE_MS) {
-    await auth.store.revokeFamily(rec.familyId, now);
-    logger.warn({ familyId: rec.familyId }, 'oauth refresh token reuse detected; family revoked');
+  if (!minted) {
     invalidGrant(res);
     return;
   }
-
-  // First rotation wins: a retry inside the grace window must not push the
-  // grace deadline further out each time it's hit.
-  if (rec.rotatedAt === undefined) {
-    await auth.store.updateToken(hash, { rotatedAt: now });
-  }
-
-  const pair = await issuePair(auth.store, now, config, {
-    familyId: rec.familyId,
-    clientId: rec.clientId,
-    clientName: rec.clientName,
-    resource: rec.resource,
-    scope: rec.scope,
-  });
-  logger.info({ clientName: rec.clientName, familyId: rec.familyId }, 'oauth token rotated');
-  res.status(200).json(pair);
+  logger.info(
+    { clientName: result.record.clientName, familyId: result.record.familyId },
+    'oauth token rotated',
+  );
+  res.status(200).json(minted.response);
 }
 
 export function createTokenRouter(config: Config, logger: Logger, auth: AuthDeps): Router {
