@@ -23,7 +23,12 @@ const DISK_MODULES: Record<string, string> = {
   'folder-watch-root.ts':
     "the vault path's own looks, which decide whether the vault folder is lost",
   'folder-watch-watches.ts': 'fs.watch, the OS watch itself (the default watchDir)',
+  'folder-watch-shared.ts':
+    'fs.watch, the one recursive OS watch on Windows (the default watchTree)',
 };
+
+/** The modules among them that take from `node:fs` only `watch`, and nothing else. */
+const WATCH_ONLY = ['folder-watch-watches.ts', 'folder-watch-shared.ts'];
 
 /** The values (not types) `text` takes from `node:fs` or `node:fs/promises`, by the name they
  *  have there (`*` for a default, namespace, `require` or dynamic import); empty: none. */
@@ -78,8 +83,8 @@ describe('the watcher test seam', () => {
     expect(touching.sort()).toEqual(Object.keys(DISK_MODULES).sort());
   });
 
-  it('folder-watch-watches.ts takes only fs.watch from node:fs, per call', async () => {
-    const text = await fs.readFile(path.join(src, 'storage', 'folder-watch-watches.ts'), 'utf8');
+  it.for(WATCH_ONLY)('%s takes only fs.watch from node:fs, per call', async (file) => {
+    const text = await fs.readFile(path.join(src, 'storage', file), 'utf8');
     expect(fsValueImports(text)).toEqual(['watch']);
   });
 });
