@@ -761,7 +761,9 @@ export class FolderWatcher {
   private async addSubtree(rel: string, announce: boolean): Promise<void> {
     if (this.closed) return;
     const abs = rel === '' ? this.root : path.join(this.root, ...rel.split('/'));
-    const folder = newFolder(rel, abs, this.pollMs === null);
+    const [parentRel, name] = splitRel(rel);
+    const remembered = rel !== '' && this.folders.get(parentRel)?.subsToRetry.has(name) === true;
+    const folder = newFolder(rel, abs, { eventsMode: this.pollMs === null, remembered });
     this.folders.set(rel, folder);
     if ((await this.watchFolder(folder)) === 'lost') return;
     if (!this.maySee(folder)) return;

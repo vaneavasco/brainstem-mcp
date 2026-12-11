@@ -2669,6 +2669,28 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     expect(f.errors).toEqual([]);
   });
 
+  it('a remembered sub-folder that cannot be watched is reported once in all, not at every tick', async () => {
+    await write('top.md');
+    await fs.mkdir(path.join(root, 'g'));
+    // `g`'s listing always answers gone (a stale cached listing), and no watch can be opened on
+    // it (the system's watch limit).
+    const plan = planListings('g', ['ENOENT']);
+    try {
+      const f = start({ retryMs: BY_HAND }, ['g']);
+      await f.watcher.ready;
+      await f.watcher.whenIdle();
+      expect(codes(f)).toEqual(['ENOSPC', 'ENOENT']);
+      // Each tick lists the vault folder, adds `g` again, cannot watch it, and drops it: the
+      // name's report stands for all of it.
+      for (let i = 1; i <= 5; i++) await tick(f.watcher);
+      expect(codes(f)).toEqual(['ENOSPC', 'ENOENT']);
+      expect(plan.roots()).toBe(6);
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 1, failed: 1 });
+    } finally {
+      plan.restore();
+    }
+  });
+
   it('a remembered sub-folder is tried again by the next tick within an open episode too', async () => {
     await write('g/in.md');
     const failFor = [''];
@@ -2691,10 +2713,12 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
       expect(f.events).toEqual([{ type: 'create', path: 'g/in.md' }]);
       expect(codes(f)).toEqual(['ENOSPC', 'ENOENT', WATCH_RESUMED_CODE]);
       expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 0 });
-      // Nothing left to try: the ticks that end the episode list nothing and report nothing.
-      for (let i = 0; i < 3; i++) await tick(f.watcher);
+      // Nothing left to try: the ticks that end the episodes list nothing. `g` came back under a
+      // remembered name, in an episode its name's report opened: its first alive tick reports
+      // its resume, once.
+      for (let i = 0; i < 4; i++) await tick(f.watcher);
       expect(plan.roots()).toBe(3);
-      expect(codes(f)).toEqual(['ENOSPC', 'ENOENT', WATCH_RESUMED_CODE]);
+      expect(codes(f)).toEqual(['ENOSPC', 'ENOENT', WATCH_RESUMED_CODE, WATCH_RESUMED_CODE]);
       expect(retryTimerOf(f.watcher)).toBeNull();
     } finally {
       plan.restore();
@@ -2721,12 +2745,15 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
       expect(plan.roots()).toBe(2);
       expect(codes(f)).toEqual(['ENOENT', 'EIO']);
       expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 1 });
-      // Its listing works again: confirmed, the name forgotten, nothing counts.
+      // Its listing works again: confirmed, the name forgotten, nothing counts; the recovery is
+      // reported, and so is the resume of the episode the name's report opened, once it holds.
       plan.restore();
       await tick(f.watcher);
       expect(f.events).toEqual([{ type: 'create', path: 'g/in.md' }]);
       expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 0 });
+      for (let i = 0; i < 12 && retryTimerOf(f.watcher) !== null; i++) await tick(f.watcher);
       expect(retryTimerOf(f.watcher)).toBeNull();
+      expect(codes(f)).toEqual(['ENOENT', 'EIO', WATCH_RESUMED_CODE, WATCH_RESUMED_CODE]);
     } finally {
       plan.restore();
     }
@@ -2841,8 +2868,14 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     expect(f.events).toEqual([{ type: 'create', path: 'N/x.md' }]);
     expect(f.opens.get('N')).toBe(2);
     expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 0 });
-    expect(retryTimerOf(f.watcher)).toBeNull();
     expect(codes(f)).toEqual(['ENOENT']);
+    // Back under a remembered name: its name's report opened an episode, which its watch now
+    // ends, with one resume at its first alive tick.
+    await tick(f.watcher);
+    expect(codes(f)).toEqual(['ENOENT', WATCH_RESUMED_CODE]);
+    for (let i = 0; i < 12 && retryTimerOf(f.watcher) !== null; i++) await tick(f.watcher);
+    expect(retryTimerOf(f.watcher)).toBeNull();
+    expect(codes(f)).toEqual(['ENOENT', WATCH_RESUMED_CODE]);
   });
 
   it('a name the listing shows and the system cannot open: one parent listing per tick, one report', async () => {

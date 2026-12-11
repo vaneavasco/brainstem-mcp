@@ -10,6 +10,7 @@ import {
   listingConfirmed,
   listingFailed,
   resumeReported,
+  startingWatch,
   unconfirmed,
   vaultFolderReplaced,
   type WatchState,
@@ -229,6 +230,25 @@ describe('the watch state of a folder', () => {
       expect(got).toEqual(expected);
     });
   }
+
+  it('the state a folder starts in: a remembered name starts inside the episode its report opened', () => {
+    expect({
+      events: show(startingWatch(true, false)),
+      'events, a name its parent remembers': show(startingWatch(true, true)),
+      polling: show(startingWatch(false, false)),
+    }).toEqual({
+      events: 'none',
+      // Its watch cannot be opened: silent (the name's report stands for it). It opens and
+      // holds: one resume.
+      'events, a name its parent remembers': 'down',
+      polling: 'polled',
+    });
+    let watch = startingWatch(true, true);
+    const failed = watchFailed(watch);
+    expect(failed.report).toBeNull();
+    watch = watchOpened(failed.watch, h1);
+    expect(step(aliveTick(watch, SETTLE))).toBe('back@h1 1+r !resume');
+  });
 
   it('one episode, end to end: one report each way, however often the watch breaks', () => {
     const reports: string[] = [];

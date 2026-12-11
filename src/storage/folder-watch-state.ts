@@ -247,7 +247,8 @@ export interface Folder {
    *  (`retriesSubs`) the folder is due and counts in `failed`, and each retry tick lists this
    *  folder again, which tries it again (never at once: a name that can never be opened costs
    *  one listing per retry period). One tracked again, before a listing of it is confirmed,
-   *  counts and is retried as itself. A name is forgotten when its folder is added and
+   *  counts and is retried as itself; it starts inside the watch-failure episode the name's
+   *  report opened (`startingWatch`), so a watch that cannot be opened is not reported again. A name is forgotten when its folder is added and
    *  confirmed, or when this folder's listing no longer shows it as a folder. */
   subsToRetry: Set<string>;
   /** Which of this folder's other failures have been reported (a failed listing is its `listing`
@@ -288,12 +289,26 @@ export function retriesSubs(folder: Folder): boolean {
   return false;
 }
 
-/** A folder just added at `rel`: nothing listed, no watch yet (`polled` in polling mode). */
-export function newFolder(rel: string, abs: string, eventsMode: boolean): Folder {
+/** The watch state a folder starts in: `polled` in polling mode; `none` in events mode, except
+ *  for a folder added back under a name its parent remembers (`subsToRetry`), whose report stands
+ *  for an open episode: it starts `down`, so a watch that cannot be opened is not reported again
+ *  at every retry, and once its watch opens and holds, one resume is reported. */
+export function startingWatch(eventsMode: boolean, remembered: boolean): WatchState {
+  if (!eventsMode) return { kind: 'polled' };
+  return remembered ? { kind: 'down', resumed: false } : none;
+}
+
+/** A folder just added at `rel`: nothing listed, no watch yet (`startingWatch`). */
+export function newFolder(
+  rel: string,
+  abs: string,
+  opts: { eventsMode: boolean; remembered: boolean },
+): Folder {
+  const { eventsMode, remembered } = opts;
   return {
     rel,
     abs,
-    watch: eventsMode ? { kind: 'none' } : { kind: 'polled' },
+    watch: startingWatch(eventsMode, remembered),
     identity: null,
     listing: 'unlisted',
     files: new Set(),
