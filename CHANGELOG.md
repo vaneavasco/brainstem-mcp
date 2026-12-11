@@ -13,6 +13,10 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 - `vault_read` and `vault_daily_note_read` declare `_meta["anthropic/maxResultSizeChars"]` (200,000) in
   `tools/list`: Claude Code saves a tool result longer than 50,000 characters to a file unless the
   tool declares it, and a whole-note read can be about 155,000 characters.
+- The Claude Desktop extension has a fourth setting, "Check for changes by scanning (ms)"
+  (`VAULT_WATCH_POLL_MS` for the local server): for a vault on a network drive, where changes
+  made outside Claude can show up late. `0`, the default, is off; the local server brings a
+  value outside 250 to 60,000 to the nearest limit with a warning instead of refusing to start.
 - `brainstem_ping` reports the vault watcher as `index.watch`: `mode` (`events` or `polling`),
   `folders` tracked, and `failed`, the folders it cannot watch right now, whose last listing
   failed or could not be confirmed, or that hold a sub-folder it could not list yet. `failed`
@@ -38,22 +42,30 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 - The vault watcher now holds one OS watch per folder instead of one per file (a vault of about
   37,700 notes in 76 folders needed about 37,800 watches against a Linux per-user limit of 65,536,
   and macOS opened one file per note); chokidar is no longer a dependency. With `VAULT_WATCH_POLL_MS`
-  set, polling is a timed scan of the folders.
+  set, polling is a timed scan of the folders (`0` now means off, as a blank value does; before,
+  `0` was refused at start). One scan of 40,000 notes takes about a quarter of a second on a
+  local disk.
   - A vault folder whose path is gone for a moment (renamed away and back; a drive that takes its
     path with it when it is disconnected, as on macOS and Windows) no longer empties the index:
     the watcher keeps what it knows, reports the error once, and picks the folder up again (with
-    OS events it looks every 30 seconds; in polling mode at the next pass). Where the path stays
-    behind as an empty folder (a Linux mount point after an unmount) the index follows the disk,
-    as before: the notes go, and come back when the drive does. A link or a file left at the vault's path is treated the same way: the first look that
+    OS events it looks again after one second, then every 30 seconds; in polling mode at the next
+    pass). A link or a file left at the vault's path is treated the same way: the first look that
     shows the path is not a real folder marks it lost, nothing below it is read from then on, and
     the watcher picks up again when a real folder is back there.
+  - Where the path stays behind as an empty folder (a Linux mount point after an unmount) the
+    index follows the disk, as before: the notes go, and come back when the drive does. With OS
+    events the watcher looks at the vault folder's path every 30 seconds for that case: Linux
+    sends no event when a drive is mounted over a watched folder, so without the look the
+    watcher would go on watching the empty folder underneath until a restart.
   - A folder it cannot watch (for example at the system's watch limit), or whose watch broke, is
     tried again every 30 seconds and checked meanwhile: notes created, deleted and edited in it
     are reported within those 30 seconds (an edit by its size and modification time, as in
     polling mode), and folders created inside it are tracked. A watch that keeps failing is logged
     once when it fails and once when it works again (code `WATCH_RESUMED`, with one index check),
     not on every retry, however often it breaks. A folder whose listing failed is reported the
-    same way, whether the retry or an event's own listing is the one that works again.
+    same way, whether the retry or an event's own listing is the one that works again. In polling
+    mode a pass that finds the vault folder again, or gets through a folder whose failure it had
+    reported, reports the resume once too.
   - A sub-folder that cannot be listed at the moment it is first seen (it answers gone, or is
     found replaced by another of the same name) is remembered by its parent, counted in
     `index.watch.failed`, reported once, and tried again every 30 seconds until it is watched or
@@ -101,6 +113,11 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 - `vault_append` with a heading and the canvas tools (add a node or an edge, update a node,
   remove) no longer overwrite an edit another program made to the file in the moment between
   reading it and writing it back: they answer `CONFLICT`, even when no `expectedHash` was given.
+  A caller's `expectedHash` is compared with what the tool itself read, before anything is
+  computed from it.
+- A watcher event for a note that could not be read at that moment (gone, or not valid text) no
+  longer takes out of the index what a tool wrote to, or moved onto, that path while the read
+  was under way (the entry was missing until the watcher's next event; 0.9.0 had this too).
 - A tool that checks a note's hash before writing it (a move's link rewrites, the canvas tools,
   `vault_append` at a heading, a write, move or delete with `expectedHash`,
   `vault_create_from_template`) answered `INTERNAL: unexpected error` when the file could not be
