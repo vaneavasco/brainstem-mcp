@@ -28,7 +28,7 @@ All notable changes to brainstem-mcp are recorded here. The format follows
   server from another machine without a tunnel, set `BIND_ADDRESS=0.0.0.0` in `.env` and run
   `./brainstem up` again; an IPv6 address is written in brackets (`[::1]`). `./brainstem up`,
   `status`, `url` and `doctor` reach the app on that address (the health request goes to loopback
-  when it is `0.0.0.0` or `::`); the Docker smoke uses `127.0.0.1`.
+  when it is `0.0.0.0` or `::`).
 - **Breaking:** `vault_search` no longer returns the top-level `matches` list; every hit now comes
   once, grouped per file in `files` (`files[].matches[]` keeps `line` and `text`). The result budget
   measures what is sent, so about twice as many hits fit. A client holding the previous tool list

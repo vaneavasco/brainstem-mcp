@@ -138,10 +138,16 @@ Limits on notes another program writes at the same time:
   and `vault_daily_note_append`'s append, `vault_frontmatter_update`,
   `vault_batch_frontmatter_update`, and `vault_write` with `mergeFrontmatter`) read and write
   within one call; a caller's `expectedHash`, when given, is checked inside that call.
+  `vault_append` with `unique` decides whether the line is already there on a read of its own,
+  made before that call: a line another program adds in between is not lost, but the same line
+  can then be in the note twice.
 - For all of them, what remains is the window between the check (or the read) and the write,
   listed under "Not covered" above: an edit another program makes in it is overwritten.
 - `vault_transaction` does not check at write time yet: an edit made between its checks and its
-  writes is overwritten.
+  writes is overwritten. When a transaction fails part of the way, its rollback puts back the
+  copy it saved of every existing note the transaction was to change, also of those its failed
+  run had not yet reached: an edit another program made to one of them after the transaction's
+  checks is overwritten by the rollback too.
 - A tool that creates a note which must not exist yet (the daily note from its template, a
   canvas's first node, `vault_create_from_template`, `vault_append` on a file that does not exist
   yet) checks and then writes, so another program creating that same file in that instant is
