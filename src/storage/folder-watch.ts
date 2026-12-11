@@ -7,11 +7,14 @@
  *   watch and listing states and their transitions (and the invariants);
  * - folder-watch-look.ts: the reads of folders and the check after each (`Sealed`, `Gate`), and
  *   folder identities;
- * - folder-watch-root.ts: the vault folder's rule (lost, found again, replaced);
+ * - folder-watch-root.ts: the vault folder's rule (lost, found again, replaced, the vault path
+ *   check);
  * - folder-watch-confirm.ts: what a folder turned out to be after a read;
  * - folder-watch-watches.ts: OS watches and their breaks; folder-watch-listing.ts: listings and
  *   bringing a folder in line; folder-watch-flush.ts: events and their flush;
- * - folder-watch-retry.ts: the retry tick (events) and the polling pass.
+ * - folder-watch-retry.ts: the retry tick and the vault path check's timer (events), the polling
+ *   pass;
+ * - folder-watch-testing.ts: the tests' read-only view (imported by this file only).
  */
 import { watch as fsWatch } from 'node:fs';
 import { Confirm } from './folder-watch-confirm.ts';
@@ -36,7 +39,8 @@ export type { WatchDir } from './folder-watch-watches.ts';
 export const WATCH_COALESCE_MS = 100;
 export const POLL_STAT_CONCURRENCY = 32;
 /** Events mode: how long the watcher waits before it tries again a folder that has no OS watch or
- *  whose last listing was not used, or a vault folder that is gone. */
+ *  whose last listing was not used, or a lost vault folder after its first retry (that one comes
+ *  after `WATCH_FIRST_RETRY_MS`). The vault path check runs at the same period. */
 export const WATCH_RETRY_MS = 30_000;
 /** Events mode: a watch that failed (could not be opened, or broke) has to be found alive on this
  *  many consecutive retry ticks after it was opened again before its failure is over; until then
@@ -57,7 +61,8 @@ export interface FolderWatcherOptions {
   watchDir?: WatchDir;
   /** Default WATCH_COALESCE_MS. */
   coalesceMs?: number;
-  /** Events mode: delay of the retry timer. Default WATCH_RETRY_MS; a test seam. */
+  /** Events mode: delay of the retry timer, and the period of the vault path check. Default
+   *  WATCH_RETRY_MS; a test seam. */
   retryMs?: number;
   /** Events mode: delay of the first retry after the vault folder is found lost (never more than
    *  `retryMs`). Default WATCH_FIRST_RETRY_MS; a test seam. */
@@ -75,8 +80,8 @@ const defaultWatchDir: WatchDir = (absDir, listener) =>
  * Watches a vault with one non-recursive OS watch per folder (or a timed scan in polling mode).
  * It only ever lists folders and `lstat`s entries and never opens a file. It never walks into an
  * entry that is a link, and it confirms a folder with `lstat` after reading it and before using
- * what it read there (`Confirm.confirm`, which also says what that does not cover). New names enter only
- * from a folder listing, never from an event's file name. The vault path is held to one rule:
+ * what it read there (`Confirm.confirm`, which also says what that does not cover). New names
+ * enter only from a folder listing, never from an event's file name. The vault path is held to one rule:
  * the first disk call that shows it is not a real directory (gone, a link or a file) marks the
  * vault folder lost, and nothing below it is read until a call shows a directory there again
  * (`VaultRoot`, folder-watch-root.ts; a polling pass starts with an `lstat` of it, a retry tick
@@ -84,13 +89,13 @@ const defaultWatchDir: WatchDir = (absDir, listener) =>
  * the vault folder is lost until the next retry (events mode: the first one after
  * `firstRetryMs`, 1 s, the ones after it every `retryMs`, 30 s; polling: the next pass), with one
  * report and one resume. Another error (EACCES, EIO) does not lose it. In events mode the vault
- * path is also looked at once per retry period whether or not anything is due (`VaultRoot.checkPath`:
- * one `lstat`, its identity compared with the recorded one), so a vault folder replaced with no
- * event on its watch (a drive mounted again over the folder an unmount left at the vault path) is
- * found replaced within a period.
- * A flush lists the folder, except when
- * all of its events since the last flush were of the `change` type and named known entries: those
- * names are `lstat`ed instead (folder-watch-flush.ts). A `rename` event is always answered by a listing.
+ * path is also checked once per retry period whether or not anything is due
+ * (`VaultRoot.checkPath`: one `lstat`, its identity compared with the recorded one), so a vault
+ * folder replaced with no event on its watch (a drive mounted again over the folder an unmount
+ * left at the vault path: inotify(7) sends no event for a mount) is found replaced within a
+ * period. A flush lists the folder, except when all of its events since the last flush were of
+ * the `change` type and named known entries: those names are `lstat`ed instead
+ * (folder-watch-flush.ts). A `rename` event is always answered by a listing.
  *
  * Failure model (events mode; polling mode differs where it says so):
  *
@@ -184,7 +189,7 @@ export class FolderWatcher {
   constructor(options: FolderWatcherOptions) {
     const mode: Mode = options.pollMs == null ? 'events' : 'polling';
     const events = mode === 'events';
-    // Four parts are asked for before they exist (the flush, the vault root, the retry timer):
+    // Three parts are asked for before they exist (the flush, the vault root, the retry timer):
     // each such edge is a closure that runs only once construction is over.
     let flush: Flush | undefined;
     let root: VaultRoot | undefined; // the gate asks it

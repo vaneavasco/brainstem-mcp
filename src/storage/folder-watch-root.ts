@@ -1,13 +1,17 @@
 /**
- * The vault folder's rule, in one place: the first look that shows the vault path is no real
- * directory (gone, a link or a file) marks the vault folder lost, and nothing below it is read,
- * emitted or forgotten until a look shows a directory there again. Another error (EACCES, EIO)
- * never loses it.
+ * The vault folder's rule: the first look that shows the vault path is no real directory (gone,
+ * a link or a file) marks the vault folder lost, and nothing below it is read, emitted or
+ * forgotten until a look shows a directory there again. Another error (EACCES, EIO) never loses
+ * it.
  *
- * Owns: `lost`. It is set by `lose` and cleared by `listingConfirmed` (a confirmed listing of the
- * vault folder), nowhere else. How long a lost vault path waits for its first look is decided
- * here too (`WATCH_FIRST_RETRY_MS`, in `lose`); the looks after it come at the retry period. The other modules ask `lost`, `blocks`, or hand a vault-folder case
- * to one of the methods below, which do nothing for a sub-folder.
+ * Owns: `lost`, set by `lose` and cleared by `listingConfirmed` (a confirmed listing of the vault
+ * folder), nowhere else. Here too: how long a lost vault path waits for its first retry
+ * (`WATCH_FIRST_RETRY_MS`, in `lose`; the ones after it come at the retry period), and the vault
+ * path check once per retry period (`checkPath`; its timer is `Retry`'s). It writes the vault
+ * folder record's `identity` (`noFolderAt`), `watch` (`afterRetryListing`) and `listing`
+ * (replaced). The found-again resume has two halves: events mode's here (`afterRetryListing`),
+ * polling mode's in `Poll.pass`. The other modules ask `lost` and `blocks`, or hand a
+ * vault-folder case to one of the methods below, which do nothing for a sub-folder.
  * May ask: whether the watcher is closed, to report an error, the tracked vault folder record, to
  * close every watch, to compare an identity, to arm the retry timer or run a tick now.
  * Never: reads below the vault path, drops a folder, emits an event.

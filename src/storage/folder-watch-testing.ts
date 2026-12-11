@@ -1,10 +1,12 @@
 /**
- * The watcher as its tests see it: one read-only view of its state, and the two things a test
- * does by hand that otherwise wait on a timer (`fireRetry`, `pass`).
+ * The watcher as its tests see it: one read-only view of its state, and four calls that act: the
+ * three things a test does by hand that otherwise wait on a timer (`fireRetry`, `firePathCheck`,
+ * `pass`), and a wait for the job chain to run out (`drained`).
  *
  * Owns: the map from a watcher to its view. Only `folder-watch.ts` calls `register`;
  * `tests/storage/folder-watch-seam.test.ts` fails if any other source file imports this module.
- * Never: a view changes nothing a watcher decides with, except through those two calls.
+ * Never: a view changes nothing a watcher decides with, except through those four calls, each of
+ * which does what a timer's callback, or a pass run off the chain, does.
  */
 import type { FolderWatcher } from './folder-watch.ts';
 import type { ListingState, Reported, WatchState } from './folder-watch-state.ts';

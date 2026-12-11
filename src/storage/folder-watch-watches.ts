@@ -3,7 +3,8 @@
  *
  * Owns: the function that opens a watch (`watchDir`). A folder's handle and its watch-failure
  * episode live in its `watch`, written here only through the transitions of
- * folder-watch-state.ts (and by `Tree` when it closes watches, `Retry` when it counts a tick).
+ * folder-watch-state.ts (and by `Tree` when it closes watches, `Retry` when it counts a tick,
+ * `VaultRoot` when the vault folder's resume is reported).
  * May ask: the chain (a break is handled by a job), the gate and the folder reads, the
  * identities, the vault folder's rule (a vault path that is no folder is lost there), the
  * confirmation, the stamp helpers, to report, to arm the retry timer, and to queue an event.

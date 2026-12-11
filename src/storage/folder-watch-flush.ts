@@ -5,7 +5,8 @@
  * `rename` event is always answered by a listing.
  *
  * Owns: the queue of events per folder, the flush timer, and `flushing` (a flush job is queued or
- * running; the timer is not armed meanwhile, so at most one flush job is ever on the chain).
+ * running; the timer is not armed meanwhile, so at most one flush job is ever on the chain). It
+ * writes a folder's `reported.entries` (a name its `lstat` found again).
  * May ask: the chain, the gate and the folder reads, the tracked folders, the confirmation, the
  * listing (a refresh, a replaced sub-folder, a forgotten file), whether the vault folder is lost
  * (a flush is skipped then: the retry tick lists everything once it is back), and to report.

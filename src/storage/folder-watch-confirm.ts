@@ -162,7 +162,8 @@ export class Confirm {
 
   /** The folder at `folder.abs` is not the one its watch was opened on (events mode). A folder
    *  found replaced during its own first listing is not looked at again at once (`listedOnce`):
-   *  a sub-folder waits for its parent's next event, the vault folder for the retry timer. */
+   *  a sub-folder is remembered by its parent, which the next retry tick lists again
+   *  (`#retryWithParent`); the vault folder waits for the retry timer. */
   #replaced(folder: Folder): void {
     if (this.#deps.root.replaced(folder)) return;
     this.#deps.tree.drop(folder.rel);

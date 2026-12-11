@@ -2,10 +2,13 @@
  * What comes back on its own: the retry tick of events mode and the pass of polling mode. Both
  * look again at what failed, and both report a recovery once (`WATCH_RESUMED_CODE`).
  *
- * Owns: the retry timer (`Retry`, events mode: armed while the vault folder is lost or a folder is
- * due) and the poll timer (`Poll`). Neither counts for `whenIdle()`; a running tick does (it is a
- * job on the chain), and so does a running pass. `Retry` writes a folder's `watch` (a tick that
- * finds a reopened watch alive) and `reported.pass`; `Poll` writes `reported.pass`.
+ * Owns: in events mode (`Retry`) the retry timer (armed while the vault folder is lost or a folder
+ * is due) and the timer of the vault path check (`VaultRoot.checkPath`, once per retry period,
+ * always armed while the watcher is open, W7); in polling mode (`Poll`) the poll timer. None
+ * counts for `whenIdle()`; a running tick or check does (each is a job on the chain), and so does
+ * a running pass. `Retry` writes a folder's `watch` (a tick that finds a reopened watch alive),
+ * `stamps` (dropped once a reopened watch's listing has compared them) and `reported.pass`;
+ * `Poll` writes `reported.pass`.
  * May ask: the chain, the gate, the tracked folders, the vault folder's rule (a tick or a pass
  * starts by asking it, and stops where it is lost), the watches, the listing, and to report.
  * Never: reads the disk itself.
@@ -68,6 +71,9 @@ export class Retry implements RetryArm {
     this.#set(this.#deps.retryMs);
   }
 
+  /** Arms the timer to fire within `ms`, never later than the retry period (`VaultRoot.lose`
+   *  asks this on a loss, for the first retry): a timer armed to fire later is set again, one due
+   *  sooner is kept. */
   soon(ms: number): void {
     const delay = Math.min(ms, this.#deps.retryMs);
     if (this.#timer && this.#dueAt <= Date.now() + delay) return;
