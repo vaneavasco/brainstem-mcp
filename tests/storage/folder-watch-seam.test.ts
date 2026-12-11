@@ -25,24 +25,26 @@ const DISK_MODULES: Record<string, string> = {
   'folder-watch-watches.ts': 'fs.watch, the OS watch itself (the default watchDir)',
 };
 
-/** Does `text` import a value (not only types) from `node:fs` or `node:fs/promises`, or load it
- *  some other way? */
-function importsFsValue(text: string): boolean {
-  if (/\brequire\(\s*['"](node:)?fs(\/promises)?['"]\s*\)/.test(text)) return true;
-  if (/\bimport\(\s*['"](node:)?fs(\/promises)?['"]\s*\)/.test(text)) return true;
+/** The values (not types) `text` takes from `node:fs` or `node:fs/promises`, by the name they
+ *  have there (`*` for a default, namespace, `require` or dynamic import); empty: none. */
+function fsValueImports(text: string): string[] {
+  const out: string[] = [];
+  if (/\brequire\(\s*['"](node:)?fs(\/promises)?['"]\s*\)/.test(text)) out.push('*');
+  if (/\bimport\(\s*['"](node:)?fs(\/promises)?['"]\s*\)/.test(text)) out.push('*');
   const imports = text.matchAll(/^import\s+([^;]*?)\s+from\s+['"](node:)?fs(\/promises)?['"]/gms);
   for (const [, clause] of imports) {
     const what = (clause ?? '').trim();
     if (what.startsWith('type ')) continue;
     const named = what.match(/^\{([^}]*)\}$/s);
-    if (!named) return true; // a default or namespace import
-    const values = (named[1] ?? '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter((s) => s !== '' && !s.startsWith('type '));
-    if (values.length > 0) return true;
+    if (!named) {
+      out.push('*'); // a default or namespace import
+      continue;
+    }
+    for (const spec of (named[1] ?? '').split(',').map((x) => x.trim())) {
+      if (spec !== '' && !spec.startsWith('type ')) out.push(spec.split(/\s+as\s+/)[0] as string);
+    }
   }
-  return false;
+  return out;
 }
 
 describe('the watcher test seam', () => {
@@ -68,11 +70,16 @@ describe('the watcher test seam', () => {
     const touching: string[] = [];
     for (const file of watcherFiles) {
       const text = await fs.readFile(file, 'utf8');
-      if (importsFsValue(text)) touching.push(path.basename(file));
+      if (fsValueImports(text).length > 0) touching.push(path.basename(file));
       // A named import from `node:fs/promises` would escape the tests' spies on `fs.promises`.
       expect(text, path.basename(file)).not.toMatch(/['"](node:)?fs\/promises['"]/);
       expect(text, path.basename(file)).not.toMatch(/\b[a-zA-Z]+Sync\s*\(/);
     }
     expect(touching.sort()).toEqual(Object.keys(DISK_MODULES).sort());
+  });
+
+  it('folder-watch-watches.ts takes only fs.watch from node:fs, per call', async () => {
+    const text = await fs.readFile(path.join(src, 'storage', 'folder-watch-watches.ts'), 'utf8');
+    expect(fsValueImports(text)).toEqual(['watch']);
   });
 });
