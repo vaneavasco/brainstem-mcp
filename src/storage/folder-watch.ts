@@ -696,7 +696,6 @@ export class FolderWatcher {
     }
     const probes = await this.stampAll(folder, listing);
     if (!this.maySee(folder) || (await this.confirm(folder)) !== 'real') return null;
-    if (!this.maySee(folder)) return null;
     folder.unconfirmed = false;
     folder.listed = true;
     if (folder.rel === '') this.rootLost = false; // polling: the pass found the root again
@@ -807,7 +806,6 @@ export class FolderWatcher {
     const survey = await this.survey(folder);
     if (!survey || !this.maySee(folder)) return;
     for (const [name, kind] of survey.listing) {
-      if (!this.goesOn(folder)) return; // before `subs.add`: the tree stays whole
       const entryRel = childRel(rel, name);
       if (kind === 'file') {
         const stamp = survey.stamps ? survey.stamps.get(name) : NO_STAMP;
