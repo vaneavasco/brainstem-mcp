@@ -132,20 +132,22 @@ const CASES: { seed: number; mode: 'mixed' | 'tools' }[] = [
   { seed: 13, mode: 'tools' },
 ];
 const OPS = 50;
-// What each seed makes today (the same every run, 50 operations): moves 3 to 9, folder moves 1 to 9,
-// writes 5 to 14 (a few of them the closing steps), deletes 5 to 9, appends 3 to 9. Per seed the
-// minimum is about half of the smallest; folder moves are too few in seed 1 for more than one, so
-// the folder moves of all seeds together are asserted too (32 today).
-const MIN_DONE: Record<string, number> = {
-  vault_move: 2,
-  folder_move: 1,
-  vault_write: 4,
-  vault_delete: 3,
-  vault_append: 2,
+// What the tools did, counted per mix over all its seeds and asserted once at the end (afterAll),
+// not per seed. A disk that ignores case (macOS and Windows by default) changes the run: the
+// fixtures `Gamma.md` and `gamma.md` are one file, so every list the generator picks from differs,
+// and a write or a move between two spellings of one name is refused where Linux accepts it. A
+// per-seed count that holds here with a margin of one could fail there with nothing wrong; a total
+// over three seeds, at a third of today's (rounded down), still catches a tool that always
+// answers an error.
+type Mix = 'mixed' | 'tools';
+const MIN_TOTALS: Record<Mix, Record<string, number>> = {
+  // today: moves 12, folder moves 9, writes 12, deletes 21, appends 18
+  mixed: { vault_move: 4, folder_move: 3, vault_write: 4, vault_delete: 7, vault_append: 6 },
+  // today: moves 19, folder moves 23, writes 28, deletes 19, appends 21
+  tools: { vault_move: 6, folder_move: 7, vault_write: 9, vault_delete: 6, vault_append: 7 },
 };
-const MIN_FOLDER_MOVES_ALL = 15;
-let folderMovesAll = 0;
-let casesRun = 0;
+const totals: Record<Mix, Record<string, number>> = { mixed: {}, tools: {} };
+const casesRun: Record<Mix, number> = { mixed: 0, tools: 0 };
 const NAMES = ['alpha', 'beta', 'Gamma', 'gamma', 'delta', 'eps', 'zeta', 'hub'];
 const FOLDERS = ['a', 'b', 'c/d', 'e'];
 
@@ -244,8 +246,8 @@ describe('tool moves, folder moves and outside churn against a rebuild', () => {
 
         // The mix may legitimately be refused, for these reasons only: NOT_FOUND, the note (or its
         // folder) was removed or moved by another step; ALREADY_EXISTS, a move's destination was
-        // taken by another step; CONFLICT, the case-difference guard of the adapter
-        // (`assertNoCaseConflict`): NAMES holds both `Gamma` and `gamma`, so a write or a move to
+        // taken by another step; CONFLICT, on a disk that ignores case only (none
+        // on Linux), the adapter's case-difference guard (`assertNoCaseConflict`): NAMES holds both `Gamma` and `gamma`, so a write or a move to
         // `c/d/Gamma.md` beside an existing `c/d/gamma.md` is refused. (No call passes
         // `expectedHash`, so there is no hash CONFLICT.) Any other error is a failure of the tool.
         const LEGITIMATE = new Set(['NOT_FOUND', 'ALREADY_EXISTS', 'CONFLICT']);
@@ -266,6 +268,14 @@ describe('tool moves, folder moves and outside churn against a rebuild', () => {
             `${name} ${JSON.stringify(args)}: ${text(result)}`,
           ).toBe(true);
           return false;
+        };
+
+        // The closing steps' own calls are fixed: under `close/` no name differs from another only
+        // by case, and each writes a path that is new or the real spelling of an existing note, so
+        // on any disk they cannot be refused. They must succeed.
+        const must = async (name: string, args: Record<string, unknown>): Promise<void> => {
+          const result = await h.call(name, args);
+          expect(result.isError, `${name} ${JSON.stringify(args)}: ${text(result)}`).not.toBe(true);
         };
 
         const notes = async (): Promise<string[]> =>
@@ -345,7 +355,9 @@ describe('tool moves, folder moves and outside churn against a rebuild', () => {
         // on: a quiet that is too short only weakens what the closing steps can catch.
         const quiet = async (): Promise<void> => {
           let last = -1;
-          for (let still = 0; still < 2; ) {
+          // Bounded by its own number of looks, after which it simply goes on: going on early only
+          // weakens what the closing steps can catch, never makes a green run wrong.
+          for (let still = 0, looks = 0; still < 2 && looks < 20; looks += 1) {
             await new Promise((resolve) => setTimeout(resolve, 70));
             still = h.runtime.index.version === last ? still + 1 : 0;
             last = h.runtime.index.version;
@@ -369,8 +381,8 @@ describe('tool moves, folder moves and outside churn against a rebuild', () => {
         };
         let anchor = anchored();
         if (!anchor) {
-          await call('vault_write', { path: 'close/target.md', content: '# T\n## S0\n' });
-          await call('vault_write', { path: 'close/linker.md', content: '[[target#S0]]\n' });
+          await must('vault_write', { path: 'close/target.md', content: '# T\n## S0\n' });
+          await must('vault_write', { path: 'close/linker.md', content: '[[target#S0]]\n' });
           await settle();
           anchor = anchored();
         }
@@ -387,24 +399,23 @@ describe('tool moves, folder moves and outside churn against a rebuild', () => {
           at >= 0
             ? lines.map((l, n) => (n === at ? `plain ${heading}` : l)).join('\n') // it goes away
             : `${before}\n## ${heading}\n`; // or comes back
-        await call('vault_write', { path: target, content: changed });
+        await must('vault_write', { path: target, content: changed });
         await settle();
         expect(h.runtime.graph.stats().rebuilds).toBe(rebuildsBefore);
 
         // (b) a note appears under a name an unresolved link already points at
-        await call('vault_write', { path: 'close/linker2.md', content: '[[closeghost]]\n' });
+        await must('vault_write', { path: 'close/linker2.md', content: '[[closeghost]]\n' });
         await settle();
         await quiet();
         expect(h.runtime.graph.unresolved().some((u) => u.link.target === 'closeghost')).toBe(true);
-        await call('vault_write', { path: 'close/closeghost.md', content: '# G\n' });
+        await must('vault_write', { path: 'close/closeghost.md', content: '# G\n' });
         await settle();
 
         // the tools did their work: a tool that always answered a legitimate-looking error would
         // leave the index and the graph equal to a rebuild and this test green
-        folderMovesAll += done.folder_move ?? 0;
-        casesRun += 1;
-        for (const [kind, least] of Object.entries(MIN_DONE)) {
-          expect(done[kind] ?? 0, `successful ${kind}`).toBeGreaterThanOrEqual(least);
+        casesRun[mode] += 1;
+        for (const [kind, n] of Object.entries(done)) {
+          totals[mode][kind] = (totals[mode][kind] ?? 0) + n;
         }
 
         expect(pairs(h.runtime.index)).toEqual(pairs(fresh));
@@ -440,10 +451,12 @@ describe('tool moves, folder moves and outside churn against a rebuild', () => {
   );
 
   afterAll(() => {
-    // only when every case ran (a run filtered to one seed has no total to speak of)
-    if (casesRun === CASES.length)
-      expect(folderMovesAll, 'folder moves of all seeds').toBeGreaterThanOrEqual(
-        MIN_FOLDER_MOVES_ALL,
-      );
+    // only for a mix whose cases all ran (a run filtered to one seed has no total to speak of)
+    for (const mix of ['mixed', 'tools'] as const) {
+      if (casesRun[mix] !== CASES.filter((c) => c.mode === mix).length) continue;
+      for (const [kind, least] of Object.entries(MIN_TOTALS[mix])) {
+        expect(totals[mix][kind] ?? 0, `${mix}: successful ${kind}`).toBeGreaterThanOrEqual(least);
+      }
+    }
   });
 });
