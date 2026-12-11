@@ -136,6 +136,8 @@ export function buildManifest(
           VAULT_TIMEZONE: '${user_config.timezone}',
           // biome-ignore lint/suspicious/noTemplateCurlyInString: MCPB placeholder, not JS
           DAILY_NOTES_FOLDER: '${user_config.daily_notes_folder}',
+          // biome-ignore lint/suspicious/noTemplateCurlyInString: MCPB placeholder, not JS
+          VAULT_WATCH_POLL_MS: '${user_config.watch_poll_ms}',
         },
       },
     },
@@ -173,6 +175,16 @@ export function buildManifest(
           'Vault-relative folder daily notes are read from and appended to (e.g. Daily). Leave blank for the vault root.',
         required: false,
         default: '',
+      },
+      watch_poll_ms: {
+        type: 'number',
+        title: 'Check for changes by scanning (ms)',
+        description:
+          'Only for a vault on a network drive or a cloud-synced folder, where changes made outside Claude can show up late or not at all. Then type 2000: the vault is scanned every 2 seconds (any value from 250 to 60000). 0 turns it off, which is right for a folder on this computer.',
+        required: false,
+        default: 0,
+        min: 0,
+        max: 60_000,
       },
     },
     compatibility: {

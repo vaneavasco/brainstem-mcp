@@ -433,3 +433,55 @@ describe('loadVaultConfig', () => {
     }
   });
 });
+
+describe('VAULT_WATCH_POLL_MS: blank and 0 are off, and the two loaders treat the rest differently', () => {
+  it('the strict loader of the HTTP server accepts blank and 0 as off, and a value in range', () => {
+    expect(loadConfig(baseEnv({ VAULT_WATCH_POLL_MS: '' })).watchPollMs).toBeNull();
+    expect(loadConfig(baseEnv({ VAULT_WATCH_POLL_MS: '0' })).watchPollMs).toBeNull();
+    expect(loadConfig(baseEnv({ VAULT_WATCH_POLL_MS: '250' })).watchPollMs).toBe(250);
+    expect(loadConfig(baseEnv({ VAULT_WATCH_POLL_MS: '60000' })).watchPollMs).toBe(60_000);
+  });
+
+  it('the strict loader still refuses a value out of range or not a whole number', () => {
+    for (const bad of ['249', '60001', '-5', '1.5', 'soon']) {
+      expect(() => loadConfig(baseEnv({ VAULT_WATCH_POLL_MS: bad })), bad).toThrow(
+        /VAULT_WATCH_POLL_MS/,
+      );
+    }
+  });
+
+  it('the stdio loader: blank, 0 and unset are off, without a warning', () => {
+    for (const value of [undefined, '', '0']) {
+      const cfg = loadVaultConfig({ VAULT_PATH: '/tmp/v', VAULT_WATCH_POLL_MS: value });
+      expect(cfg.watchPollMs, String(value)).toBeNull();
+      expect(cfg.warnings, String(value)).toEqual([]);
+    }
+  });
+
+  it('the stdio loader keeps a value in range', () => {
+    const cfg = loadVaultConfig({ VAULT_PATH: '/tmp/v', VAULT_WATCH_POLL_MS: '2000' });
+    expect(cfg.watchPollMs).toBe(2000);
+    expect(cfg.warnings).toEqual([]);
+  });
+
+  it('the stdio loader: below 250 becomes 250, above 60,000 becomes 60,000, each with a warning', () => {
+    const low = loadVaultConfig({ VAULT_PATH: '/tmp/v', VAULT_WATCH_POLL_MS: '100' });
+    expect(low.watchPollMs).toBe(250);
+    expect(low.warnings).toHaveLength(1);
+    expect(low.warnings[0]).toMatch(/VAULT_WATCH_POLL_MS.*100.*250/);
+    const high = loadVaultConfig({ VAULT_PATH: '/tmp/v', VAULT_WATCH_POLL_MS: '90000' });
+    expect(high.watchPollMs).toBe(60_000);
+    expect(high.warnings[0]).toMatch(/VAULT_WATCH_POLL_MS.*90000.*60000/);
+  });
+
+  it('the stdio loader: a value that is not a whole number means off, with a warning', () => {
+    // the last one is an install form's placeholder that was never filled in
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: a literal placeholder, not JS
+    for (const bad of ['1.5', 'soon', '${user_config.watch_poll_ms}']) {
+      const cfg = loadVaultConfig({ VAULT_PATH: '/tmp/v', VAULT_WATCH_POLL_MS: bad });
+      expect(cfg.watchPollMs, bad).toBeNull();
+      expect(cfg.warnings, bad).toHaveLength(1);
+      expect(cfg.warnings[0], bad).toMatch(/VAULT_WATCH_POLL_MS.*off/);
+    }
+  });
+});

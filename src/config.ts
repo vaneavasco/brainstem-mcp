@@ -62,6 +62,10 @@ export class ConfigError extends Error {
   }
 }
 
+/** The bounds of `VAULT_WATCH_POLL_MS`, in ms: every pass lists the whole vault. */
+const MIN_WATCH_POLL_MS = 250;
+const MAX_WATCH_POLL_MS = 60_000;
+
 const EnvSchema = z.object({
   // Optional at the schema level: loadConfig enforces its requiredness separately (see
   // REQUIRED below), and loadVaultConfig — which parses this same schema for a subset of keys —
@@ -79,7 +83,16 @@ const EnvSchema = z.object({
     .int()
     .min(3600)
     .default(90 * 24 * 3600),
-  VAULT_WATCH_POLL_MS: z.coerce.number().int().min(250).max(60_000).optional(),
+  // Blank (stripped before parsing) and 0 mean off: the Claude Desktop extension passes its
+  // setting's default, 0, which has to start the server in OS-events mode.
+  VAULT_WATCH_POLL_MS: z.coerce
+    .number()
+    .int()
+    .refine((ms) => ms === 0 || (ms >= MIN_WATCH_POLL_MS && ms <= MAX_WATCH_POLL_MS), {
+      message: `must be 0 (off) or between ${MIN_WATCH_POLL_MS} and ${MAX_WATCH_POLL_MS} ms`,
+    })
+    .transform((ms) => (ms === 0 ? undefined : ms))
+    .optional(),
   VAULT_RECONCILE_MS: z.coerce
     .number()
     .int()
@@ -313,6 +326,34 @@ export interface VaultConfig {
   warnings: string[];
 }
 
+/** `VAULT_WATCH_POLL_MS` as the stdio server reads it: unset, blank and 0 are off; a value that is
+ *  not a whole number is off with a warning; one below the minimum or above the maximum is
+ *  clamped to it with a warning. */
+function lenientWatchPollMs(raw: string | undefined, warnings: string[]): number | null {
+  if (raw === undefined) return null;
+  const ms = Number(raw.trim());
+  if (!Number.isInteger(ms)) {
+    warnings.push(
+      `VAULT_WATCH_POLL_MS must be a whole number of milliseconds (0 is off); "${raw}" is not, so polling is off`,
+    );
+    return null;
+  }
+  if (ms === 0) return null;
+  if (ms < MIN_WATCH_POLL_MS) {
+    warnings.push(
+      `VAULT_WATCH_POLL_MS is at least ${MIN_WATCH_POLL_MS}; ${ms} was raised to ${MIN_WATCH_POLL_MS}`,
+    );
+    return MIN_WATCH_POLL_MS;
+  }
+  if (ms > MAX_WATCH_POLL_MS) {
+    warnings.push(
+      `VAULT_WATCH_POLL_MS is at most ${MAX_WATCH_POLL_MS}; ${ms} was lowered to ${MAX_WATCH_POLL_MS}`,
+    );
+    return MAX_WATCH_POLL_MS;
+  }
+  return ms;
+}
+
 /** The env keys `loadVaultConfig` reads. Everything else (`PUBLIC_URL`, `OWNER_SECRET`, tunnel
  *  settings, …) is left out of the object handed to `EnvSchema.safeParse` below, so a value that
  *  happens to be malformed there (a leftover `.env` sourced into the same shell, say) can never
@@ -349,6 +390,10 @@ export function loadVaultConfig(
   const cleaned = Object.fromEntries(
     Object.entries(env).filter(([key, v]) => v !== '' && VAULT_ENV_KEYS.has(key)),
   );
+  // Lenient like the timezone: the value comes from an install form a person fills in.
+  const warnings: string[] = [];
+  const watchPollMs = lenientWatchPollMs(cleaned.VAULT_WATCH_POLL_MS, warnings);
+  delete cleaned.VAULT_WATCH_POLL_MS;
   const parsed = EnvSchema.safeParse(cleaned);
   if (!parsed.success) {
     const invalid = [...new Set(parsed.error.issues.map((issue) => String(issue.path[0])))];
@@ -358,11 +403,13 @@ export function loadVaultConfig(
   if (!d.VAULT_PATH) {
     throw new ConfigError(['VAULT_PATH'], [], 'pass --vault <path>, or set VAULT_PATH');
   }
-  const { vaultSettings, warnings } = buildVaultSettings(d, true);
+  const built = buildVaultSettings(d, true);
+  const { vaultSettings } = built;
+  warnings.unshift(...built.warnings);
   return {
     vaultPath: d.VAULT_PATH,
     vaultSettings,
-    watchPollMs: d.VAULT_WATCH_POLL_MS ?? null,
+    watchPollMs,
     maxBinaryBytes: d.MAX_BINARY_BYTES ?? MAX_BINARY_BYTES,
     reconcileMs: d.VAULT_RECONCILE_MS,
     logLevel: d.LOG_LEVEL,
