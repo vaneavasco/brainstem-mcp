@@ -128,5 +128,12 @@ Not covered:
   own path check still refuses to read through a link that leads outside the vault or into
   `_brainstem/`.
 
+Limits on notes another program writes at the same time: every tool that changes an existing note
+writes with the hash of what it read, so an edit another program made in between is answered with
+`CONFLICT`, not overwritten; `vault_transaction` does not yet (an edit made between its check and
+its write is overwritten). A tool that creates a note which must not exist yet (the daily note from
+its template, a canvas's first node, `vault_create_from_template`) checks and then writes, so
+another program creating that same file in that instant is overwritten.
+
 Not run, which is a statement about testing and not a known hole: the HTTP server in Docker
 Desktop on Windows and on macOS.
