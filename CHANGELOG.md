@@ -14,9 +14,11 @@ All notable changes to brainstem-mcp are recorded here. The format follows
   `tools/list`: Claude Code saves a tool result longer than 50,000 characters to a file unless the
   tool declares it, and a whole-note read can be about 155,000 characters.
 - `brainstem_ping` reports the vault watcher as `index.watch`: `mode` (`events` or `polling`),
-  `folders` tracked, and `failed`, the folders it cannot watch right now or whose last listing
-  failed or could not be confirmed. `failed` equal to `folders` means the vault folder itself is
-  unreachable, or no folder can be watched at all (for example at the system's watch limit). A
+  `folders` tracked, and `failed`, the folders it cannot watch right now, whose last listing
+  failed or could not be confirmed, or that hold a sub-folder it could not list yet. `failed`
+  equal to `folders` means every folder counts: the vault folder itself is unreachable, no folder
+  can be watched at all (for example at the system's watch limit), or, in a small vault, its only
+  sub-folder cannot be listed. A
   watcher error is now logged as one warning line with the error's code only, as `errorCode`
   (never a path; at most once per code per reconcile gap), before the index reconciles; when
   watching resumes, one info line says so.
@@ -40,14 +42,20 @@ All notable changes to brainstem-mcp are recorded here. The format follows
   - A vault folder that disappears for a moment (renamed away and back, a drive remounting) no
     longer empties the index: the watcher keeps what it knows, reports the error once, and picks
     the folder up again (with OS events it looks every 30 seconds; in polling mode at the next
-    pass). A link or a file left at the vault's path is treated the same way: the watcher never
-    follows it, and it picks up again when a real folder is back there.
+    pass). A link or a file left at the vault's path is treated the same way: the first look that
+    shows the path is not a real folder marks it lost, nothing below it is read from then on, and
+    the watcher picks up again when a real folder is back there.
   - A folder it cannot watch (for example at the system's watch limit), or whose watch broke, is
     tried again every 30 seconds and checked meanwhile: notes created, deleted and edited in it
     are reported within those 30 seconds (an edit by its size and modification time, as in
     polling mode), and folders created inside it are tracked. A watch that keeps failing is logged
     once when it fails and once when it works again (code `WATCH_RESUMED`, with one index check),
-    not on every retry, however often it breaks.
+    not on every retry, however often it breaks. A folder whose listing failed is reported the
+    same way, whether the retry or an event's own listing is the one that works again.
+  - A sub-folder that cannot be listed at the moment it is first seen (it answers gone, or is
+    found replaced by another of the same name) is remembered by its parent, counted in
+    `index.watch.failed`, reported once, and tried again every 30 seconds until it is watched or
+    no longer there.
   - With OS events, a folder replaced by another of the same name is noticed: the old content is
     reported deleted, the new content created, and the new folder is watched.
   - With OS events, a rename always has its folder listed again, so a rename the system reports
@@ -96,6 +104,13 @@ All notable changes to brainstem-mcp are recorded here. The format follows
   `vault_create_from_template`) answered `INTERNAL: unexpected error` when the file could not be
   read at that moment (another program holding it, no permission). It now answers
   `IO: Could not read <path>.`, and a move lists that note in `failed` and goes on with the others.
+- A `vault_write` of text that starts with a byte order mark answered a hash that no read of the
+  note reproduces, so that hash failed as `expectedHash` on the next write (`CONFLICT`; every
+  earlier version). A write now answers the content and hash a read of the file gives; the file
+  itself holds what was written.
+- A `vault_search` whose results are cut and that has hits now carries a `hint`, as a search with
+  no hits already did: it names what cut the result (the `limit`, the result size or the scan
+  limit) and how to narrow the search.
 - A note changed while the server was starting, after the index was filled and before the
   watcher was ready, could stay stale until the first timed check five minutes later: the server
   now checks the index once more as soon as the watcher has finished its first scan.
