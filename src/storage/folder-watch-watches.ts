@@ -52,7 +52,7 @@ export interface WatchesDeps {
   events: boolean;
   watchDir: WatchDir;
   chain: Chain;
-  outlet: Pick<Outlet, 'fail'>;
+  outlet: Pick<Outlet, 'fail' | 'failEntry'>;
   gate: Gate;
   reads: Pick<Reads, 'self' | 'stampAll'>;
   identity: Pick<Identity, 'of'>;
@@ -138,7 +138,8 @@ export class Watches {
 
   /** The job of a break: takes the stamps (without a watch the folder is compared by them, so an
    *  edit from here on shows at the next tick), confirms the folder, and opens the episode,
-   *  reporting the break once per episode; when the confirmation failed too, its own report
+   *  reporting the break once per episode, and each file whose stamp could not be taken once;
+   *  when the confirmation failed too, its own report
    *  stands for it. False when it ended before that: the folder was dropped, or the vault folder
    *  lost or replaced, which deals with it. */
   async #handleBreak(folder: Folder, error: unknown): Promise<boolean> {
@@ -153,7 +154,16 @@ export class Watches {
     if (stamped.kind !== 'seen') return false;
     const confirmed = gate.open(folder, 'tracked', await confirm.confirm(folder));
     if (confirmed.kind !== 'seen' || confirmed.value === 'handled') return false;
-    if (confirmed.value === 'real' && stamped.value) recordStamps(folder, stamped.value);
+    if (confirmed.value === 'real' && stamped.value) {
+      recordStamps(folder, stamped.value);
+      // A file whose stamp could not be taken is reported once (and counts as changed when a
+      // listing finds it again: there is no stamp to compare it with).
+      for (const [name, probe] of stamped.value) {
+        if (probe.state === 'error' && folder.files.has(name)) {
+          outlet.failEntry(folder, name, probe.error);
+        }
+      }
+    }
     const step = breakHandled(folder.watch, confirmed.value === 'real');
     folder.watch = step.watch;
     if (step.report) outlet.fail(error);
