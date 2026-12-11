@@ -207,12 +207,12 @@ export function resumeReported(watch: WatchState): WatchState {
  * A folder, events mode:
  * - F1. Its watch is not `broken`: the job that handles a break always ends that state.
  * - F2. A `back` watch has held fewer than `settleTicks` ticks, and above 0 only once `resumed`.
- * - F4. Every stamp is of a known file (`stamps` has no name `files` lacks).
- * - F5. `stamps` kept with a live watch only while its listing is unconfirmed: the tick that
+ * - F3. Every stamp is of a known file (`stamps` has no name `files` lacks).
+ * - F4. `stamps` kept with a live watch only while its listing is unconfirmed: the tick that
  *   opened the watch again could not use its listing, so the folder is due, and the next
  *   confirmed listing of it (a tick's, or a flush's if one comes first) compares and drops the
  *   stamps.
- * - F6. A folder other than the root that was never listed (`listedOnce`) knows no files and no
+ * - F5. A folder other than the root that was never listed (`listedOnce`) knows no files and no
  *   sub-folders (the root keeps what it knew when it is found replaced).
  *
  * `stats().failed` counts the folders whose watch is missing, whose listing is unconfirmed, or

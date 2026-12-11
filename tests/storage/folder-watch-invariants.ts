@@ -129,18 +129,18 @@ export function invariantViolations(watcher: FolderWatcher, counts?: WatchCounts
         bad('F2', `"${f.rel}": held ${held}, resumed ${resumed}`);
       }
     }
-    // F4
+    // F3
     for (const name of f.stamps?.keys() ?? []) {
-      if (!f.files.has(name)) bad('F4', `"${f.rel}/${name}" has a stamp, not a known file`);
+      if (!f.files.has(name)) bad('F3', `"${f.rel}/${name}" has a stamp, not a known file`);
+    }
+    // F4
+    if (f.stamps && liveHandle(f.watch) && !unconfirmed(f)) {
+      bad('F4', `"${f.rel}" is stamped with a live watch and a confirmed listing`);
     }
     // F5
-    if (f.stamps && liveHandle(f.watch) && !unconfirmed(f)) {
-      bad('F5', `"${f.rel}" is stamped with a live watch and a confirmed listing`);
-    }
-    // F6
     const neverListed = f.listing === 'unlisted' || f.listing === 'unlistedFailed';
     if (f.rel !== '' && neverListed && (f.files.size > 0 || f.subs.size > 0)) {
-      bad('F6', `"${f.rel}" knows entries without a confirmed listing`);
+      bad('F5', `"${f.rel}" knows entries without a confirmed listing`);
     }
   }
   return out;

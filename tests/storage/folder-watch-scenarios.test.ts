@@ -60,7 +60,7 @@ const SEEDS = Number(process.env.FOLDER_WATCH_SEEDS ?? 12);
 /** Seeds run by default besides the first `SEEDS`, each for a case the first dozen miss (found
  *  by deeper runs with the protection in question removed, with listings in seed order):
  *  - 1177, 1379 (events): a flush confirms a listing the reopening tick could not use (its stamps
- *    must go, F5);
+ *    must go, F4);
  *  - 668 (events): a link takes the vault path between a confirmation's two re-reads of its
  *    identity;
  *  - 77, 249 (events): the `lstat` before the vault folder's watch shows no folder (a one-time
