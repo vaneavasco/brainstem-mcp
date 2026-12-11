@@ -64,8 +64,9 @@ const PingOutput = z.looseObject({
     indexed: z.number(),
     /** Notes the current fill found to index; 0 until the initial listing finishes. */
     total: z.number(),
-    /** Notes the background build could not read (no permission, a lock held by another program, not UTF-8). They are in
-     *  neither `indexed` nor `notes`; the reconcile pass picks up the ones that become readable. */
+    /** Notes the background build could not read (no permission, a lock held by another
+     *  program, not UTF-8). They are in neither `indexed` nor `notes`; the reconcile pass picks
+     *  up the ones that become readable. */
     unreadable: z.number().optional(),
     /** The vault watcher while one runs: `events` (an OS watch per folder; on Windows they
      *  share one recursive OS watch on the vault folder) or `polling`;

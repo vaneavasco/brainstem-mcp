@@ -90,7 +90,8 @@ export interface LocalFSOptions {
    *  on-disk spelling. For tests only, together with `caseInsensitive: true`. */
   realpathNative?: (absPath: string) => Promise<string>;
   /** Replaces the stat that learns a folder's identity (device + file number) for the check that
-   *  recognises the reserved folder under another name. `null` means no identity. For tests only. */
+   *  recognises the reserved folder under another name. `null` means no identity. For tests
+   *  only. */
   identityOf?: (absPath: string) => Promise<FileIdentity | null>;
   /** Replaces the folder listing (`fs.readdir`) the short-name check compares a typed component
    *  against. For tests only: it lets a disk that hides short names from its listings be faked. */
@@ -139,11 +140,11 @@ function flipCase(name: string): string | null {
  * Detects, once, and without writing anything (a read-only vault must stay read-only), whether
  * the filesystem holding the vault folds letter case. Stats a case-flipped spelling of a name
  * already known to exist and compares dev+ino with the original: the same file both times means
- * the OS folded the case. Tries the vault root's own last segment first, then — a root name with
- * no letter to flip, e.g. a hash or a number — the first directory entry that has one. Undecidable
- * (no letter anywhere, or the stat failed for an unrelated reason) assumes case-insensitive on
- * win32/darwin and case-sensitive elsewhere, the same default the real end-to-end proof (the
- * macOS/Windows CI legs) then either confirms or corrects.
+ * the OS folded the case. Tries the vault root's own last segment first, then — a root name
+ * with no letter to flip, e.g. a hash or a number — the first directory entry that has one.
+ * Undecidable (no letter anywhere, or the stat failed for an unrelated reason) assumes
+ * case-insensitive on win32/darwin and case-sensitive elsewhere, the same default the real
+ * end-to-end proof (the macOS/Windows CI legs) then either confirms or corrects.
  */
 async function detectCaseInsensitive(root: string): Promise<boolean> {
   const probe = async (dir: string, name: string): Promise<boolean | null> => {
@@ -219,8 +220,9 @@ function isUnreadableFolderError(error: unknown): boolean {
 /** Windows can report any of these for a rename into (or over) a directory another program (a
  *  sync client, an antivirus scan) still holds a handle inside: none of them mean the rename is
  *  wrong, only that it needs a moment. (The vault watcher holds no handle below the vault folder
- *  there: its folders share one OS watch on the vault folder.) Named platform-neutrally because nothing here is Windows-specific,
- *  even though only Windows is expected to ever actually hit it. */
+ *  there: its folders share one OS watch on the vault folder.) Named platform-neutrally because
+ *  nothing here is Windows-specific, even though only Windows is expected to ever actually hit
+ *  it. */
 function isRetryableRenameError(error: unknown): boolean {
   const code =
     typeof error === 'object' && error !== null ? (error as { code?: string }).code : undefined;
@@ -245,9 +247,10 @@ async function renameWithRetry(from: string, to: string): Promise<void> {
   }
 }
 
-/** Every regular file under `dir`, keyed by its path relative to `dir`, valued by its size — cheap
- *  enough to call twice (source and copy) and specific enough to catch a copy that silently
- *  dropped or truncated a file, without hashing every byte of a folder that may hold attachments. */
+/** Every regular file under `dir`, keyed by its path relative to `dir`, valued by its size —
+ *  cheap enough to call twice (source and copy) and specific enough to catch a copy that
+ *  silently dropped or truncated a file, without hashing every byte of a folder that may hold
+ *  attachments. */
 /** Every file under `dir`, relative path → SHA-256 of its bytes. */
 async function collectFileHashes(dir: string, base = dir): Promise<Map<string, string>> {
   const out = new Map<string, string>();
@@ -744,7 +747,8 @@ export class LocalFSAdapter implements StorageAdapter {
     return this.hashForBytes(p, bytes);
   }
 
-  /** Same rule `hashOf` documents: decoded text when the bytes are valid UTF-8, raw bytes otherwise. */
+  /** Same rule `hashOf` documents: decoded text when the bytes are valid UTF-8, raw bytes
+   *  otherwise. */
   private hashForBytes(p: string, bytes: Uint8Array): string {
     try {
       return sha256hex(this.decodeText(p, bytes));
