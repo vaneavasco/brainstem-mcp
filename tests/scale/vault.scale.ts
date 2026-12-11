@@ -179,6 +179,19 @@ const t4 = performance.now();
 const movePlan = replanInLock(tc, firstPlan, []);
 const planAfterWriteMs = performance.now() - t4;
 const planSources = movePlan.rewritesBySource.size;
+// An ordinary single-note move (a few backlinks), for what the scan under the lock costs there.
+const oneFirst = await planMove(tc, 'area-007/working-note-00007.md', 'moved/one.md', [], undefined);
+const t6 = performance.now();
+replanInLock(tc, oneFirst, []);
+const notePlanMs = performance.now() - t6;
+// A folder move: one of the 200 folders (200 notes), planned before and under the lock.
+const inFolder = runtime.index.all().filter((e) => e.path.startsWith('area-007/'));
+const underFolder = inFolder.map((e) => ({ path: e.path, kind: 'note' }));
+const folderFirst = await planMove(tc, 'area-007', 'moved-area', underFolder, undefined);
+const t5 = performance.now();
+const folderPlan = replanInLock(tc, folderFirst, underFolder);
+const folderPlanMs = performance.now() - t5;
+const folderSources = folderPlan.rewritesBySource.size;
 // Every entry replaced (an external tool or a sync client rewriting the vault) with no graph
 // query in between: what the graph keeps of the replaced entries until its next query.
 const beforeChurn = heap();
@@ -186,7 +199,7 @@ for (const e of runtime.index.all()) runtime.index.upsert({ ...structuredClone(e
 const churnGrowth = heap() - beforeChurn;
 Object.assign(out, {
   resolveAfterWriteMs, backlinksAfterAddMs, fullRebuildMs, graphStats, passDuringWatch,
-  churnGrowth, planAfterWriteMs, planSources,
+  churnGrowth, planAfterWriteMs, planSources, folderPlanMs, folderSources, notePlanMs,
 });
 // Polling mode, through the adapter as the server uses it, after the figures above (the change
 // it makes reaches the index): from the subscription to the end of the first pass (one listing
@@ -323,6 +336,9 @@ describe(`a vault of ${NOTES} notes`, () => {
       churnGrowth: number;
       planAfterWriteMs: number;
       planSources: number;
+      folderPlanMs: number;
+      notePlanMs: number;
+      folderSources: number;
       graphStats: { rebuilds: number; updates: number };
       passDuringWatch: boolean;
       pass: { refreshed: number; removed: number; added: number; durationMs: number };
@@ -338,6 +354,7 @@ describe(`a vault of ${NOTES} notes`, () => {
         `backlinks after an added note ${Math.round(m.backlinksAfterAddMs)} ms, ` +
         `full rebuild ${Math.round(m.fullRebuildMs)} ms, ` +
         `planning a move of hub.md after a write ${Math.round(m.planAfterWriteMs)} ms, ` +
+        `of one ordinary note ${Math.round(m.notePlanMs)} ms, of a 200-note folder ${Math.round(m.folderPlanMs)} ms, ` +
         `${perNote(m.churnGrowth)} B/note more after every entry was replaced unqueried · ` +
         `reconcile pass during the watcher start: ${m.passDuringWatch}`,
     );
@@ -355,11 +372,18 @@ describe(`a vault of ${NOTES} notes`, () => {
     // Every note links to hub.md, and every one is in the plan (zz-new-note.md, added after the
     // first plan chose the lock set, is refused, not planned).
     expect(m.planSources).toBe(NOTES);
-    // The plan a move of hub.md (40,000 linking notes) makes under its lock after one write,
-    // from the incremental graph: 105, 95 and 102 ms in three runs here, against about 0.8 s for
-    // the full rebuild it replaced. With CI about 2.3x slower, about 0.25 s is expected there; the
-    // bound catches a plan that started paying a rebuild again, not noise.
-    expect(m.planAfterWriteMs).toBeLessThan(600);
+    // The plan a move of hub.md (40,000 linking notes, four links each) makes under its lock
+    // after one write, from the incremental graph: 105, 95 and 102 ms in three runs here before
+    // the scan of the index for backlinks the graph did not list was added to it, 248, 265 and
+    // 271 ms with it, against about 0.8 s for the full rebuild the plan replaced. With CI about
+    // 2.3x slower, about 0.6 s is expected there; the bound catches a plan that started paying a
+    // rebuild again, not noise. The scan alone costs an ordinary note's move 34 to 44 ms (one
+    // pass over 40,000 entries and their links) and a 200-note folder's 42 to 51 ms.
+    expect(m.planAfterWriteMs).toBeLessThan(800);
+    expect(m.notePlanMs).toBeLessThan(150);
+    expect(m.folderPlanMs).toBeLessThan(150);
+    // The folder's plan has sources (other notes link into it), so its scan had links to skip.
+    expect(m.folderSources).toBeGreaterThan(0);
     // Every entry replaced with no query in between: more paths than MAX_INCREMENTAL_CHANGES,
     // so the graph releases its tables (and the old entries they held) until its next query.
     // Measured here, B/note, three runs each: -2,937 with the release alone; -2,809 once the

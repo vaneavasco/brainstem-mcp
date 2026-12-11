@@ -1,6 +1,7 @@
 import { baseName, isMarkdownPath } from '../storage/path-policy.ts';
 import { failedEntryMessage, VaultError } from '../storage/types.ts';
 import { parseCanvas, rewriteFileNodes, serializeCanvas } from '../vault/canvas.ts';
+import { norm, stripMd } from '../vault/graph-lookup.ts';
 import {
   newTargetText,
   OverlappingLinksError,
@@ -67,6 +68,62 @@ export function linkIndexDisagreed(newPaths: Iterable<string>): string {
   );
 }
 
+/** The `failed[]` text for a source the link graph did not list although its own links name
+ *  the moved note (found by the scan in `replanInLock`, and not listed after a rebuild either). */
+export function linkIndexMissed(newPaths: Iterable<string>): string {
+  return (
+    `the link index did not list this note's links to ${[...new Set(newPaths)].join(', ')}; ` +
+    'they were not updated: re-read the note and fix them'
+  );
+}
+
+/**
+ * Every link of every indexed note that resolves to one of the `moved` paths, found without the
+ * graph's backlink tables: the index's own entries, a cheap filter on the last segment of the
+ * target, then `graph.resolve`. The filter is a superset of what resolution accepts (see
+ * `lookupOf`): a target reaches a moved path only through its note key (`norm(stripMd(target))`,
+ * by path or by base name, both ending in the file's name without `.md`) or its asset key
+ * (`norm(target)`, ending in the file's full name), and the last path segment of either key is
+ * the target's last segment, lowercased, with or without a `.md`. So a link passes when its last
+ * segment, lowercased, with and without `.md`, is the moved file's name with or without `.md`.
+ * Only the links the graph did not list are returned: a listed one was already resolved and
+ * checked by the caller, and is skipped before the (costlier) resolution.
+ */
+function scanBacklinks(
+  tc: ToolContext,
+  moved: MovedPath[],
+  listed: ReadonlySet<LinkRef>,
+): { source: string; link: LinkRef; oldPath: string; newPath: string }[] {
+  const { index, graph } = tc.runtime;
+  const names = new Set<string>();
+  for (const m of moved) {
+    names.add(norm(baseName(m.oldPath)));
+    names.add(norm(stripMd(baseName(m.oldPath))));
+  }
+  const found: { source: string; link: LinkRef; oldPath: string; newPath: string }[] = [];
+  const byOld = new Map(moved.map((m) => [m.oldPath, m.newPath]));
+  for (const entry of index.all()) {
+    for (const link of entry.links) {
+      const target = link.target.trim();
+      if (target === '') continue;
+      const last = norm(target.slice(target.lastIndexOf('/') + 1));
+      if (!names.has(last) && !names.has(stripMd(last))) continue;
+      // Listed by the graph, so already resolved and checked against its moved path.
+      if (listed.has(link)) continue;
+      const r = graph.resolve(link.target, entry.path, {
+        heading: link.heading,
+        block: link.block,
+      });
+      if (r.status !== 'resolved') continue;
+      const newPath = byOld.get(r.path);
+      if (newPath !== undefined) {
+        found.push({ source: entry.path, link, oldPath: r.path, newPath });
+      }
+    }
+  }
+  return found;
+}
+
 /** The paths this move renames, from the index as it is now. */
 function movedPaths(tc: ToolContext, src: string, dst: string, under: Under) {
   const { index } = tc.runtime;
@@ -110,7 +167,8 @@ export async function planMove(
     //   refused and reported (`replanInLock`);
     // - an error in the name tables themselves is guarded only by the oracle tests
     //   (tests/vault/graph-incremental.test.ts, the planner's own included);
-    // - a backlink the graph misses is a link left unrewritten, and it is NOT reported.
+    // - a backlink the graph misses is found by the scan of the index under the lock
+    //   (`replanInLock`); a link missing from its note's own entry is not guarded.
     // Whatever the graph says, only text with the planned hash is spliced, never at overlapping
     // spans (`applyLinkRewrites`, `rewriteLinks`).
     for (const m of moved) {
@@ -172,7 +230,11 @@ export async function planMove(
  *   backlink tables and the name tables disagree): one warning for the whole move, a count and
  *   no path; or
  * - the path it would be written at is not in the lock set (it started linking to a moved path
- *   after the first plan, so nothing serializes this write against another).
+ *   after the first plan, so nothing serializes this write against another); or
+ * - a scan of the index's own entries finds a link to a moved path that the graph did not list,
+ *   and the graph, rebuilt, still does not list it (`scanBacklinks`). When only the first graph
+ *   missed it, the graph is rebuilt and the plan made again, once, in this same step: one
+ *   warning, a count and no path.
  */
 export function replanInLock(tc: ToolContext, first: MovePlan, under: Under): MovePlan {
   const { index, graph } = tc.runtime;
@@ -182,55 +244,98 @@ export function replanInLock(tc: ToolContext, first: MovePlan, under: Under): Mo
   const movedNewPathByOld = new Map(moved.map((m) => [m.oldPath, m.newPath]));
   const locked = new Set(first.lockPaths);
 
-  const rewritesBySource = new Map<string, SourceRewrites>();
-  const refused = new Map<string, string[]>(); // source -> the new paths it links to
-  const refuse = (source: string, newPath: string) => {
-    const list = refused.get(source);
-    if (list) list.push(newPath);
-    else refused.set(source, [newPath]);
-  };
-  // Sources refused because a current link of theirs did not resolve to the moved path: the
-  // note did not change, the link index disagreed, and the text says so.
-  const disagreed = new Set<string>();
-  let staleLinks = 0;
-  if (effectiveUpdateLinks) {
-    const current = new Map<string, ReadonlySet<LinkRef> | null>();
-    for (const m of moved) {
-      for (const bl of graph.backlinks(m.oldPath)) {
-        if (bl.link.target === '') continue;
-        let links = current.get(bl.source);
-        if (links === undefined) {
-          const entry = index.get(bl.source);
-          links = entry ? new Set(entry.links) : null;
-          current.set(bl.source, links);
-          if (entry) rewritesBySource.set(bl.source, { hash: entry.hash, rewrites: [] });
+  // The plan from the graph's backlinks. Made again after a rebuild when the scan below finds a
+  // link the graph did not list (one synchronous step, so nothing changes in between).
+  const planFromGraph = () => {
+    const rewritesBySource = new Map<string, SourceRewrites>();
+    const refused = new Map<string, string[]>(); // source -> the new paths it links to
+    const refuse = (source: string, newPath: string) => {
+      const list = refused.get(source);
+      if (list) list.push(newPath);
+      else refused.set(source, [newPath]);
+    };
+    // Sources refused because a current link of theirs did not resolve to the moved path: the
+    // note did not change, the link index disagreed, and the text says so.
+    const disagreed = new Set<string>();
+    // The links the graph's backlinks listed, to compare with the scan.
+    const listed = new Set<LinkRef>();
+    let staleLinks = 0;
+    if (effectiveUpdateLinks) {
+      const current = new Map<string, ReadonlySet<LinkRef> | null>();
+      for (const m of moved) {
+        for (const bl of graph.backlinks(m.oldPath)) {
+          if (bl.link.target === '') continue;
+          listed.add(bl.link);
+          let links = current.get(bl.source);
+          if (links === undefined) {
+            const entry = index.get(bl.source);
+            links = entry ? new Set(entry.links) : null;
+            current.set(bl.source, links);
+            if (entry) rewritesBySource.set(bl.source, { hash: entry.hash, rewrites: [] });
+          }
+          // The link must be one of the very objects of the source's current entry (so its
+          // offsets index the text with the recorded hash), and resolving it again through the
+          // name tables must give the moved path (so the backlink tables and the name tables
+          // agree on where it points). Either failing means the graph's answer is wrong: the
+          // note is refused.
+          const resolved =
+            links === null || !links.has(bl.link)
+              ? undefined
+              : graph.resolve(bl.link.target, bl.source, {
+                  heading: bl.link.heading,
+                  block: bl.link.block,
+                });
+          if (resolved?.status !== 'resolved' || resolved.path !== m.oldPath) {
+            staleLinks += 1;
+            if (resolved !== undefined) disagreed.add(bl.source);
+            refuse(bl.source, m.newPath);
+            continue;
+          }
+          const actualPath = movedNewPathByOld.get(bl.source) ?? bl.source;
+          if (!locked.has(actualPath)) {
+            refuse(bl.source, m.newPath);
+            continue;
+          }
+          rewritesBySource.get(bl.source)?.rewrites.push({ link: bl.link, newPath: m.newPath });
         }
-        // The link must be one of the very objects of the source's current entry (so its offsets
-        // index the text with the recorded hash), and resolving it again through the name tables
-        // must give the moved path (so the backlink tables and the name tables agree on where it
-        // points). Either failing means the graph's answer is wrong: the note is refused.
-        const resolved =
-          links === null || !links.has(bl.link)
-            ? undefined
-            : graph.resolve(bl.link.target, bl.source, {
-                heading: bl.link.heading,
-                block: bl.link.block,
-              });
-        if (resolved?.status !== 'resolved' || resolved.path !== m.oldPath) {
-          staleLinks += 1;
-          if (resolved !== undefined) disagreed.add(bl.source);
-          refuse(bl.source, m.newPath);
-          continue;
-        }
-        const actualPath = movedNewPathByOld.get(bl.source) ?? bl.source;
-        if (!locked.has(actualPath)) {
-          refuse(bl.source, m.newPath);
-          continue;
-        }
-        rewritesBySource.get(bl.source)?.rewrites.push({ link: bl.link, newPath: m.newPath });
       }
     }
+    return { rewritesBySource, refused, disagreed, listed, staleLinks };
+  };
+
+  // A link the graph did not list although the note's own entry holds it and the name tables
+  // resolve it to a moved path. A source already refused is left out: it is reported anyway.
+  const unlisted = (p: ReturnType<typeof planFromGraph>) =>
+    effectiveUpdateLinks
+      ? scanBacklinks(tc, moved, p.listed).filter((f) => !p.refused.has(f.source))
+      : [];
+
+  let plan = planFromGraph();
+  // The sources the scan found links of that even the rebuilt graph did not list.
+  const missed = new Set<string>();
+  let scanFound = unlisted(plan);
+  if (scanFound.length > 0) {
+    tc.warn(
+      `vault_move: ${scanFound.length} link(s) the link graph did not list were found by a scan ` +
+        'of the index; the graph was rebuilt and the plan made again',
+    );
+    graph.refresh();
+    plan = planFromGraph();
+    scanFound = unlisted(plan);
+    for (const f of scanFound) {
+      missed.add(f.source);
+      const list = plan.refused.get(f.source);
+      if (list) list.push(f.newPath);
+      else plan.refused.set(f.source, [f.newPath]);
+    }
+    if (scanFound.length > 0) {
+      tc.warn(
+        `vault_move: ${scanFound.length} link(s) were still not listed by the rebuilt link ` +
+          'graph; those notes were reported in failed[], not rewritten',
+      );
+    }
   }
+  const { rewritesBySource, refused, disagreed, staleLinks } = plan;
 
   const failed: { path: string; error: string }[] = [];
   // A path the first plan moved that the index no longer holds: a watcher event during another
@@ -247,7 +352,11 @@ export function replanInLock(tc: ToolContext, first: MovePlan, under: Under): Mo
     rewritesBySource.delete(source);
     failed.push({
       path: movedNewPathByOld.get(source) ?? source,
-      error: disagreed.has(source) ? linkIndexDisagreed(newPaths) : changedWhileMoving(newPaths),
+      error: disagreed.has(source)
+        ? linkIndexDisagreed(newPaths)
+        : missed.has(source)
+          ? linkIndexMissed(newPaths)
+          : changedWhileMoving(newPaths),
     });
   }
   for (const [source, planned] of rewritesBySource) {

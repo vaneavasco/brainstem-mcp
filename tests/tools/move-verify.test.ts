@@ -481,6 +481,106 @@ describe('vault_move cross-checks each backlink against the name tables', () => 
   });
 });
 
+describe('vault_move scans the index for a backlink the graph did not list', () => {
+  /** The graph as one with a dependency-tracking error would have it: `a.md`'s link to `b.md`
+   *  is missing from the backlinks, until `refresh()` (when `afterRefresh`) rebuilds them. */
+  function graphMissingA(afterRefresh: boolean): void {
+    const graph = h.runtime.graph;
+    const backlinks = graph.backlinks.bind(graph);
+    const refresh = graph.refresh.bind(graph);
+    let missing = true;
+    graph.backlinks = (p: string) =>
+      backlinks(p).filter((b) => !(missing && p === 'b.md' && b.source === 'a.md'));
+    graph.refresh = () => {
+      if (afterRefresh) missing = false;
+      refresh();
+    };
+  }
+
+  function context() {
+    const warn = vi.fn();
+    const tc: ToolContext = { runtime: h.runtime, log: vi.fn(), warn, readOnly: false };
+    return { tc, warn };
+  }
+
+  it('a link the graph missed is found, the graph is rebuilt and the link is rewritten', async () => {
+    await h.call('vault_write', { path: 'b.md', content: 'B\n' });
+    await h.call('vault_write', { path: 'a.md', content: 'see [[b]] here\n' });
+    await h.call('vault_write', { path: 'c.md', content: 'also [[b]]\n' });
+    const { tc, warn } = context();
+    const first = await planMove(tc, 'b.md', 'notes/b2.md', [], undefined);
+    graphMissingA(true);
+    const plan = replanInLock(tc, first, []);
+    expect([...plan.rewritesBySource.keys()].sort()).toEqual(['a.md', 'c.md']);
+    expect(plan.failed).toEqual([]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    const warned = String(warn.mock.calls[0]?.[0]);
+    expect(warned).toMatch(/^vault_move: 1 link/);
+    expect(warned).not.toMatch(/a\.md|b\.md|notes\/b2/);
+  });
+
+  it('a link the rebuilt graph still does not list is reported, its note left as it is', async () => {
+    await h.call('vault_write', { path: 'b.md', content: 'B\n' });
+    const before = 'see [[b]] here\n';
+    await h.call('vault_write', { path: 'a.md', content: before });
+    await h.call('vault_write', { path: 'c.md', content: 'also [[b]]\n' });
+    const { tc, warn } = context();
+    const first = await planMove(tc, 'b.md', 'notes/b2.md', [], undefined);
+    graphMissingA(false);
+    const plan = replanInLock(tc, first, []);
+    expect([...plan.rewritesBySource.keys()]).toEqual(['c.md']);
+    expect(plan.failed).toEqual([
+      {
+        path: 'a.md',
+        error:
+          "the link index did not list this note's links to notes/b2.md; they were not " +
+          'updated: re-read the note and fix them',
+      },
+    ]);
+    expect(warn).toHaveBeenCalledTimes(2);
+    for (const call of warn.mock.calls) expect(String(call[0])).not.toMatch(/a\.md|b\.md|b2/);
+
+    const body = await move('b.md', 'notes/b2.md');
+    expect(body.failed).toEqual([{ path: 'a.md', error: expect.stringContaining('did not list') }]);
+    expect(body.linksUpdated).toEqual([{ path: 'c.md', count: 1 }]);
+    expect(await read('a.md')).toBe(before);
+  });
+
+  it('finds a link written in another letter case with its .md: [[B.MD]]', async () => {
+    await h.call('vault_write', { path: 'b.md', content: 'B\n' });
+    await h.call('vault_write', { path: 'a.md', content: 'see [[B.MD]]\n' });
+    const { tc, warn } = context();
+    const first = await planMove(tc, 'b.md', 'notes/b2.md', [], undefined);
+    graphMissingA(true);
+    const plan = replanInLock(tc, first, []);
+    expect([...plan.rewritesBySource.keys()]).toEqual(['a.md']);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('finds a link to an asset by its full name in another letter case', async () => {
+    h.runtime.index.addAsset('img/p.png');
+    await h.call('vault_write', { path: 'a.md', content: 'see ![[P.PNG]]\n' });
+    const { tc, warn } = context();
+    const first = await planMove(tc, 'img/p.png', 'pics/p.png', [], undefined);
+    const graph = h.runtime.graph;
+    const backlinks = graph.backlinks.bind(graph);
+    graph.backlinks = (p: string) => (p === 'img/p.png' ? [] : backlinks(p));
+    const plan = replanInLock(tc, first, []);
+    expect(warn).toHaveBeenCalledTimes(2); // the stub still hides it after the rebuild
+    expect(plan.failed.map((f) => f.path)).toEqual(['a.md']);
+  });
+
+  it('says nothing when the graph listed everything', async () => {
+    await h.call('vault_write', { path: 'b.md', content: 'B\n' });
+    await h.call('vault_write', { path: 'a.md', content: 'see [[b]] and [[./b]] and [[x]]\n' });
+    const { tc, warn } = context();
+    const first = await planMove(tc, 'b.md', 'notes/b2.md', [], undefined);
+    const plan = replanInLock(tc, first, []);
+    expect(plan.failed).toEqual([]);
+    expect(warn).not.toHaveBeenCalled();
+  });
+});
+
 describe('vault_move never splices one note at overlapping or repeated spans', () => {
   it('a Markdown link inside a wikilink alias, both to the moved note: refused whole', async () => {
     await h.call('vault_write', { path: 't.md', content: '# H\n' });
