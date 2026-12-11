@@ -2542,6 +2542,37 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     }
   });
 
+  it('a break whose job throws leaves the folder without a watch, retried, not broken', async () => {
+    await write('sub/a.md');
+    const f = start({ retryMs: BY_HAND });
+    await f.watcher.ready;
+    type Confirm = (...args: unknown[]) => Promise<unknown>;
+    const proto = FolderWatcher.prototype as unknown as { confirm: Confirm };
+    const original = proto.confirm;
+    let throwOnce = true;
+    const spy = vi.spyOn(proto, 'confirm').mockImplementation(function (
+      this: unknown,
+      ...args: unknown[]
+    ) {
+      if (throwOnce && (args[0] as { rel: string }).rel === 'sub') {
+        throwOnce = false;
+        return Promise.reject(new Error('confirm broke'));
+      }
+      return original.apply(this, args);
+    });
+    try {
+      f.handleErrors.get('sub')?.(Object.assign(new Error('broke'), { code: 'EBROKE' }));
+      await f.watcher.whenIdle(); // the invariants: no folder `broken` at idle, the timer armed
+    } finally {
+      spy.mockRestore();
+    }
+    expect(f.errors.map((e) => (e as Error).message)).toEqual(['confirm broke']);
+    expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 1 });
+    await tick(f.watcher);
+    expect(f.opens.get('sub')).toBe(2);
+    expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 0 });
+  });
+
   it('a sub-folder that answers gone during its first listing is tried again by the next tick', async () => {
     await write('top.md');
     const f = start({ retryMs: BY_HAND });

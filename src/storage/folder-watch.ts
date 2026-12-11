@@ -1069,7 +1069,16 @@ export class FolderWatcher {
     closeQuietly(handle);
     folder.watch = watchBroke(folder.watch);
     this.run(async () => {
-      if (!(await this.handleBreak(folder, error))) folder.watch = breakAbandoned(folder.watch);
+      let outcome: 'handled' | 'abandoned' | 'threw' = 'threw';
+      try {
+        outcome = (await this.handleBreak(folder, error)) ? 'handled' : 'abandoned';
+      } finally {
+        // Ended before its report, or threw (the chain reports what it threw): the folder is
+        // left without a watch, never `broken`. After a throw nothing else has armed the timer
+        // that tries it again.
+        if (outcome !== 'handled') folder.watch = breakAbandoned(folder.watch);
+        if (outcome === 'threw' && this.goesOn(folder)) this.armRetry();
+      }
     });
   }
 
