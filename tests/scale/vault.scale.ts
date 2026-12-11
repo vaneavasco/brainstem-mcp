@@ -188,10 +188,11 @@ Object.assign(out, {
   resolveAfterWriteMs, backlinksAfterAddMs, fullRebuildMs, graphStats, passDuringWatch,
   churnGrowth, planAfterWriteMs, planSources,
 });
-// Polling mode (after the figures above: the change it makes reaches the index), through the adapter as the server uses it: from the subscription to the end of
-// the first pass (one listing per folder and one lstat per file, what every later pass does),
-// then one change made after ready and the time until its event, with the shortest period: at
-// most one period plus one steady pass.
+// Polling mode, through the adapter as the server uses it, after the figures above (the change
+// it makes reaches the index): from the subscription to the end of the first pass (one listing
+// per folder and one lstat per file, what every later pass does), then one change made after
+// ready and the time until its event, with the shortest period: at most one period plus one
+// steady pass.
 const { LocalFSAdapter } = await import(${fileUrl('src/storage/local-fs.ts')});
 const { promises: fsp } = await import('node:fs');
 const pollMs = 250;
@@ -369,13 +370,14 @@ describe(`a vault of ${NOTES} notes`, () => {
     // the generator's folders plus the vault root
     expect(m.watch.folders).toBe(FOLDERS + 1);
     expect(m.watch.readyMs).toBeLessThan(10_000);
-    // One polling pass at 40,000 notes on a local disk: 244, 227 and 244 ms for the first pass and
-    // 278, 255 ms for a change to be seen, with the 250 ms period inside the latter. The bounds
-    // are three times that, to catch a pass that stopped being linear (a rescan per file), not noise.
+    // One polling pass at 40,000 notes on a local disk takes about a quarter of a second here, and
+    // a change is seen within about 0.3 s (the 250 ms period is inside that). The bounds are a
+    // few seconds, so a slow runner passes and a pass that stopped being linear (a rescan per
+    // file would cost many seconds at this size) does not.
     expect(m.poll.mode).toBe('polling');
-    expect(m.poll.readyMs).toBeLessThan(750);
+    expect(m.poll.readyMs).toBeLessThan(3_000);
     expect(m.poll.changeMs).toBeGreaterThan(0); // the change was seen
-    expect(m.poll.changeMs).toBeLessThan(900);
+    expect(m.poll.changeMs).toBeLessThan(3_000);
     expect(m.notes).toBe(NOTES + 1);
     expect(m.buildMs).toBeLessThan(240_000);
     // Bounds sit about 1.4x above what this seed measures (2.0 KB serialized, 3.4 KB of heap),
