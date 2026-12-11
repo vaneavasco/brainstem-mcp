@@ -2160,6 +2160,72 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 2 });
   });
 
+  it('once the vault folder is lost, the pass that found it adds nothing more, through the link', async (ctx) => {
+    if (!(await canLink())) ctx.skip();
+    await write('a.md');
+    const f = start({ retryMs: BY_HAND });
+    await f.watcher.ready;
+    await write('n1/x.md');
+    await write('n2/secret.md');
+    // The vault folder is moved away and a link left at its path, at the moment the first new
+    // folder is listed: that listing answers gone, and the vault folder is found lost.
+    let swapped = false;
+    const real = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(fs, 'readdir').mockImplementation((async (
+      p: unknown,
+      ...rest: unknown[]
+    ) => {
+      if (!swapped && path.basename(String(p)) === 'n1') {
+        swapped = true;
+        await fs.rename(root, `${root}-away`);
+        await fs.symlink(`${root}-away`, root, 'junction');
+        throw Object.assign(new Error('gone'), { code: 'ENOENT' });
+      }
+      return real(p, ...rest);
+    }) as never);
+    let n2Looks = 0;
+    const realLstat = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const lstatSpy = vi.spyOn(fs, 'lstat').mockImplementation(((p: unknown, ...rest: unknown[]) => {
+      if (swapped && String(p).includes('n2')) n2Looks += 1;
+      return realLstat(p, ...rest);
+    }) as never);
+    try {
+      f.fire('', 'n1', 'rename');
+      f.fire('', 'n2', 'rename');
+      await f.watcher.whenIdle();
+    } finally {
+      spy.mockRestore();
+      lstatSpy.mockRestore();
+    }
+    expect(swapped).toBe(true);
+    // The same pass does not go on to `n2`: nothing is opened, looked at or read through the link.
+    expect(f.opens.get('n2')).toBeUndefined();
+    expect(n2Looks).toBe(0);
+    expect(f.events).toEqual([]);
+    expect(codes(f)).toEqual(['ENOENT']);
+    expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 2 });
+  });
+
+  it('a vault folder lost in the middle of an episode is a break: what the episode counted is reset', async () => {
+    await write('sub/a.md');
+    const failFor = ['sub'];
+    const f = start({ retryMs: BY_HAND, settleTicks: 10 }, failFor);
+    await f.watcher.ready;
+    failFor.length = 0;
+    await tick(f.watcher); // opens its watch
+    await tick(f.watcher); // finds it alive
+    expect(heldOf(f.watcher, 'sub')).toBe(1);
+    const moveBack = await moveRootAway();
+    try {
+      f.fire('', 'a.md', 'rename');
+      await f.watcher.whenIdle();
+      expect(codes(f)).toEqual(['ENOSPC', WATCH_RESUMED_CODE, 'ENOENT']);
+      expect(heldOf(f.watcher, 'sub')).toBe(0);
+    } finally {
+      await moveBack();
+    }
+  });
+
   it('a vault folder moved away with a link left at its path is lost, not followed', async (ctx) => {
     if (!(await canLink())) ctx.skip();
     await write('top.md');
