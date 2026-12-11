@@ -6,7 +6,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { FrontmatterIndex } from '../../src/vault/frontmatter-index.ts';
 import { VaultGraph } from '../../src/vault/graph.ts';
 import { createLocalRuntime } from '../../src/vault/runtime.ts';
@@ -131,8 +131,21 @@ const CASES: { seed: number; mode: 'mixed' | 'tools' }[] = [
   { seed: 12, mode: 'tools' },
   { seed: 13, mode: 'tools' },
 ];
-const OPS = 60;
-const MIN_MOVES = 4; // the seeds make 7 to 20 successful moves today
+const OPS = 50;
+// What each seed makes today (the same every run, 50 operations): moves 3 to 9, folder moves 1 to 9,
+// writes 5 to 14 (a few of them the closing steps), deletes 5 to 9, appends 3 to 9. Per seed the
+// minimum is about half of the smallest; folder moves are too few in seed 1 for more than one, so
+// the folder moves of all seeds together are asserted too (32 today).
+const MIN_DONE: Record<string, number> = {
+  vault_move: 2,
+  folder_move: 1,
+  vault_write: 4,
+  vault_delete: 3,
+  vault_append: 2,
+};
+const MIN_FOLDER_MOVES_ALL = 15;
+let folderMovesAll = 0;
+let casesRun = 0;
 const NAMES = ['alpha', 'beta', 'Gamma', 'gamma', 'delta', 'eps', 'zeta', 'hub'];
 const FOLDERS = ['a', 'b', 'c/d', 'e'];
 
@@ -229,14 +242,24 @@ describe('tool moves, folder moves and outside churn against a rebuild', () => {
         h.runtime.graph.backlinks('hub.md'); // built once, before the churn
         const rebuildsBefore = h.runtime.graph.stats().rebuilds;
 
-        // The mix may legitimately be refused: a note another step removed or moved (NOT_FOUND), a
-        // destination another step took (ALREADY_EXISTS), a note an outside edit changed under a
-        // tool's lock (CONFLICT). Any other error is a failure of the tool, not of the mix.
+        // The mix may legitimately be refused, for these reasons only: NOT_FOUND, the note (or its
+        // folder) was removed or moved by another step; ALREADY_EXISTS, a move's destination was
+        // taken by another step; CONFLICT, the case-difference guard of the adapter
+        // (`assertNoCaseConflict`): NAMES holds both `Gamma` and `gamma`, so a write or a move to
+        // `c/d/Gamma.md` beside an existing `c/d/gamma.md` is refused. (No call passes
+        // `expectedHash`, so there is no hash CONFLICT.) Any other error is a failure of the tool.
         const LEGITIMATE = new Set(['NOT_FOUND', 'ALREADY_EXISTS', 'CONFLICT']);
-        let moves = 0;
-        const call = async (name: string, args: Record<string, unknown>): Promise<boolean> => {
+        const done: Record<string, number> = {};
+        const call = async (
+          name: string,
+          args: Record<string, unknown>,
+          kind = name,
+        ): Promise<boolean> => {
           const result = await h.call(name, args);
-          if (!result.isError) return true;
+          if (!result.isError) {
+            done[kind] = (done[kind] ?? 0) + 1;
+            return true;
+          }
           const code = (result.structuredContent as { code?: string } | undefined)?.code;
           expect(
             LEGITIMATE.has(code ?? ''),
@@ -257,16 +280,18 @@ describe('tool moves, folder moves and outside churn against a rebuild', () => {
           const op = mode === 'tools' ? pick([0, 1, 2, 2, 3, 3, 3, 6, 7]) : Math.floor(r() * 10);
           if (op === 0) {
             const to = `${pick(FOLDERS)}/${pick(NAMES)}${Math.floor(r() * 3)}.md`;
-            if (await call('vault_move', { from: rel, to })) moves += 1;
+            await call('vault_move', { from: rel, to });
           } else if (op === 1) {
             const dirs = [...new Set(all.map((n) => n.split('/').slice(0, -1).join('/')))].filter(
               (d) => d !== '',
             );
             if (dirs.length > 0) {
               const dir = pick(dirs);
-              if (await call('vault_move', { from: dir, to: `${dir.replace(/\//g, '_')}m${i}` })) {
-                moves += 1;
-              }
+              await call(
+                'vault_move',
+                { from: dir, to: `${dir.replace(/\//g, '_')}m${i}` },
+                'folder_move',
+              );
             }
           } else if (op === 2) {
             // half of the writes create a note under a name that links point at: a link goes from
@@ -302,19 +327,86 @@ describe('tool moves, folder moves and outside churn against a rebuild', () => {
           if (r() < 0.3) await new Promise((resolve) => setTimeout(resolve, Math.floor(r() * 120)));
         }
 
-        // the tools did their work: a regression that refused every move would leave the index
-        // and the graph equal to a rebuild and this test green
-        expect(moves, 'successful moves').toBeGreaterThanOrEqual(MIN_MOVES);
-
         // settle: the live index equals a fresh build (true for good once reached: no more churn)
         let fresh = await FrontmatterIndex.build(h.runtime.adapter);
-        await waitFor(async () => {
-          fresh = await FrontmatterIndex.build(h.runtime.adapter);
-          return (
-            isDeepStrictEqual(pairs(h.runtime.index), pairs(fresh)) &&
-            isDeepStrictEqual([...h.runtime.index.assets()].sort(), [...fresh.assets()].sort())
-          );
-        });
+        const settle = async (): Promise<void> => {
+          await waitFor(async () => {
+            fresh = await FrontmatterIndex.build(h.runtime.adapter);
+            return (
+              isDeepStrictEqual(pairs(h.runtime.index), pairs(fresh)) &&
+              isDeepStrictEqual([...h.runtime.index.assets()].sort(), [...fresh.assets()].sort())
+            );
+          });
+        };
+        await settle();
+        // Quiet: the watcher has finished with what the tools wrote (it re-reads a file a tool
+        // wrote once its own scan sees it, and that re-read would re-resolve the linker too). A
+        // quiet period is a bound on how long to look, not a synchronisation the result depends
+        // on: a quiet that is too short only weakens what the closing steps can catch.
+        const quiet = async (): Promise<void> => {
+          let last = -1;
+          for (let still = 0; still < 2; ) {
+            await new Promise((resolve) => setTimeout(resolve, 70));
+            still = h.runtime.index.version === last ? still + 1 : 0;
+            last = h.runtime.index.version;
+          }
+        };
+
+        // The fixed closing steps, the same in every seed, so what the random operations did not
+        // happen to reach is still reached. Each changes one thing through one tool call and
+        // touches nothing else, after the graph has been read in the state before it: only the
+        // graph's own re-resolution can get the answer right (no linker is re-read).
+        // (a) a note's headings change under an anchored link to it
+        const anchored = (): { target: string; heading: string } | undefined => {
+          for (const entry of [...fresh.all()].sort((x, y) => x.path.localeCompare(y.path))) {
+            for (const b of h.runtime.graph.backlinks(entry.path)) {
+              if (b.link.heading && b.source !== entry.path) {
+                return { target: entry.path, heading: b.link.heading };
+              }
+            }
+          }
+          return undefined;
+        };
+        let anchor = anchored();
+        if (!anchor) {
+          await call('vault_write', { path: 'close/target.md', content: '# T\n## S0\n' });
+          await call('vault_write', { path: 'close/linker.md', content: '[[target#S0]]\n' });
+          await settle();
+          anchor = anchored();
+        }
+        expect(anchor, 'a note with an anchored link to it').toBeDefined();
+        const { target, heading } = anchor as { target: string; heading: string };
+        await quiet();
+        h.runtime.graph.unresolved(); // the graph is current before the change
+        const before = (await h.runtime.adapter.read(target)).content;
+        const lines = before.split('\n');
+        const at = lines.findIndex(
+          (l) => l.replace(/^#{1,6}\s+/, '').trim() === heading && l.startsWith('#'),
+        );
+        const changed =
+          at >= 0
+            ? lines.map((l, n) => (n === at ? `plain ${heading}` : l)).join('\n') // it goes away
+            : `${before}\n## ${heading}\n`; // or comes back
+        await call('vault_write', { path: target, content: changed });
+        await settle();
+        expect(h.runtime.graph.stats().rebuilds).toBe(rebuildsBefore);
+
+        // (b) a note appears under a name an unresolved link already points at
+        await call('vault_write', { path: 'close/linker2.md', content: '[[closeghost]]\n' });
+        await settle();
+        await quiet();
+        expect(h.runtime.graph.unresolved().some((u) => u.link.target === 'closeghost')).toBe(true);
+        await call('vault_write', { path: 'close/closeghost.md', content: '# G\n' });
+        await settle();
+
+        // the tools did their work: a tool that always answered a legitimate-looking error would
+        // leave the index and the graph equal to a rebuild and this test green
+        folderMovesAll += done.folder_move ?? 0;
+        casesRun += 1;
+        for (const [kind, least] of Object.entries(MIN_DONE)) {
+          expect(done[kind] ?? 0, `successful ${kind}`).toBeGreaterThanOrEqual(least);
+        }
+
         expect(pairs(h.runtime.index)).toEqual(pairs(fresh));
 
         // the live graph equals a reference rebuild over the files as they are on disk
@@ -346,4 +438,12 @@ describe('tool moves, folder moves and outside churn against a rebuild', () => {
     },
     60_000,
   );
+
+  afterAll(() => {
+    // only when every case ran (a run filtered to one seed has no total to speak of)
+    if (casesRun === CASES.length)
+      expect(folderMovesAll, 'folder moves of all seeds').toBeGreaterThanOrEqual(
+        MIN_FOLDER_MOVES_ALL,
+      );
+  });
 });
