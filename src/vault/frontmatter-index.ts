@@ -467,15 +467,18 @@ export class FrontmatterIndex {
 
   async refreshPath(adapter: StorageAdapter, path: string): Promise<void> {
     if (!isMarkdownPath(path)) return;
-    // A tool that removes or renames this path while the read below is in flight must win: on
-    // macOS a rename into .trash reaches the watcher as a change, whose refresh had read the
-    // note before the move and would have put it back after vault_delete's index.remove.
+    // A tool that writes, removes or renames this path while the read below is in flight must
+    // win: on macOS a rename into .trash reaches the watcher as a change, whose refresh had read
+    // the note before the move and would have put it back after vault_delete's index.remove.
     const withdrawn = this.withdrawals.get(path) ?? 0;
     try {
       const note = await adapter.read(path);
       if ((this.withdrawals.get(path) ?? 0) !== withdrawn) return;
       this.upsert(FrontmatterIndex.fromNote(note));
     } catch (error) {
+      // A tool changed this path while the read was in flight: whatever the read found (or
+      // failed to find) is stale, and the tool's own entry stands.
+      if ((this.withdrawals.get(path) ?? 0) !== withdrawn) return;
       // Gone, or not a file at all (a folder, a FIFO or socket named like a note: no listing
       // ever shows those, only a watcher event can bring one here): not a note, so not counted.
       if (

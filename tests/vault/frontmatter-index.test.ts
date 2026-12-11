@@ -935,6 +935,73 @@ describe('a refresh started by a watcher event never resurrects a note a tool re
   });
 });
 
+describe('a refresh whose read fails honours a tool that changed the path meanwhile', () => {
+  let root: string;
+  let adapter: LocalFSAdapter;
+  let index: FrontmatterIndex;
+  let release: () => void;
+
+  /** The refresh's read waits for the gate, then reads the disk as it is by then. */
+  beforeEach(async () => {
+    root = await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-index-race3-'));
+    await fs.writeFile(path.join(root, 'a.md'), '---\nk: 1\n---\nold');
+    adapter = await LocalFSAdapter.create(root, { ripgrepPath: null });
+    index = await FrontmatterIndex.build(adapter);
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    const read = adapter.read.bind(adapter);
+    adapter.read = async (p) => {
+      await held;
+      return read(p);
+    };
+  });
+
+  afterEach(async () => {
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('NOT_FOUND after a tool applied a fresh note: the entry stays', async () => {
+    const refresh = index.refreshPath(adapter, 'a.md');
+    const tool = await LocalFSAdapter.create(root, { ripgrepPath: null });
+    const written = await tool.write('a.md', '---\nk: 2\n---\nnew');
+    await fs.rm(path.join(root, 'a.md')); // another program removes it before the read happens
+    index.applyNote(written);
+    release();
+    await refresh;
+    expect(index.get('a.md')?.frontmatter).toEqual({ k: 2 });
+  });
+
+  it('ENCODING after a tool applied a fresh note: the entry stays and is not unreadable', async () => {
+    const refresh = index.refreshPath(adapter, 'a.md');
+    const tool = await LocalFSAdapter.create(root, { ripgrepPath: null });
+    const written = await tool.write('a.md', '---\nk: 2\n---\nnew');
+    await fs.writeFile(path.join(root, 'a.md'), Buffer.from([0xff, 0xfe, 0xfd, 0x80]));
+    index.applyNote(written);
+    release();
+    await refresh;
+    expect(index.get('a.md')?.frontmatter).toEqual({ k: 2 });
+    expect(index.unreadableCount()).toBe(0);
+  });
+
+  it('without a tool change in between, a read that fails NOT_FOUND still removes the entry', async () => {
+    const refresh = index.refreshPath(adapter, 'a.md');
+    await fs.rm(path.join(root, 'a.md'));
+    release();
+    await refresh;
+    expect(index.get('a.md')).toBeUndefined();
+  });
+
+  it('without a tool change in between, a read that fails ENCODING still removes it, as unreadable', async () => {
+    const refresh = index.refreshPath(adapter, 'a.md');
+    await fs.writeFile(path.join(root, 'a.md'), Buffer.from([0xff, 0xfe, 0xfd, 0x80]));
+    release();
+    await refresh;
+    expect(index.get('a.md')).toBeUndefined();
+    expect(index.unreadableCount()).toBe(1);
+  });
+});
+
 describe('a folder swapped for a link into the reserved folder', () => {
   let dir: string;
   let adapter: LocalFSAdapter;
