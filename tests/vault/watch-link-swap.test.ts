@@ -155,10 +155,22 @@ describe.each(modes())('a folder swapped for a link ($mode watcher)', ({ mode })
     for (const leak of [VALUE, MARKER]) expect(text(read)).not.toContain(leak);
   }
 
-  async function swapped(folder: string, vaultKeys: string[], probe: string): Promise<void> {
+  /** `refused`: what to do when the system refuses to move the folder aside at all (after the
+   *  retries); without it, that refusal fails the test. */
+  async function swapped(
+    folder: string,
+    vaultKeys: string[],
+    probe: string,
+    refused?: (error: unknown) => void,
+  ): Promise<void> {
     const at = path.join(root, ...folder.split('/'));
     const aside = path.join(outside, `${folder.replace(/\//g, '_')}-real`);
-    await renameFolder(at, aside);
+    try {
+      await renameFolder(at, aside);
+    } catch (error) {
+      refused?.(error);
+      throw error;
+    }
     await link(beyond, at);
     let restored = false;
     try {
@@ -223,7 +235,26 @@ describe.each(modes())('a folder swapped for a link ($mode watcher)', ({ mode })
   });
 
   it('the same one level up: a/b behind a swapped a', async (ctx) => {
-    await withHarness(ctx, () => swapped('a', ['a/n0.md', 'a/b/n0.md', 'a/b/n1.md'], 'a/b/n0.md'));
+    // On Windows, with OS events, the watcher holds a directory handle open on a/b, and Windows
+    // refuses to rename a folder while a handle is open on a folder below it (EPERM, which the
+    // retries cannot outlast: the handle stays open). Then the swap cannot be made at all, and
+    // the test skips itself, saying so; the polling variant next to it (no handles) makes the
+    // same swap on Windows. Any other error, or the same one elsewhere, fails the test; if a
+    // later Windows allows the rename, the test simply runs.
+    const refused = (error: unknown) => {
+      if (
+        process.platform === 'win32' &&
+        mode === 'events' &&
+        (error as { code?: string }).code === 'EPERM'
+      ) {
+        ctx.skip(
+          'Windows refuses to rename a while a watch is open on a/b below it (EPERM); the polling variant covers this swap',
+        );
+      }
+    };
+    await withHarness(ctx, () =>
+      swapped('a', ['a/n0.md', 'a/b/n0.md', 'a/b/n1.md'], 'a/b/n0.md', refused),
+    );
   });
 });
 
