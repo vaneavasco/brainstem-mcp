@@ -46,10 +46,11 @@ import { invariantViolations, type WatchCounts } from './folder-watch-invariants
  * are taken and dropped, which folders a tick looks at, and that what follows an `await` whose
  * result is not used is a step of `Gate.steps` (folder-watch-look.ts). Each listing the watcher
  * gets is sorted and then shuffled by the seed (`inSeedOrder`), so it does not depend on the disk
- * (ext4 lists in hash order, APFS and NTFS by name). A seed fixes the steps, which disk call is
- * held, and the order of every listing; it does not fix the timing of the real disk and of the
- * 1 ms coalescing timer against the test's own disk calls, so how events are batched into flushes
- * can differ between two runs of one seed (of 300 seeds per mode, about one events-mode record
+ * (ext4 lists in hash order, APFS and NTFS by name). A seed fixes the steps; given the same
+ * sequence of disk calls, it also fixes which call is held and the order of every listing (both
+ * are keyed on the call's number). It does not fix the timing of the real disk and of the 1 ms
+ * coalescing timer against the test's own disk calls, so how events are batched into flushes,
+ * and with it the sequence of calls, can differ between two runs of one seed (of 300 seeds per mode, about one events-mode record
  * in ten differed between two runs on one machine; none in polling mode). The oracles do not
  * depend on that batching. Waits are on real conditions, bounded; a held call is released by the
  * test, in a `finally` too.
@@ -230,10 +231,9 @@ function inoOf(abs: string): bigint | null {
  * in the record after the edit:
  * - the vault path showed no folder ("A vault folder ... is lost ... what changed while it was
  *   gone was missed either way", failure model; reported, then WATCH_RESUMED);
- * - a listing or `lstat` of the file's folder, of a folder above it, or of the file itself failed
- *   (injected): "events named while its listings failed are lost" (a flush batch in which such a
- *   listing is confirmed again reports WATCH_RESUMED), and an entry whose `lstat` fails keeps its
- *   state.
+ * - a listing or `lstat` of the file's own folder, or of the file itself, failed (injected):
+ *   "events named while its listings failed are lost" (a flush batch in which such a listing is
+ *   confirmed again reports WATCH_RESUMED), and an entry whose `lstat` fails keeps its state.
  */
 function unreported(
   record: readonly Entry[],
@@ -241,12 +241,13 @@ function unreported(
   visible: ReadonlySet<string>,
 ): string[] {
   const out: string[] = [];
-  const above = (dir: string, rel: string) => dir === '' || rel.startsWith(`${dir}/`);
+  const dirOf = (rel: string) => (rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '');
   for (const [rel, { at, window }] of edits) {
     if (!visible.has(rel) || window !== null) continue;
     const after = record.slice(at);
     if (after.some((e) => e.kind === 'vault' && e.note === 'not a folder')) continue;
-    if (after.some((e) => e.note === 'injected' && (e.rel === rel || above(e.rel, rel)))) continue;
+    if (after.some((e) => e.note === 'injected' && (e.rel === rel || e.rel === dirOf(rel))))
+      continue;
     const told = after.some(
       (e) => e.kind === 'event' && e.rel === rel && (e.note === 'create' || e.note === 'update'),
     );
@@ -480,6 +481,23 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
     if (internals.rootLost) window = 'the vault folder is lost';
     edits.set(rel, { at: record.length, window });
   };
+  /** Appends to a file of `dir` (chosen by `r4`) and records the edit; null when `dir` holds no
+   *  file the watcher should see. */
+  const editUnwatched = async (dir: string): Promise<string | null> => {
+    const abs = dir === '' ? root : path.join(root, ...dir.split('/'));
+    let names: string[];
+    try {
+      names = ((await realReaddir(abs)) as string[]).filter((n) => FILES.includes(n)).sort();
+    } catch {
+      return null;
+    }
+    if (names.length === 0) return null;
+    const name = names[Math.floor(r4() * names.length)] as string;
+    const rel = dir === '' ? name : `${dir}/${name}`;
+    await fs.appendFile(path.join(abs, name), 'u'.repeat(1 + Math.floor(r4() * 3)));
+    await edited(rel, false);
+    return `edit ${rel} (its folder has no watch)`;
+  };
   const parentOf = (d: string) => (d.includes('/') ? d.slice(0, d.lastIndexOf('/')) : '');
   const nameOf = (d: string) => d.slice(d.lastIndexOf('/') + 1);
   const openWatches = () =>
@@ -646,6 +664,7 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
     for (let i = 0; i < STEPS; i++) {
       // About one step in three lands a second step in the middle of the job the first starts.
       const midJob = i === closeAtStep || r2() < 0.3;
+      let broke: string | null = null;
       const heldNow = midJob ? holdSoon(6) : null;
       let pending: Promise<unknown> = Promise.resolve();
       const x = r();
@@ -722,6 +741,7 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
         step = `watch of ${rel} breaks`;
         if (rel !== null) {
           handles.get(rel)?.onError?.(Object.assign(new Error('broke'), { code: 'EBROKE' }));
+          broke = rel;
         }
       } else if (x < 0.65) {
         const d = pick(['', ...POOL.slice(0, 5)]);
@@ -782,6 +802,26 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
       await pending;
       selfEvents();
       await idle(`${i} ${step}`);
+      // Often, an edit in the folder whose watch just broke, once the break's job has taken its
+      // stamps (the step is idle): the case the edit oracle exists for, which only the stamps
+      // can report (no watch, so no event).
+      if (broke === null && !polling && rootIs === 'here' && r4() < 0.2) {
+        const open = openWatches();
+        if (open.length > 0) {
+          broke = open[Math.floor(r4() * open.length)] as string;
+          handles.get(broke)?.onError?.(Object.assign(new Error('broke'), { code: 'EBROKE' }));
+          log.push(`-- ${i}+ watch of ${broke} breaks`);
+          await idle(`${i}+ watch of ${broke} breaks`);
+        }
+      }
+      if (broke !== null && rootIs === 'here' && r4() < 0.7) {
+        const edit = await editUnwatched(broke);
+        if (edit) {
+          log.push(`-- ${i}+ ${edit}`);
+          await idle(`${i}+ ${edit}`);
+        }
+      }
+      broke = null;
       if (r3() < 0.15) {
         const tree = await treeIn();
         log.push(`-- ${i}+ ${tree}`);
