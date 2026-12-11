@@ -10,6 +10,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { FrontmatterIndex } from '../../src/vault/frontmatter-index.ts';
 import { VaultGraph } from '../../src/vault/graph.ts';
 import { createLocalRuntime } from '../../src/vault/runtime.ts';
+import { proveWatching, skipWithoutFreeWatches } from '../helpers/watch-ready.ts';
 import { startHarness, text } from '../tools/harness.ts';
 
 let root: string;
@@ -121,15 +122,21 @@ describe('a runtime over a vault that is changed from outside', () => {
 // got there incrementally.
 
 /** `mixed`: tool calls and every kind of outside change, with a short reconcile period.
+ *  `events`: the same, with the adapter in OS-events mode (no polling) and the reconcile on, as the
+ *  real server runs; it needs free OS watches and skips itself without them.
  *  `tools`: tool calls and outside edits only, with the reconcile timer OFF, so what the tools
  *  themselves put in the index (a move's rename, a write) has no sweep to hide behind. */
-const CASES: { seed: number; mode: 'mixed' | 'tools' }[] = [
+type Mix = 'mixed' | 'tools' | 'events';
+const CASES: { seed: number; mode: Mix }[] = [
   { seed: 1, mode: 'mixed' },
   { seed: 2, mode: 'mixed' },
   { seed: 3, mode: 'mixed' },
   { seed: 11, mode: 'tools' },
   { seed: 12, mode: 'tools' },
   { seed: 13, mode: 'tools' },
+  { seed: 21, mode: 'events' },
+  { seed: 22, mode: 'events' },
+  { seed: 23, mode: 'events' },
 ];
 const OPS = 50;
 // What the tools did, counted per mix over all its seeds and asserted once at the end (afterAll),
@@ -139,15 +146,46 @@ const OPS = 50;
 // per-seed count that holds here with a margin of one could fail there with nothing wrong; a total
 // over three seeds, at a third of today's (rounded down), still catches a tool that always
 // answers an error.
-type Mix = 'mixed' | 'tools';
 const MIN_TOTALS: Record<Mix, Record<string, number>> = {
-  // today: moves 12, folder moves 9, writes 12, deletes 21, appends 18
-  mixed: { vault_move: 4, folder_move: 3, vault_write: 4, vault_delete: 7, vault_append: 6 },
-  // today: moves 19, folder moves 23, writes 28, deletes 19, appends 21
-  tools: { vault_move: 6, folder_move: 7, vault_write: 9, vault_delete: 6, vault_append: 7 },
+  // today: moves 21, folder moves 11, writes 10, deletes 7, appends 17, edits 9, transactions 17
+  // (6 of the transactions refused)
+  mixed: {
+    vault_move: 7,
+    folder_move: 3,
+    vault_write: 3,
+    vault_delete: 2,
+    vault_append: 5,
+    vault_edit: 3,
+    vault_transaction: 5,
+    tx_refused: 2,
+  },
+  // today: moves 13, folder moves 12, writes 33, deletes 11, appends 16, edits 13, transactions 11
+  // (6 refused)
+  tools: {
+    vault_move: 4,
+    folder_move: 4,
+    vault_write: 11,
+    vault_delete: 3,
+    vault_append: 5,
+    vault_edit: 4,
+    vault_transaction: 3,
+    tx_refused: 2,
+  },
+  // today: moves 13, folder moves 12, writes 11, deletes 16, appends 13, edits 13, transactions 6
+  // (3 refused)
+  events: {
+    vault_move: 4,
+    folder_move: 4,
+    vault_write: 3,
+    vault_delete: 5,
+    vault_append: 4,
+    vault_edit: 4,
+    vault_transaction: 2,
+    tx_refused: 1,
+  },
 };
-const totals: Record<Mix, Record<string, number>> = { mixed: {}, tools: {} };
-const casesRun: Record<Mix, number> = { mixed: 0, tools: 0 };
+const totals: Record<Mix, Record<string, number>> = { mixed: {}, tools: {}, events: {} };
+const casesRun: Record<Mix, number> = { mixed: 0, tools: 0, events: 0 };
 const NAMES = ['alpha', 'beta', 'Gamma', 'gamma', 'delta', 'eps', 'zeta', 'hub'];
 const FOLDERS = ['a', 'b', 'c/d', 'e'];
 
@@ -198,9 +236,10 @@ async function diskKeepsCase(dir: string): Promise<boolean> {
 }
 
 describe('tool moves, folder moves and outside churn against a rebuild', () => {
-  it.each(CASES)(
+  it.for(CASES)(
     'seed $seed ($mode): live index and graph equal a rebuild, built incrementally',
-    async ({ seed, mode }) => {
+    { timeout: 60_000 },
+    async ({ seed, mode }, ctx) => {
       const r = rng(seed);
       const pick = <T>(items: T[]): T => items[Math.floor(r() * items.length)] as T;
       const body = (): string => {
@@ -232,24 +271,40 @@ describe('tool moves, folder moves and outside churn against a rebuild', () => {
       const caseKept = await diskKeepsCase(root);
 
       const h = await startHarness(undefined, null, root, {
-        watchPollMs: 60, // polling: needs no free OS watches, the same on every system
+        // polling needs no free OS watches and is the same on every system; `events` is the
+        // adapter's native mode, as the real server runs it
+        ...(mode === 'events' ? {} : { watchPollMs: 60 }),
         // A short reconcile period, as in the real server (there it is five minutes): a polling
         // watcher cannot see a file that a tool put in the index and an outside program removed
         // again between two scans, so the sweep is part of what keeps the index equal to the disk.
-        reconcileMs: mode === 'mixed' ? 1_000 : 0,
+        reconcileMs: mode === 'tools' ? 0 : 1_000,
       });
       try {
         await h.runtime.adapter.watchReady?.();
+        if (mode === 'events') {
+          skipWithoutFreeWatches(ctx, h.runtime.adapter.watchStats?.());
+          // a file created before the first scan raises no event: a fresh canary proves delivery
+          await proveWatching({
+            write: (name) => fs.writeFile(path.join(root, name), '# canary\n'),
+            seen: (name) => h.runtime.index.get(name) !== undefined,
+            stats: () => h.runtime.adapter.watchStats?.(),
+            probeMs: 250,
+            totalMs: 10_000,
+          });
+        }
         await waitFor(() => h.runtime.index.reconciledAt !== null);
         h.runtime.graph.backlinks('hub.md'); // built once, before the churn
         const rebuildsBefore = h.runtime.graph.stats().rebuilds;
 
         // The mix may legitimately be refused, for these reasons only: NOT_FOUND, the note (or its
         // folder) was removed or moved by another step; ALREADY_EXISTS, a move's destination was
-        // taken by another step; CONFLICT, on a disk that ignores case only (none
-        // on Linux), the adapter's case-difference guard (`assertNoCaseConflict`): NAMES holds both `Gamma` and `gamma`, so a write or a move to
-        // `c/d/Gamma.md` beside an existing `c/d/gamma.md` is refused. (No call passes
-        // `expectedHash`, so there is no hash CONFLICT.) Any other error is a failure of the tool.
+        // taken by another step; CONFLICT, on a disk that ignores case only (none on Linux), the
+        // adapter's case-difference guard (`assertNoCaseConflict`): NAMES holds both `Gamma` and
+        // `gamma`, so a write or a move to `c/d/Gamma.md` beside an existing `c/d/gamma.md` is
+        // refused. (No call passes `expectedHash`, so there is no hash CONFLICT.) A
+        // `vault_transaction` is refused as a whole when one of its ops is: it answers the failed
+        // ops' codes in its results (the deliberately failing op's INVALID_INPUT included), and
+        // every note it named must be unchanged. Any other error is a failure of the tool.
         const LEGITIMATE = new Set(['NOT_FOUND', 'ALREADY_EXISTS', 'CONFLICT']);
         const done: Record<string, number> = {};
         const call = async (
@@ -278,6 +333,100 @@ describe('tool moves, folder moves and outside churn against a rebuild', () => {
           expect(result.isError, `${name} ${JSON.stringify(args)}: ${text(result)}`).not.toBe(true);
         };
 
+        /** One exact-text patch of a note, from its current text: plain text, a link's target, or
+         *  the heading an anchored link may point at. Undefined when no unique find exists. */
+        const editPatches = async (
+          rel: string,
+        ): Promise<{ find: string; replace: string }[] | undefined> => {
+          let content: string;
+          try {
+            content = (await h.runtime.adapter.read(rel)).content;
+          } catch {
+            return undefined; // another step removed it
+          }
+          const once = (find: string): boolean => content.split(find).length === 2;
+          const kind = Math.floor(r() * 3);
+          if (kind === 1) {
+            const link = /\[\[([^\]|#]+)\]\]/.exec(content);
+            if (link?.[0] && once(link[0])) {
+              return [{ find: link[0], replace: `[[${pick(NAMES)}]]` }];
+            }
+          } else if (kind === 2) {
+            const heading = /^## (S[0-2])$/m.exec(content);
+            const next = `S${Math.floor(r() * 3)}`;
+            if (heading?.[0] && once(heading[0]) && heading[1] !== next) {
+              return [{ find: heading[0], replace: `## ${next}` }];
+            }
+          }
+          return once('text ^b1') ? [{ find: 'text ^b1', replace: 'text edited ^b1' }] : undefined;
+        };
+
+        /** Two to four ops over different notes in one call; now and then one that must fail, so
+         *  the whole transaction is refused and every note it names must be as it was. */
+        const transaction = async (all: string[], i: number): Promise<void> => {
+          const chosen = new Set<string>();
+          const count = 2 + Math.floor(r() * 3);
+          for (let k = 0; k < count * 3 && chosen.size < count; k += 1) chosen.add(pick(all));
+          const paths = [...chosen];
+          const ops: Record<string, unknown>[] = [];
+          const named = new Set<string>(paths);
+          const doomed = r() < 0.3;
+          paths.forEach((p, k) => {
+            const kind = (Math.floor(r() * 4) + k) % 4;
+            if (kind === 0) ops.push({ op: 'write', path: p, content: body() });
+            else if (kind === 1) ops.push({ op: 'append', path: p, content: `[[${pick(NAMES)}]]` });
+            else if (kind === 2) {
+              const to = `${pick(FOLDERS)}/${pick(NAMES)}t${i}.md`;
+              named.add(to);
+              ops.push({ op: 'move', from: p, to });
+            } else ops.push({ op: 'delete', path: p, confirm: true });
+          });
+          if (doomed) {
+            // an exact-text edit whose text occurs nowhere: refused before anything is written
+            ops.push({
+              op: 'edit',
+              path: paths[0],
+              patches: [{ find: '\u0001nowhere\u0001', replace: 'x' }],
+            });
+          }
+          const hashes = async (): Promise<Record<string, string | null>> => {
+            const out: Record<string, string | null> = {};
+            for (const p of named) {
+              try {
+                out[p] = (await h.runtime.adapter.read(p)).hash;
+              } catch {
+                out[p] = null;
+              }
+            }
+            return out;
+          };
+          const before = await hashes();
+          const result = await h.call('vault_transaction', { ops });
+          if (!result.isError) {
+            expect(doomed, 'a transaction with an impossible edit was applied').toBe(false);
+            done.vault_transaction = (done.vault_transaction ?? 0) + 1;
+            return;
+          }
+          const answer = result.structuredContent as {
+            applied?: boolean;
+            results?: { ok: boolean; error?: string }[];
+          };
+          expect(answer.applied, text(result)).toBe(false);
+          const codes = (answer.results ?? [])
+            .filter((x) => !x.ok && x.error !== undefined)
+            .map((x) => /^[A-Z_]+/.exec(x.error ?? '')?.[0] ?? '');
+          for (const code of codes) {
+            expect(
+              LEGITIMATE.has(code) || (doomed && code === 'INVALID_INPUT'),
+              `transaction refused with ${code}: ${text(result)}`,
+            ).toBe(true);
+          }
+          expect(await hashes(), 'a refused transaction left every named note unchanged').toEqual(
+            before,
+          );
+          done.tx_refused = (done.tx_refused ?? 0) + 1;
+        };
+
         const notes = async (): Promise<string[]> =>
           (await h.runtime.adapter.list('', { depth: 50, includeDirs: false }))
             .map((e) => e.path)
@@ -287,7 +436,8 @@ describe('tool moves, folder moves and outside churn against a rebuild', () => {
           if (all.length === 0) break;
           const rel = pick(all);
           const abs = path.join(root, ...rel.split('/'));
-          const op = mode === 'tools' ? pick([0, 1, 2, 2, 3, 3, 3, 6, 7]) : Math.floor(r() * 10);
+          const op =
+            mode === 'tools' ? pick([0, 1, 2, 2, 3, 3, 3, 6, 7, 10, 11]) : Math.floor(r() * 12);
           if (op === 0) {
             const to = `${pick(FOLDERS)}/${pick(NAMES)}${Math.floor(r() * 3)}.md`;
             await call('vault_move', { from: rel, to });
@@ -320,6 +470,11 @@ describe('tool moves, folder moves and outside churn against a rebuild', () => {
             await call('vault_delete', { path: rel, confirm: true });
           } else if (op === 7) {
             await call('vault_append', { path: rel, content: `[[${pick(NAMES)}]]` });
+          } else if (op === 10) {
+            const patches = await editPatches(rel);
+            if (patches) await call('vault_edit', { path: rel, patches });
+          } else if (op === 11) {
+            await transaction(all, i);
           } else if (op === 9) {
             // an outside program creates a note under a name that links point at
             const created = path.join(root, pick(FOLDERS), `${pick(NAMES)}.md`);
@@ -447,12 +602,11 @@ describe('tool moves, folder moves and outside churn against a rebuild', () => {
         await h.close();
       }
     },
-    60_000,
   );
 
   afterAll(() => {
     // only for a mix whose cases all ran (a run filtered to one seed has no total to speak of)
-    for (const mix of ['mixed', 'tools'] as const) {
+    for (const mix of ['mixed', 'tools', 'events'] as const) {
       if (casesRun[mix] !== CASES.filter((c) => c.mode === mix).length) continue;
       for (const [kind, least] of Object.entries(MIN_TOTALS[mix])) {
         expect(totals[mix][kind] ?? 0, `${mix}: successful ${kind}`).toBeGreaterThanOrEqual(least);
