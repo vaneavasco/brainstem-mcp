@@ -128,12 +128,24 @@ Not covered:
   own path check still refuses to read through a link that leads outside the vault or into
   `_brainstem/`.
 
-Limits on notes another program writes at the same time: every tool that changes an existing note
-writes with the hash of what it read, so an edit another program made in between is answered with
-`CONFLICT`, not overwritten; `vault_transaction` does not yet (an edit made between its check and
-its write is overwritten). A tool that creates a note which must not exist yet (the daily note from
-its template, a canvas's first node, `vault_create_from_template`) checks and then writes, so
-another program creating that same file in that instant is overwritten.
+Limits on notes another program writes at the same time:
+
+- The tools whose read is separate from their write (`vault_move`'s link rewrites, `vault_append`
+  at a heading, and the canvas tools that change an existing canvas) write with the hash of what
+  they read, so an edit another program made in between is answered with `CONFLICT`, not
+  overwritten.
+- The adapter's own read-modify-write operations (`vault_edit`, `vault_append` without a heading
+  and `vault_daily_note_append`'s append, `vault_frontmatter_update`,
+  `vault_batch_frontmatter_update`, and `vault_write` with `mergeFrontmatter`) read and write
+  within one call; a caller's `expectedHash`, when given, is checked inside that call.
+- For all of them, what remains is the window between the check (or the read) and the write,
+  listed under "Not covered" above: an edit another program makes in it is overwritten.
+- `vault_transaction` does not check at write time yet: an edit made between its checks and its
+  writes is overwritten.
+- A tool that creates a note which must not exist yet (the daily note from its template, a
+  canvas's first node, `vault_create_from_template`, `vault_append` on a file that does not exist
+  yet) checks and then writes, so another program creating that same file in that instant is
+  overwritten.
 
 Not run, which is a statement about testing and not a known hole: the HTTP server in Docker
 Desktop on Windows and on macOS.
