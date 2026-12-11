@@ -313,6 +313,44 @@ describe('sharedWatchDir: one recursive OS watch for every folder', () => {
     opened[0]?.emit('rename', null);
     expect(second.got).toEqual([]);
   });
+
+  it('a listener that throws does not keep the event from the registrations after it; the first error comes out', () => {
+    const { watchDir, opened } = setup();
+    const first = new Error('first listener');
+    const later: string[] = [];
+    watchDir(at('a'), () => {
+      throw first;
+    });
+    watchDir(at('a'), () => {
+      throw new Error('second listener');
+    });
+    watchDir(at('a'), (type, name) => later.push(`${type} ${name ?? '-'}`));
+    // R3: a named event
+    expect(() => opened[0]?.emit('rename', 'a\\n.md')).toThrow(first);
+    // R5: an event without a name
+    expect(() => opened[0]?.emit('rename', null)).toThrow(first);
+    expect(later).toEqual(['rename n.md', 'rename -']);
+  });
+
+  it('R6: an error listener that throws does not keep the error from the registrations after it; the first error comes out', () => {
+    const { watchDir, opened } = setup();
+    const first = new Error('first error listener');
+    const got: string[] = [];
+    const h1 = watchDir(at('a'), () => {});
+    const h2 = watchDir(ROOT, () => {});
+    const h3 = watchDir(at('b'), () => {});
+    h1.on('error', () => {
+      throw first;
+    });
+    h1.on('error', () => got.push('a, its second listener'));
+    h2.on('error', () => {
+      throw new Error('second error listener');
+    });
+    h3.on('error', (error) => got.push(`b ${(error as Error).message}`));
+    expect(() => opened[0]?.fail(new Error('broke'))).toThrow(first);
+    expect(got).toEqual(['a, its second listener', 'b broke']);
+    expect(opened[0]?.closes).toBe(1);
+  });
 });
 
 describe('osWatchDir', () => {

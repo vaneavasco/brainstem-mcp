@@ -82,7 +82,9 @@ export function sharedWatchDir(options: SharedWatchOptions): WatchDir {
       targets = [...set];
       name = p.basename(filename);
     }
-    for (const reg of targets) if (!reg.closed) reg.listener(eventType, name);
+    eachOf(targets, (reg) => {
+      if (!reg.closed) reg.listener(eventType, name);
+    });
   };
 
   const closeOs = (): void => {
@@ -101,9 +103,10 @@ export function sharedWatchDir(options: SharedWatchOptions): WatchDir {
     // listener opens a new OS watch, which serves none of the registrations made before.
     closeOs();
     registry.clear();
-    for (const reg of all) {
-      for (const cb of [...reg.onError]) if (!reg.closed) cb(error);
-    }
+    const calls = all.flatMap((reg) => [...reg.onError].map((cb) => ({ reg, cb })));
+    eachOf(calls, ({ reg, cb }) => {
+      if (!reg.closed) cb(error);
+    });
   };
 
   const open = (): DirWatchHandle => {
@@ -142,6 +145,22 @@ export function sharedWatchDir(options: SharedWatchOptions): WatchDir {
       },
     };
   };
+}
+
+/** Calls `call` on every item, even when one throws; then throws the first error, if any. One
+ *  listener that throws must not keep an event, or an error, from the folders after it: after an
+ *  error of the OS watch the registry is empty, so a folder that missed it would keep a handle
+ *  that looks live and never hears of anything again. */
+function eachOf<T>(items: readonly T[], call: (item: T) => void): void {
+  let first: { error: unknown } | null = null;
+  for (const item of items) {
+    try {
+      call(item);
+    } catch (error) {
+      first ??= { error };
+    }
+  }
+  if (first) throw first.error;
 }
 
 /** The WatchDir a FolderWatcher uses when it is given none: shared on Windows, one per folder
