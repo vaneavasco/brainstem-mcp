@@ -2511,6 +2511,37 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     }
   });
 
+  it('a remembered sub-folder that is tracked again, unconfirmed, is counted once and retried by itself', async () => {
+    await write('g/in.md');
+    // `g` answers gone at the scan (remembered by the vault folder), then fails with EIO.
+    const plan = planListings('g', ['ENOENT', 'EIO']);
+    try {
+      const f = start({ retryMs: BY_HAND });
+      await f.watcher.ready;
+      await f.watcher.whenIdle();
+      // Remembered, not tracked: the vault folder counts.
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 1, failed: 1 });
+      await tick(f.watcher); // lists the vault folder, which adds `g`: its listing fails
+      expect(plan.roots()).toBe(2);
+      expect(codes(f)).toEqual(['ENOENT', 'EIO']);
+      // Tracked and unconfirmed: `g` counts, the vault folder no longer does.
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 1 });
+      // `g` is retried on its own; the vault folder is not listed again for it.
+      for (let i = 0; i < 3; i++) await tick(f.watcher);
+      expect(plan.roots()).toBe(2);
+      expect(codes(f)).toEqual(['ENOENT', 'EIO']);
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 1 });
+      // Its listing works again: confirmed, the name forgotten, nothing counts.
+      plan.restore();
+      await tick(f.watcher);
+      expect(f.events).toEqual([{ type: 'create', path: 'g/in.md' }]);
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 0 });
+      expect(retryTimerOf(f.watcher)).toBeNull();
+    } finally {
+      plan.restore();
+    }
+  });
+
   it('a sub-folder that answers gone during its first listing is tried again by the next tick', async () => {
     await write('top.md');
     const f = start({ retryMs: BY_HAND });

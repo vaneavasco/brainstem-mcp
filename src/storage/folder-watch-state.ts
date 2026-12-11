@@ -193,9 +193,9 @@ export function resumeReported(watch: WatchState): WatchState {
  * - W2. Polling mode: no retry timer; every folder's watch is `polled`, and every known file has
  *   a stamp. Events mode: no folder's watch is `polled`.
  * - W3. Events mode: while `rootLost`, or any folder is due (`due`: its watch missing, its last
- *   listing unconfirmed, sub-folders to try again, or an episode open), the retry timer is
- *   armed. Not the converse: it may stay armed for one tick after the last folder that was due
- *   has been dropped.
+ *   listing unconfirmed, an untracked sub-folder to try again, or an episode open), the retry
+ *   timer is armed. Not the converse: it may stay armed for one tick after the last folder that
+ *   was due has been dropped.
  * - W4. Events mode, `rootLost`: no folder has a live watch.
  * - W5. `identityOff`: no folder has an `identity`.
  * - W6. The tree is whole: the root is tracked; every other folder's parent is tracked and has
@@ -212,8 +212,8 @@ export function resumeReported(watch: WatchState): WatchState {
  *   sub-folders (the root keeps what it knew when it is found replaced).
  *
  * `stats().failed` counts the folders whose watch is missing, whose listing is unconfirmed, or
- * that hold sub-folders to try again (all of them while `rootLost`), so by W3 a count above 0 in
- * events mode means the retry timer is armed.
+ * that hold an untracked sub-folder to try again (all of them while `rootLost`), so by W3 a count
+ * above 0 in events mode means the retry timer is armed.
  */
 export interface Folder {
   /** Vault-relative, forward slashes; '' for the root. */
@@ -243,11 +243,12 @@ export interface Folder {
   subs: Set<string>;
   /** Events mode: names its listing shows as folders that were dropped during their own first
    *  listing (they answered gone, or were found replaced, before a listing of theirs was ever
-   *  confirmed). Each is reported once when it is remembered; while any is held the folder is
-   *  due and counts in `failed`, and each retry tick lists this folder again, which tries them
-   *  again (never at once: a name that can never be opened costs one listing per retry period).
-   *  A name is forgotten when its folder is added and confirmed, or when this folder's listing
-   *  no longer shows it as a folder. */
+   *  confirmed). Each is reported once when it is remembered; while one of them is not tracked
+   *  (`retriesSubs`) the folder is due and counts in `failed`, and each retry tick lists this
+   *  folder again, which tries it again (never at once: a name that can never be opened costs
+   *  one listing per retry period). One tracked again, before a listing of it is confirmed,
+   *  counts and is retried as itself. A name is forgotten when its folder is added and
+   *  confirmed, or when this folder's listing no longer shows it as a folder. */
   subsToRetry: Set<string>;
   /** Which of this folder's other failures have been reported (a failed listing is its `listing`
    *  itself, a failed watch is its `watch` episode): each is reported once, when it starts, not
@@ -273,14 +274,18 @@ export function due(folder: Folder): boolean {
 }
 
 /** Counts in `stats().failed` (outside a lost root, when every folder does): no watch, an
- *  unconfirmed listing, or sub-folders to try again. */
+ *  unconfirmed listing, or an untracked sub-folder to try again. */
 export function countsAsFailed(folder: Folder): boolean {
   return watchMissing(folder.watch) || unconfirmed(folder.listing) || retriesSubs(folder);
 }
 
-/** The folder remembers sub-folders to try again (`subsToRetry`): its next listing tries them. */
+/** The folder remembers a sub-folder to try again that is not tracked now (`subsToRetry`): its
+ *  next listing is what tries it. A remembered name that is tracked again, its first listing not
+ *  confirmed yet, is that folder's own failure: it counts and is retried by itself, and the name
+ *  is kept only so that it is not reported again if the folder is dropped once more. */
 export function retriesSubs(folder: Folder): boolean {
-  return folder.subsToRetry.size > 0;
+  for (const name of folder.subsToRetry) if (!folder.subs.has(name)) return true;
+  return false;
 }
 
 /** A folder just added at `rel`: nothing listed, no watch yet (`polled` in polling mode). */
