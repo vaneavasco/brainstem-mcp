@@ -109,12 +109,14 @@ the index's own events do not pass `assertInsideRoot`: the watcher, `src/storage
 only lists folders and `lstat`s entries and never opens a file; it does not walk into an entry that
 is a link, and each time it has read a folder, the vault root included (a listing, or `lstat`s of
 names in it), it `lstat`s the folder itself again and uses what it read only if the folder is still
-a real directory, so a listing made through a link is thrown away; a vault root that is not one (a
-link or a file at the vault path) is kept and retried, never followed and never dropped: the first
-look that shows the vault path is not a real directory marks it lost, and nothing below it is read
-until a look shows a directory there again; it takes
-new names only from a folder's listing and skips dot names and the reserved name; the index asks
-the adapter before it adds anything).
+a real directory, so a listing made through a link is thrown away (except within a double swap,
+below); a vault root that is not one (a link or a file at the vault path) is kept and retried,
+never dropped, and never followed once a look at the vault path shows it: the first look that
+shows the vault path is not a real directory marks it lost, and nothing below it is read until a
+look shows a directory there again (before any look at the vault path has shown the link, a
+listing of a folder below it can still go through the link as an ancestor: the replaced-ancestor
+limit below); it takes new names only from a folder's listing and skips dot names and the
+reserved name; the index asks the adapter before it adds anything).
 
 Not covered:
 
@@ -129,6 +131,14 @@ Not covered:
   (or of the replaced ancestor); until then the watcher can report paths below it. The adapter's
   own path check still refuses to read through a link that leads outside the vault or into
   `_brainstem/`.
+- A folder, or an ancestor, swapped away and back within one listing and its confirmation (two
+  swaps in milliseconds): the watcher's check sees the original folder again and uses the listing.
+  When the folder in between is a real directory inside the vault, that is only a correctness
+  limit (wrong deletes and creates until the next listing or the timed reconcile). When it is a
+  link, the names behind the link can be taken for that one listing as entries of the folder
+  (for a folder compared by stamps, with their sizes and times, which are only compared): no
+  content is read, and once the folder is back a path built from those names does not exist in
+  the vault, so the index, which reads each through the adapter, finds nothing there.
 
 Limits on notes another program writes at the same time:
 

@@ -136,7 +136,10 @@ type Confirmation = 'real' | 'handled' | 'unconfirmed';
  * the first disk call that shows it is not a real directory (gone, a link or a file) marks the
  * vault folder lost, and nothing below it is read until a call shows a directory there again
  * (`watchFolder`, `confirm`, `vanished`; a polling pass starts with an `lstat` of it, a retry
- * tick while it is lost with `rootIsBack`). A flush lists the folder, except when
+ * tick while it is lost with `rootIsBack`). One answer of gone is enough, even for an instant:
+ * the vault folder is lost until the next retry (events mode: up to `retryMs`, 30 s; polling: the
+ * next pass), with one report and one resume. Another error (EACCES, EIO) does not lose it.
+ * A flush lists the folder, except when
  * all of its events since the last flush were of the `change` type and named known entries: those
  * names are `lstat`ed instead (`flushFolder`). A `rename` event is always answered by a listing.
  *
@@ -173,7 +176,8 @@ type Confirmation = 'real' | 'handled' | 'unconfirmed';
  * | watch broke               | stamps like a folder in polling mode (`stamping`: recorded at |
  * |                           | its first listing, or when its watch breaks; every tick, the  |
  * |                           | one that opens the watch again included, reports an `update`  |
- * |                           | for a changed stamp; dropped once it is watched again). So an |
+ * |                           | for a changed stamp; dropped once it is watched again and a   |
+ * |                           | listing has compared them, a tick's or a flush's). So an      |
  * |                           | edit is reported within one retry period, except one made     |
  * |                           | between the watch's last delivered event and the moment the   |
  * |                           | job that handles its break has taken the stamps: that job     |
@@ -184,7 +188,10 @@ type Confirmation = 'real' | 'handled' | 'unconfirmed';
  * |                           | rules in folder-watch-state.ts): reported once, its resume    |
  * |                           | reported once (the first tick that finds the watch opened     |
  * |                           | again alive); further breaks are silent until the watch has   |
- * |                           | held for `settleTicks` ticks                                  |
+ * |                           | held for `settleTicks` ticks. A sub-folder added back under a |
+ * |                           | remembered name starts inside the episode its name's report   |
+ * |                           | opened: for `settleTicks` ticks after it returns a break of   |
+ * |                           | its watch is not reported; its resume is                      |
  * | an entry in it: its       | reported once (the folder's `reported.entries`), its state    |
  * | `lstat` fails (not gone)  | left as it was; cleared when it is found, deleted or unlisted |
  * | brought in line: a pass   | reported once (`reported.pass`), cleared when a pass or tick  |
@@ -599,6 +606,20 @@ export class FolderWatcher {
    * files `lstat`ed while the root is away and the root back before this confirmation (each such
    * file gets a `delete`, and a `create` at the next pass or retry tick, up to `retryMs` later);
    * in events mode, the same for the names the all-known route of a flush `lstat`s.
+   * Not covered either: a folder, or an ancestor, swapped away and back while it is listed. It
+   * takes two swaps (away and back) of the folder itself or of any ancestor, the vault folder
+   * included, inside one listing and its confirmation. The listing of the folder in between can
+   * then be used, with deletes and creates for what differs, until the folder's next listing or
+   * the timed reconcile; for the vault folder, a sub-folder not in the listing in between is
+   * dropped and stays unwatched until the vault folder is next listed (the timed reconcile
+   * repairs the index, not the watch). A swap away and back that completes before this `lstat`
+   * cannot be seen with `readdir` plus `lstat` (Node gives no `fstat` of a folder being listed),
+   * so it is not closed. When the folder in between is a real directory inside the vault it is a
+   * correctness limit, not a visibility one. When it is a link, swapped in and out within that
+   * moment, the names behind the link can be taken for one listing as entries of the folder
+   * (with, for a stamped folder, their sizes and times, only ever compared): no content is read,
+   * and once the folder is back a path built from those names does not exist in the vault, so
+   * the index's read of a reported one finds nothing.
    */
   private async confirm(folder: Folder): Promise<Confirmation> {
     let st: Stats | BigIntStats;
@@ -1333,7 +1354,8 @@ export class FolderWatcher {
    *  folder at the vault path (as a retry tick does in events mode): until then nothing is listed
    *  there, so nothing is read through a link left at the vault's path. */
   private async pass(): Promise<void> {
-    // Lost: nothing until an `lstat` shows a real folder there; else gone, a link or a file loses it.
+    // Lost: nothing until an `lstat` shows a real folder there; else gone, a link or a file loses
+    // it.
     if (!(await (this.rootLost ? this.rootIsBack() : this.vaultIsFolder()))) return;
     const rels = [...this.folders.keys()].sort();
     for (const rel of rels) {

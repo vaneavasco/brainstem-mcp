@@ -206,8 +206,9 @@ export function resumeReported(watch: WatchState): WatchState {
  * - F2. A `back` watch has held fewer than `settleTicks` ticks, and above 0 only once `resumed`.
  * - F4. Every stamp is of a known file (`stamps` has no name `files` lacks).
  * - F5. `stamps` kept with a live watch only while its listing is unconfirmed: the tick that
- *   opened the watch again could not use its listing, so the folder is due and the next tick
- *   compares and drops the stamps.
+ *   opened the watch again could not use its listing, so the folder is due, and the next
+ *   confirmed listing of it (a tick's, or a flush's if one comes first) compares and drops the
+ *   stamps.
  * - F6. A folder other than the root that was never listed (`listedOnce`) knows no files and no
  *   sub-folders (the root keeps what it knew when it is found replaced).
  *
@@ -236,9 +237,10 @@ export interface Folder {
   /** The stamps (size and modification time) of its files, when the folder is compared by them;
    *  null when it is not. Polling mode: always kept. Events mode: kept from the moment the
    *  folder has no watch (its first listing without one, or the job that handles a break) until
-   *  the tick that opens its watch again has compared them (`dropStamps`); with a watch, its
-   *  events say what changed. A known file without an entry has no stamp recorded yet: its next
-   *  stamped listing records one without comparing. */
+   *  its watch is open again and a confirmed listing has compared them, the reopening tick's or
+   *  a flush's (`dropStamps`); with a watch, its events say what changed. A known file without
+   *  an entry has no stamp recorded yet: its next stamped listing records one without comparing.
+   */
   stamps: Map<string, string> | null;
   subs: Set<string>;
   /** Events mode: names its listing shows as folders that were dropped during their own first
@@ -248,8 +250,9 @@ export interface Folder {
    *  folder again, which tries it again (never at once: a name that can never be opened costs
    *  one listing per retry period). One tracked again, before a listing of it is confirmed,
    *  counts and is retried as itself; it starts inside the watch-failure episode the name's
-   *  report opened (`startingWatch`), so a watch that cannot be opened is not reported again. A name is forgotten when its folder is added and
-   *  confirmed, or when this folder's listing no longer shows it as a folder. */
+   *  report opened (`startingWatch`), so a watch that cannot be opened is not reported again. A
+   *  name is forgotten when its folder is added and confirmed, or when this folder's listing no
+   *  longer shows it as a folder. */
   subsToRetry: Set<string>;
   /** Which of this folder's other failures have been reported (a failed listing is its `listing`
    *  itself, a failed watch is its `watch` episode): each is reported once, when it starts, not
@@ -292,7 +295,9 @@ export function retriesSubs(folder: Folder): boolean {
 /** The watch state a folder starts in: `polled` in polling mode; `none` in events mode, except
  *  for a folder added back under a name its parent remembers (`subsToRetry`), whose report stands
  *  for an open episode: it starts `down`, so a watch that cannot be opened is not reported again
- *  at every retry, and once its watch opens and holds, one resume is reported. */
+ *  at every retry, and once its watch opens and holds, one resume is reported. The side effect:
+ *  for `settleTicks` ticks after a remembered sub-folder returns, a break of its watch is not
+ *  reported; its resume is (every reported failure is followed by exactly one resume). */
 export function startingWatch(eventsMode: boolean, remembered: boolean): WatchState {
   if (!eventsMode) return { kind: 'polled' };
   return remembered ? { kind: 'down', resumed: false } : none;
