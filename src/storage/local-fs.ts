@@ -216,9 +216,10 @@ function isUnreadableFolderError(error: unknown): boolean {
   return code === 'EACCES' || code === 'EPERM';
 }
 
-/** Windows can report any of these for a rename into (or over) a directory another process — the
- *  file watcher, most often — still holds a handle inside: none of them mean the rename is wrong,
- *  only that it needs a moment. Named platform-neutrally because nothing here is Windows-specific,
+/** Windows can report any of these for a rename into (or over) a directory another program (a
+ *  sync client, an antivirus scan) still holds a handle inside: none of them mean the rename is
+ *  wrong, only that it needs a moment. (The vault watcher holds no handle below the vault folder
+ *  there: its folders share one OS watch on the vault folder.) Named platform-neutrally because nothing here is Windows-specific,
  *  even though only Windows is expected to ever actually hit it. */
 function isRetryableRenameError(error: unknown): boolean {
   const code =
@@ -763,8 +764,8 @@ export class LocalFSAdapter implements StorageAdapter {
     try {
       await fs.writeFile(tmp, bytes, { flag: 'wx' });
       // Every write goes through this rename — the same transient EPERM/EBUSY/EACCES a folder
-      // delete can hit on Windows (a held handle, most often the watcher's) can just as well land
-      // on an ordinary write's tmp-to-real rename; observed on CI as an occasional `IO` on a plain
+      // delete can hit on Windows (a handle another program holds) can just as well land on an
+      // ordinary write's tmp-to-real rename; observed on CI as an occasional `IO` on a plain
       // vault_write/canvas update with nothing else wrong.
       await renameWithRetry(tmp, abs);
     } catch {
@@ -1047,10 +1048,10 @@ export class LocalFSAdapter implements StorageAdapter {
     try {
       await renameWithRetry(fromAbs, toAbs);
     } catch (error) {
-      // A folder rename can still lose to a handle held open past the whole retry window (the
-      // file watcher, most often, on Windows): fall back to copying the tree instead of moving
-      // it, rather than failing the delete outright. A file has no such fallback — and needs
-      // none, a single rename is not expected to be held open this long.
+      // A folder rename can still lose to a handle held open past the whole retry window (on
+      // Windows, another program's: a sync client, an antivirus scan): fall back to copying the
+      // tree instead of moving it, rather than failing the delete outright. A file has no such
+      // fallback — and needs none, a single rename is not expected to be held open this long.
       if (!fromStat.isDirectory() || !isRetryableRenameError(error)) {
         throw new VaultError('IO', `Failed to move ${p} to trash.`);
       }
