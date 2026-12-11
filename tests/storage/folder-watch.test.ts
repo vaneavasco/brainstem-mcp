@@ -1602,6 +1602,44 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     }
   });
 
+  it('a found-again tick whose vault folder refresh throws leaves no watch open while it is lost', async () => {
+    await write('a.md');
+    await write('S/s.md');
+    const f = start({ retryMs: BY_HAND });
+    await f.watcher.ready;
+    const moveBack = await moveRootAway();
+    try {
+      f.fire('', 'a.md');
+      await f.watcher.whenIdle();
+      expect(codes(f)).toEqual(['ENOENT']);
+      await moveBack();
+      // The tick finds a directory at the vault path, opens its watch, and its refresh throws
+      // (the listing's entries throw when asked what they are), before the listing is confirmed.
+      let once = true;
+      const spy = throwingEntries('', () => {
+        if (!once) return null;
+        once = false;
+        return new Error('pass broke');
+      });
+      try {
+        await tick(f.watcher); // the wrapped whenIdle checks the invariants: W4 among them
+      } finally {
+        spy.mockRestore();
+      }
+      expect(once).toBe(false);
+      const view = testView(f.watcher);
+      expect(view.rootLost).toBe(true);
+      expect([...view.folders.values()].filter((x) => x.watch.kind === 'live')).toEqual([]);
+      expect(invariantViolations(f.watcher, watchCounts.get(f.watcher))).toEqual([]);
+      // The next tick finds it again.
+      await tick(f.watcher);
+      expect(view.rootLost).toBe(false);
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 0 });
+    } finally {
+      await moveBack();
+    }
+  });
+
   it('a vault folder found again reports once even when its watch cannot be opened yet', async () => {
     await write('a.md');
     const failFor: string[] = [];

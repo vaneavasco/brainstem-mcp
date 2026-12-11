@@ -222,6 +222,8 @@ export class Retry implements RetryArm {
       // Watched again all the same: its events say what changes from now on (the report makes
       // the caller reconcile what this listing did not get to).
       if (folder.stamps && handleOf(folder.watch)) dropStamps(folder);
+      // The vault folder of a found-again tick is still lost: what the tick opened is closed.
+      if (root.afterRetryListing(folder, start, false, episode) === 'stop') return 'stop';
       return 'quiet';
     }
     const confirmed = look.kind === 'seen' && look.value;
