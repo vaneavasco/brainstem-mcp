@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { FrontmatterIndex } from '../../src/vault/frontmatter-index.ts';
 import { VaultGraph } from '../../src/vault/graph.ts';
 import { createLocalRuntime } from '../../src/vault/runtime.ts';
+import { startHarness } from '../tools/harness.ts';
 
 let root: string;
 let outside: string;
@@ -110,4 +111,201 @@ describe('a runtime over a vault that is changed from outside', () => {
       await runtime.close();
     }
   }, 60_000);
+});
+
+// ---------------------------------------------------------------------------------------------
+// The same question with the tools in the mix: seeded random interleavings of tool calls (single
+// note and folder moves, writes, appends, deletes) and outside changes (edits, renames, deletes,
+// case-only renames), over a runtime with a polling watcher. When the churn is over the live
+// index must equal a fresh build and the live graph a reference rebuild, and the graph must have
+// got there incrementally.
+
+/** `mixed`: tool calls and every kind of outside change, with a short reconcile period.
+ *  `tools`: tool calls and outside edits only, with the reconcile timer OFF, so what the tools
+ *  themselves put in the index (a move's rename, a write) has no sweep to hide behind. */
+const CASES: { seed: number; mode: 'mixed' | 'tools' }[] = [
+  { seed: 1, mode: 'mixed' },
+  { seed: 2, mode: 'mixed' },
+  { seed: 3, mode: 'mixed' },
+  { seed: 11, mode: 'tools' },
+  { seed: 12, mode: 'tools' },
+  { seed: 13, mode: 'tools' },
+];
+const OPS = 60;
+const NAMES = ['alpha', 'beta', 'Gamma', 'gamma', 'delta', 'eps', 'zeta', 'hub'];
+const FOLDERS = ['a', 'b', 'c/d', 'e'];
+
+/** A small deterministic generator (no Math.random): the same seed is the same run. */
+function rng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    return state / 2 ** 32;
+  };
+}
+
+/** An outside program saving a file the way editors do: a temp file, then a rename, because a
+ *  program writing in place can be read half-written (a known limit, not what this test is
+ *  about). On Windows a rename over a file whose handle is held for a moment (the watcher's)
+ *  fails EPERM/EBUSY/EACCES: a few short retries, as the adapter's own rename has. */
+async function saveAtomically(abs: string, content: string): Promise<void> {
+  const tmp = path.join(path.dirname(abs), `.${path.basename(abs)}.save.tmp`);
+  await fs.writeFile(tmp, content);
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await fs.rename(tmp, abs);
+      return;
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      if (attempt >= 5 || !['EPERM', 'EBUSY', 'EACCES'].includes(code ?? '')) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 10 * attempt));
+    }
+  }
+}
+
+/** Whether this temp folder's disk tells `Probe.md` from `probe.md`. A case-only rename behaves
+ *  differently on a disk that ignores case (macOS and Windows by default), so such renames are
+ *  generated only where the disk keeps case; the rest of the mix runs everywhere. */
+async function diskKeepsCase(dir: string): Promise<boolean> {
+  const upper = path.join(dir, 'CaseProbe.tmp');
+  await fs.writeFile(upper, 'x');
+  try {
+    await fs.access(path.join(dir, 'caseprobe.tmp'));
+    return false;
+  } catch {
+    return true;
+  } finally {
+    await fs.rm(upper, { force: true });
+  }
+}
+
+describe('tool moves, folder moves and outside churn against a rebuild', () => {
+  it.each(CASES)(
+    'seed $seed ($mode): live index and graph equal a rebuild, built incrementally',
+    async ({ seed, mode }) => {
+      const r = rng(seed);
+      const pick = <T>(items: T[]): T => items[Math.floor(r() * items.length)] as T;
+      const body = (): string => {
+        const parts: string[] = [`# H${Math.floor(r() * 3)}`, 'text ^b1'];
+        for (let i = 0, n = 1 + Math.floor(r() * 4); i < n; i += 1) {
+          const target = pick(NAMES);
+          const style = Math.floor(r() * 5);
+          if (style === 0) parts.push(`[[${target}]]`);
+          else if (style === 1) parts.push(`[[${pick(FOLDERS)}/${target}|al]]`);
+          else if (style === 2) parts.push(`[x](${target}.md)`);
+          else if (style === 3) parts.push(`[[${target}#H1]]`);
+          else parts.push(`![[${target}]] #tag/${target.toLowerCase()}`);
+        }
+        return `${parts.join('\n')}\n`;
+      };
+
+      // the vault before the runtime starts
+      for (const folder of FOLDERS) {
+        for (const name of NAMES) {
+          if (r() < 0.6) await put(root, `${folder}/${name}.md`, body());
+        }
+      }
+      await put(root, 'hub.md', body());
+      const caseKept = await diskKeepsCase(root);
+
+      const h = await startHarness(undefined, null, root, {
+        watchPollMs: 60, // polling: needs no free OS watches, the same on every system
+        // A short reconcile period, as in the real server (there it is five minutes): a polling
+        // watcher cannot see a file that a tool put in the index and an outside program removed
+        // again between two scans, so the sweep is part of what keeps the index equal to the disk.
+        reconcileMs: mode === 'mixed' ? 1_000 : 0,
+      });
+      try {
+        await h.runtime.adapter.watchReady?.();
+        await waitFor(() => h.runtime.index.reconciledAt !== null);
+        h.runtime.graph.backlinks('hub.md'); // built once, before the churn
+        const rebuildsBefore = h.runtime.graph.stats().rebuilds;
+
+        const notes = async (): Promise<string[]> =>
+          (await h.runtime.adapter.list('', { depth: 50, includeDirs: false }))
+            .map((e) => e.path)
+            .filter((p) => p.endsWith('.md'));
+        for (let i = 0; i < OPS; i += 1) {
+          const all = await notes();
+          if (all.length === 0) break;
+          const rel = pick(all);
+          const abs = path.join(root, ...rel.split('/'));
+          const op = mode === 'tools' ? pick([0, 1, 2, 3, 6, 7]) : Math.floor(r() * 9);
+          if (op === 0) {
+            const to = `${pick(FOLDERS)}/${pick(NAMES)}${Math.floor(r() * 3)}.md`;
+            await h.call('vault_move', { from: rel, to });
+          } else if (op === 1) {
+            const dirs = [...new Set(all.map((n) => n.split('/').slice(0, -1).join('/')))].filter(
+              (d) => d !== '',
+            );
+            if (dirs.length > 0) {
+              const dir = pick(dirs);
+              await h.call('vault_move', { from: dir, to: `${dir.replace(/\//g, '_')}m${i}` });
+            }
+          } else if (op === 2) {
+            await h.call('vault_write', { path: rel, content: body() });
+          } else if (op === 3) {
+            await saveAtomically(abs, body()); // an outside edit
+          } else if (op === 4) {
+            const dst = path.join(root, pick(FOLDERS), `${pick(NAMES)}x.md`);
+            await fs.mkdir(path.dirname(dst), { recursive: true });
+            await fs.rename(abs, dst).catch(() => {}); // an outside rename
+          } else if (op === 5) {
+            await fs.rm(abs, { force: true }); // an outside delete
+          } else if (op === 6) {
+            await h.call('vault_delete', { path: rel, confirm: true });
+          } else if (op === 7) {
+            await h.call('vault_append', { path: rel, content: `[[${pick(NAMES)}]]` });
+          } else if (caseKept) {
+            const base = path.basename(abs);
+            const flipped =
+              base[0] === base[0]?.toUpperCase()
+                ? base.toLowerCase()
+                : `${base[0]?.toUpperCase()}${base.slice(1)}`;
+            await fs.rename(abs, path.join(path.dirname(abs), flipped)).catch(() => {}); // case only
+          }
+          // vary what the watcher sees between two operations (timing, not synchronisation)
+          if (r() < 0.3) await new Promise((resolve) => setTimeout(resolve, Math.floor(r() * 120)));
+        }
+
+        // settle: the live index equals a fresh build (true for good once reached: no more churn)
+        let fresh = await FrontmatterIndex.build(h.runtime.adapter);
+        await waitFor(async () => {
+          fresh = await FrontmatterIndex.build(h.runtime.adapter);
+          return (
+            isDeepStrictEqual(pairs(h.runtime.index), pairs(fresh)) &&
+            isDeepStrictEqual([...h.runtime.index.assets()].sort(), [...fresh.assets()].sort())
+          );
+        });
+        expect(pairs(h.runtime.index)).toEqual(pairs(fresh));
+
+        // the live graph equals a reference rebuild over the files as they are on disk
+        const reference = new VaultGraph(fresh, { incremental: false });
+        const live = h.runtime.graph;
+        for (const entry of fresh.all()) {
+          expect(live.backlinks(entry.path), `backlinks of ${entry.path}`).toEqual(
+            reference.backlinks(entry.path),
+          );
+          expect(live.outgoing(entry.path), `links of ${entry.path}`).toEqual(
+            reference.outgoing(entry.path),
+          );
+        }
+        expect(live.unresolved()).toEqual(reference.unresolved());
+        expect(live.ambiguous()).toEqual(reference.ambiguous());
+        expect(live.tags()).toEqual(reference.tags());
+        for (const name of NAMES) {
+          for (const from of ['hub.md', 'a/x.md', 'c/d/y.md']) {
+            expect(live.resolve(name, from), `resolve ${name} from ${from}`).toEqual(
+              reference.resolve(name, from),
+            );
+          }
+        }
+        // ... and it got there without a rebuild from scratch, so the comparison means something
+        expect(live.stats().rebuilds).toBe(rebuildsBefore);
+      } finally {
+        await h.close();
+      }
+    },
+    60_000,
+  );
 });
