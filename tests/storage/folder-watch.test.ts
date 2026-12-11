@@ -925,7 +925,11 @@ describe('FolderWatcher (events, fake watches)', () => {
       await watcher.whenIdle();
       expect(sorted(events)).toEqual(want);
       expect(watcher.stats()).toEqual({ mode: 'polling', folders: 4, failed: 0 });
-      expect(errors).toHaveLength(1);
+      // The pass that confirmed N's listing reported it back, once.
+      expect(errors.map((e) => (e as NodeJS.ErrnoException).code)).toEqual([
+        'EIO',
+        WATCH_RESUMED_CODE,
+      ]);
     } finally {
       spy.mockRestore();
     }
@@ -1034,8 +1038,10 @@ describe('FolderWatcher (events, fake watches)', () => {
       const failedBefore = failedCalls;
       failing = true;
       await waitFor(() => failedCalls >= failedBefore + 5);
-      expect(errors).toHaveLength(2);
-      expect((errors[1] as Error).message).toBe('reconcile broke');
+      // The pass that got through reported K back; the next failure is reported again.
+      expect(errors).toHaveLength(3);
+      expect(isResumed(errors[1])).toBe(true);
+      expect((errors[2] as Error).message).toBe('reconcile broke');
     } finally {
       spy.mockRestore();
     }
@@ -1513,6 +1519,91 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     },
   );
 
+  /** A polling watcher whose passes the test runs by hand (`testView(...).pass()`). */
+  const byHandPolling = async () => {
+    const errors: unknown[] = [];
+    const watcher = new FolderWatcher({
+      root,
+      pollMs: BY_HAND,
+      onChange: () => undefined,
+      onError: (e) => errors.push(e),
+    });
+    watchers.push(watcher);
+    await watcher.ready;
+    const pass = () => testView(watcher).pass();
+    const codesOf = () =>
+      errors.map((e) => (e as NodeJS.ErrnoException).code ?? (e as Error).message);
+    return { watcher, errors, pass, codesOf };
+  };
+
+  it('polling: a vault folder lost and back is reported once and resumed once', async () => {
+    await write('a.md');
+    const p = await byHandPolling();
+    const moveBack = await moveRootAway();
+    try {
+      await p.pass();
+      await p.pass();
+      expect(p.codesOf()).toEqual(['ENOENT']);
+      await moveBack();
+      await p.pass();
+      expect(p.codesOf()).toEqual(['ENOENT', WATCH_RESUMED_CODE]);
+      await p.pass(); // nothing came back in this one
+      expect(p.codesOf()).toEqual(['ENOENT', WATCH_RESUMED_CODE]);
+    } finally {
+      await moveBack();
+    }
+  });
+
+  it('polling: a sub-folder whose pass failed, or whose listing failed, is resumed once when it works again', async () => {
+    await write('S/s.md');
+    await write('T/t.md');
+    const p = await byHandPolling();
+    // While `failing`: S's pass throws (the entries of its listing throw when asked what they
+    // are), and T's listing fails with EIO (its listing is not confirmed).
+    let failing = true;
+    const [sAbs, tAbs] = [path.join(root, 'S'), path.join(root, 'T')];
+    const real = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(fs, 'readdir').mockImplementation((async (
+      dir: unknown,
+      ...rest: unknown[]
+    ) => {
+      const at = path.resolve(String(dir));
+      if (failing && at === tAbs) throw Object.assign(new Error('i/o error'), { code: 'EIO' });
+      const entries = (await real(dir, ...rest)) as Dirent[];
+      if (!failing || at !== sAbs) return entries;
+      return entries.map((entry) =>
+        Object.assign(Object.create(entry), {
+          isFile: () => {
+            throw new Error('pass broke');
+          },
+        }),
+      );
+    }) as never);
+    try {
+      await p.pass();
+      await p.pass();
+      expect(p.codesOf().sort()).toEqual(['EIO', 'pass broke']);
+      failing = false;
+      await p.pass();
+      expect(p.codesOf().sort()).toEqual(['EIO', WATCH_RESUMED_CODE, 'pass broke']);
+      await p.pass(); // nothing came back in this one
+      expect(p.codesOf()).toHaveLength(3);
+      expect(p.watcher.stats()).toEqual({ mode: 'polling', folders: 3, failed: 0 });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('polling: a pass in which nothing came back reports nothing', async () => {
+    await write('a.md');
+    await write('S/s.md');
+    const p = await byHandPolling();
+    await write('S/new.md');
+    await p.pass();
+    await p.pass();
+    expect(p.errors).toEqual([]);
+  });
+
   it('polling: a vault folder gone for two passes deletes nothing; when back, stamps decide', async () => {
     await write('a.md', 'one');
     await write('b.md');
@@ -1555,7 +1646,9 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
       await waitFor(() => events.length >= 3);
       await watcher.whenIdle();
       expect(sorted(events)).toEqual(['create d.md', 'delete b.md', 'update a.md']);
-      expect(errors).toHaveLength(1);
+      // The pass that found it again reported one resume.
+      expect(errors).toHaveLength(2);
+      expect(isResumed(errors[1])).toBe(true);
       expect(watcher.stats()).toEqual({ mode: 'polling', folders: 1, failed: 0 });
     } finally {
       spy.mockRestore();

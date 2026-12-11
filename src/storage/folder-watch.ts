@@ -115,7 +115,8 @@ const defaultWatchDir: WatchDir = (absDir, listener) =>
  * |                           | read is not used, what is known is                            |
  * |                           | kept with its watch, counts in `failed`, reported once        |
  * |                           | (when the failure begins; a confirmed listing ends it, and    |
- * |                           | that is reported too, `WATCH_RESUMED`, by a tick or a flush)  |
+ * |                           | that is reported too, `WATCH_RESUMED`, by a tick, a flush or  |
+ * |                           | a polling pass)                                               |
  * | not watchable, or its     | no live watch (`watchMissing`): still listed, counts in       |
  * |                           | `failed`, and compared by                                     |
  * | watch broke               | stamps like a folder in polling mode (`stamping`: recorded at |
@@ -140,7 +141,7 @@ const defaultWatchDir: WatchDir = (absDir, listener) =>
  * | an entry in it: its       | reported once (the folder's `reported.entries`), its state    |
  * | `lstat` fails (not gone)  | left as it was; cleared when it is found, deleted or unlisted |
  * | brought in line: a pass   | reported once (`reported.pass`), cleared when a pass or tick  |
- * | or tick throws            | gets through                                                  |
+ * | or tick throws            | gets through, which reports its resume                        |
  * | retried by                | the retry timer (`retryMs`; a lost vault folder's first look  |
  * |                           | after `firstRetryMs`) and its own next event; polling: the    |
  * |                           | next pass (a pass stops at a lost root, and starts with one   |
@@ -159,8 +160,10 @@ const defaultWatchDir: WatchDir = (absDir, listener) =>
  * found again) reports one `WATCH_RESUMED_CODE` error, and so does a flush batch in which a
  * folder whose listing had failed is listed and confirmed again (events mode: a watched folder's
  * listing does not show changed files, and events named while its listings failed are lost; the
- * caller's reconcile does). Polling compares stamps and reports
- * what changed itself.
+ * caller's reconcile does). A polling pass that brings anything back (the lost vault folder found
+ * again, a folder whose failed pass or listing was reported listed and confirmed again) reports
+ * one too, at its end: polling compares stamps and reports what changed itself, and the report
+ * tells the caller the failure it was told of is over.
  * Replacement (identity) is not checked in polling mode, nor on a disk whose folder identity is
  * not stable (`Identity.off`).
  */

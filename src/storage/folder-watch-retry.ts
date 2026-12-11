@@ -206,7 +206,7 @@ export class Retry implements RetryArm {
 export interface PollDeps {
   pollMs: number;
   core: Pick<Core, 'closed' | 'track'>;
-  outlet: Pick<Outlet, 'failPass'>;
+  outlet: Pick<Outlet, 'failPass' | 'resumed'>;
   gate: Gate;
   tree: Pick<Tree, 'rels' | 'get'>;
   root: Pick<VaultRoot, 'lost' | 'passMayStart'>;
@@ -247,22 +247,32 @@ export class Poll {
   /** One pass over every folder, parents first. It is also the retry: a pass stops as soon as the
    *  vault folder is lost, and the next one starts with it again, once an `lstat` shows a real
    *  folder at the vault path (as a retry tick does in events mode): until then nothing is listed
-   *  there, so nothing is read through a link left at the vault's path. */
+   *  there, so nothing is read through a link left at the vault's path. A pass that brings
+   *  anything back (the lost vault folder found again, or a folder whose failed pass or listing
+   *  was reported got through its listing) reports one `WATCH_RESUMED_CODE` error at its end, as
+   *  a retry tick does. */
   async pass(): Promise<void> {
     const { core, outlet, gate, tree, root, listing } = this.#deps;
+    const wasLost = root.lost;
     if (!(await root.passMayStart())) return;
+    let resumed = wasLost;
     for (const rel of tree.rels()) {
       if (core.closed) return;
       const folder = tree.get(rel);
       if (!folder) continue;
+      const failed = folder.reported.pass || unconfirmed(folder.listing);
       // Only a pass that got through its listing, stamps and reconcile clears `reported.pass`.
       try {
         const refreshed = gate.open(folder, 'tracked', await listing.refresh(folder, new Set()));
-        if (refreshed.kind === 'seen' && refreshed.value) folder.reported.pass = false;
+        if (refreshed.kind === 'seen' && refreshed.value) {
+          folder.reported.pass = false;
+          if (failed) resumed = true;
+        }
       } catch (error) {
         outlet.failPass(folder, error);
       }
       if (root.lost) return;
     }
+    if (resumed) outlet.resumed();
   }
 }
