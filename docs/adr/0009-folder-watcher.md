@@ -31,7 +31,7 @@ In events mode a folder's identity (`dev:ino` from a `bigint` `lstat`, none when
   - an event the system dropped without an error (an overflowing OS queue, a backend that loses events);
   - in a folder without a watch, within an open watch-failure episode, an edit made between the last event the watch delivered and the moment the job that handles its break has taken the stamps (that job waits behind a running flush or tick); in a new episode, the break's own report covers it;
   - in a folder compared by stamps (no watch, or polling mode), an edit that keeps both the size and the modification time, to the resolution the disk keeps;
-  - a folder that answered gone during its own first listing although it is there (it is dropped and relisted only with its parent's next event);
+  - a folder that answered gone, or was found replaced by another of the same name, during its own first listing although it is there (it is dropped and relisted only with its parent's next event);
   - events mode: a vault folder that went away or was replaced without an event, an error of its watch or a listing below it that answers gone (a share that goes away quietly; polling mode notices it at the next pass);
   - events mode, once identities are switched off (`identityOff`): a folder replaced by another of the same name (its events go to the old watch);
   - observed on macOS (two CI runs), events mode: a note changed while the vault folder was at another path, not reported after the folder came back.
