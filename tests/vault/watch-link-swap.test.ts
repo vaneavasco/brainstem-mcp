@@ -62,8 +62,10 @@ async function fixture(): Promise<void> {
 /** A directory link: a junction on Windows (no privilege needed), a symlink elsewhere. */
 const link = (target: string, at: string): Promise<void> => fs.symlink(target, at, 'junction');
 
-/** A folder rename, retried a few times: on Windows a handle the watcher holds open at that
- *  instant makes it fail with EPERM, EBUSY or EACCES for a moment. */
+/** A folder rename, retried a few times: on Windows a handle another program holds open for an
+ *  instant (a virus scan) makes it fail with EPERM, EBUSY or EACCES for a moment. A few tries
+ *  cannot outlast a handle that stays open, such as a watch on a folder below the renamed one
+ *  (CI at 9e1e8c3, before the watcher shared one OS watch on Windows): that still fails. */
 async function renameFolder(from: string, to: string): Promise<void> {
   for (let attempt = 1; ; attempt += 1) {
     try {
@@ -155,22 +157,11 @@ describe.each(modes())('a folder swapped for a link ($mode watcher)', ({ mode })
     for (const leak of [VALUE, MARKER]) expect(text(read)).not.toContain(leak);
   }
 
-  /** `refused`: what to do when the system refuses to move the folder aside at all (after the
-   *  retries); without it, that refusal fails the test. */
-  async function swapped(
-    folder: string,
-    vaultKeys: string[],
-    probe: string,
-    refused?: (error: unknown) => void,
-  ): Promise<void> {
+  /** A refusal of the system to move the folder aside (after the retries) fails the test. */
+  async function swapped(folder: string, vaultKeys: string[], probe: string): Promise<void> {
     const at = path.join(root, ...folder.split('/'));
     const aside = path.join(outside, `${folder.replace(/\//g, '_')}-real`);
-    try {
-      await renameFolder(at, aside);
-    } catch (error) {
-      refused?.(error);
-      throw error;
-    }
+    await renameFolder(at, aside);
     await link(beyond, at);
     let restored = false;
     try {
@@ -235,26 +226,10 @@ describe.each(modes())('a folder swapped for a link ($mode watcher)', ({ mode })
   });
 
   it('the same one level up: a/b behind a swapped a', async (ctx) => {
-    // On Windows, with OS events, the watcher holds a directory handle open on a/b, and Windows
-    // refuses to rename a folder while a handle is open on a folder below it (EPERM, which the
-    // retries cannot outlast: the handle stays open). Then the swap cannot be made at all, and
-    // the test skips itself, saying so; the polling variant next to it (no handles) makes the
-    // same swap on Windows. Any other error, or the same one elsewhere, fails the test; if a
-    // later Windows allows the rename, the test simply runs.
-    const refused = (error: unknown) => {
-      if (
-        process.platform === 'win32' &&
-        mode === 'events' &&
-        (error as { code?: string }).code === 'EPERM'
-      ) {
-        ctx.skip(
-          'Windows refuses to rename a while a watch is open on a/b below it (EPERM); the polling variant covers this swap',
-        );
-      }
-    };
-    await withHarness(ctx, () =>
-      swapped('a', ['a/n0.md', 'a/b/n0.md', 'a/b/n1.md'], 'a/b/n0.md', refused),
-    );
+    // Windows refuses to rename a folder while a handle is open on a folder below it. With OS
+    // events the watcher there holds one handle, on the vault folder (one recursive OS watch),
+    // none on a/b, so the swap is made on every system; a refusal (EPERM) fails the test.
+    await withHarness(ctx, () => swapped('a', ['a/n0.md', 'a/b/n0.md', 'a/b/n1.md'], 'a/b/n0.md'));
   });
 });
 
