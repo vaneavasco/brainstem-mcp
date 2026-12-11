@@ -2704,14 +2704,16 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     await fs.writeFile(path.join(`${root}-stage`, 'secret.md'), 's');
     await write('bad/b.md');
     const failFor = ['bad'];
-    const f = start({ retryMs: 10 }, failFor);
+    // Ticks by hand: a timer's tick between reading `attempts` and the swap would try the folder
+    // while it is still one (under load, removing it can take longer than a short period).
+    const f = start({ retryMs: BY_HAND }, failFor);
     await f.watcher.ready;
     const attempts = f.attempts.get('bad') ?? 0;
     await fs.rm(path.join(root, 'bad'), { recursive: true });
     await fs.symlink(`${root}-stage`, path.join(root, 'bad'), 'junction');
     failFor.length = 0;
-    await waitFor(() => f.watcher.stats().folders === 1);
-    await f.watcher.whenIdle();
+    await tick(f.watcher);
+    expect(f.watcher.stats().folders).toBe(1);
     expect(f.attempts.get('bad') ?? 0).toBe(attempts);
     expect(f.opens.get('bad') ?? 0).toBe(0);
     expect(f.events).toEqual([{ type: 'delete', path: 'bad/b.md' }]);
