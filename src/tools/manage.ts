@@ -230,8 +230,17 @@ export function registerManageTools(server: McpServer, tc: ToolContext): void {
 
           // Keep the index coherent for a single note/asset or a whole folder — unconditionally,
           // independent of link rewriting.
+          // What a file is follows its path (a fresh build files `.md` as a note, anything else
+          // as an attachment), so a move that changes the extension across that line changes
+          // what the index holds: the note entry goes and the attachment is added, or the
+          // attachment goes and the note is read below.
           for (const m of plan.moved) {
-            if (m.kind === 'note') index.rename(m.oldPath, m.newPath);
+            const toNote = isMarkdownPath(m.newPath);
+            if (m.kind === 'note' && toNote) index.rename(m.oldPath, m.newPath);
+            else if (m.kind === 'note') {
+              index.remove(m.oldPath);
+              index.addAsset(m.newPath);
+            } else if (toNote) index.removeAsset(m.oldPath);
             else index.renameAsset(m.oldPath, m.newPath);
           }
           // From here on the move has happened: a READ that fails (a file another program holds
@@ -252,7 +261,7 @@ export function registerManageTools(server: McpServer, tc: ToolContext): void {
           // bare-name checks need it). A source among them keeps its plan: the plan's hash names
           // the text its offsets index, and applyLinkRewrites splices only that text.
           for (const m of plan.moved) {
-            if (m.kind === 'note' && index.get(m.newPath) === undefined) {
+            if (isMarkdownPath(m.newPath) && index.get(m.newPath) === undefined) {
               await readQuietly(() => index.refreshPath(adapter, m.newPath));
             }
           }
