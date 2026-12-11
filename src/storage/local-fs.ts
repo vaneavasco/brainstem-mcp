@@ -247,10 +247,6 @@ async function renameWithRetry(from: string, to: string): Promise<void> {
   }
 }
 
-/** Every regular file under `dir`, keyed by its path relative to `dir`, valued by its size —
- *  cheap enough to call twice (source and copy) and specific enough to catch a copy that
- *  silently dropped or truncated a file, without hashing every byte of a folder that may hold
- *  attachments. */
 /** Every file under `dir`, relative path → SHA-256 of its bytes. */
 async function collectFileHashes(dir: string, base = dir): Promise<Map<string, string>> {
   const out = new Map<string, string>();
