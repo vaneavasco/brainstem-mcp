@@ -78,9 +78,10 @@ Limits:
   family is revoked (for example an old refresh token replayed after the window, `/oauth/revoke`,
   or `./brainstem revoke-all`); nothing revokes it on its own.
 - Since 0.10.0 the check of a bearer token (`getToken`, on every `/mcp` request) goes through the
-  same queue as the store's writes, so it waits for the writes queued before it. A write that
-  hangs (a vault on a network share that stopped answering, a scanner holding the file) holds
-  every `/mcp` request until it ends. Before 0.10.0 a check was answered from memory, which let a
+  same queue as the store's writes, so it waits for the writes queued before it, and it first
+  looks at the state file's stamp (`fs.stat`). A write or a stat that hangs (a vault on a
+  network share that stopped answering, a scanner holding the file) holds every `/mcp` request
+  until it ends. Before 0.10.0 a check was answered from memory, which let a
   read put an older document over a newer one.
 - Whoever holds an access token can end that client's session (presented as `refresh_token`, or at
   `/oauth/revoke`).

@@ -484,13 +484,13 @@ describe('vault_move cross-checks each backlink against the name tables', () => 
 describe('vault_move scans the index for a backlink the graph did not list', () => {
   /** The graph as one with a dependency-tracking error would have it: `a.md`'s link to `b.md`
    *  is missing from the backlinks, until `refresh()` (when `afterRefresh`) rebuilds them. */
-  function graphMissingA(afterRefresh: boolean): void {
+  function graphMissingA(afterRefresh: boolean, source = 'a.md', target = 'b.md'): void {
     const graph = h.runtime.graph;
     const backlinks = graph.backlinks.bind(graph);
     const refresh = graph.refresh.bind(graph);
     let missing = true;
     graph.backlinks = (p: string) =>
-      backlinks(p).filter((b) => !(missing && p === 'b.md' && b.source === 'a.md'));
+      backlinks(p).filter((b) => !(missing && p === target && b.source === source));
     graph.refresh = () => {
       if (afterRefresh) missing = false;
       refresh();
@@ -544,6 +544,61 @@ describe('vault_move scans the index for a backlink the graph did not list', () 
     expect(body.failed).toEqual([{ path: 'a.md', error: expect.stringContaining('did not list') }]);
     expect(body.linksUpdated).toEqual([{ path: 'c.md', count: 1 }]);
     expect(await read('a.md')).toBe(before);
+  });
+
+  it('a link the graph missed at both plans is locked, rewritten, and warned about once', async () => {
+    await h.call('vault_write', { path: 'b.md', content: 'B\n' });
+    await h.call('vault_write', { path: 'a.md', content: 'see [[b]] here\n' });
+    const { tc, warn } = context();
+    graphMissingA(true);
+    const first = await planMove(tc, 'b.md', 'notes/b2.md', [], undefined);
+    expect(first.lockPaths).toContain('a.md');
+    const plan = replanInLock(tc, first, []);
+    expect([...plan.rewritesBySource.keys()]).toEqual(['a.md']);
+    expect(plan.failed).toEqual([]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]?.[0])).not.toMatch(/a\.md|b\.md|b2/);
+  });
+
+  it('a link the graph missed at both plans is rewritten by the tool', async () => {
+    await h.call('vault_write', { path: 'b.md', content: 'B\n' });
+    await h.call('vault_write', { path: 'a.md', content: 'see [[b]] here\n' });
+    graphMissingA(true);
+    const body = await move('b.md', 'notes/b2.md');
+    expect(body.failed).toEqual([]);
+    expect(body.linksUpdated).toEqual([{ path: 'a.md', count: 1 }]);
+    expect(await read('a.md')).toBe('see [[b2]] here\n');
+  });
+
+  it('a link written in path form that the graph missed is found and rewritten', async () => {
+    await h.call('vault_write', { path: 'sub/b.md', content: 'B\n' });
+    await h.call('vault_write', { path: 'a.md', content: 'see [[sub/b]] and [[sub/b.md|B]]\n' });
+    graphMissingA(true, 'a.md', 'sub/b.md');
+    const body = await move('sub/b.md', 'moved/b.md');
+    expect(body.failed).toEqual([]);
+    expect(await read('a.md')).toBe('see [[moved/b]] and [[moved/b|B]]\n');
+  });
+
+  it('a source the graph missed only between the plans is reported as missed, not as changed', async () => {
+    await h.call('vault_write', { path: 'b.md', content: 'B\n' });
+    const { tc, warn } = context();
+    const first = await planMove(tc, 'b.md', 'notes/b2.md', [], undefined);
+    // d.md starts linking to b.md after the lock set was chosen, and the graph misses it.
+    const before = 'late [[b]]\n';
+    await toolWrite('d.md', before);
+    graphMissingA(true, 'd.md');
+    const plan = replanInLock(tc, first, []);
+    expect(plan.rewritesBySource.size).toBe(0);
+    expect(plan.failed).toEqual([
+      {
+        path: 'd.md',
+        error:
+          "the link index did not list this note's links to notes/b2.md; they were not " +
+          'updated: re-read the note and fix them',
+      },
+    ]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(await read('d.md')).toBe(before);
   });
 
   it('finds a link written in another letter case with its .md: [[B.MD]]', async () => {

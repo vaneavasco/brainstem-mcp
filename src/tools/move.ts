@@ -77,6 +77,52 @@ export function linkIndexMissed(newPaths: Iterable<string>): string {
   );
 }
 
+/** A link the graph did not list although its note's own entry holds it and the name tables
+ *  resolve it to a moved path, with the path it moves to. */
+interface MissedLink {
+  source: string;
+  link: LinkRef;
+  newPath: string;
+}
+
+/**
+ * The graph's plan, the scan for links it did not list, and (when the scan finds any) one full
+ * rebuild and the plan again, in one synchronous step: used by both plans (`planMove` before the
+ * lock, `replanInLock` under it). `build` reads the graph's backlinks and returns the links it
+ * listed (and, optionally, the sources it already refused, which the scan leaves out: they are
+ * reported anyway). One path-free warning when the scan found something, a second when the
+ * rebuilt graph still does not list it. `foundFirst` is the sources the first scan found: they
+ * were missed by the graph this plan started from, whatever happens to them next.
+ */
+function planWithScan<
+  P extends { listed: ReadonlySet<LinkRef>; refused?: ReadonlyMap<string, unknown> },
+>(
+  tc: ToolContext,
+  moved: MovedPath[],
+  enabled: boolean,
+  build: () => P,
+): { plan: P; foundFirst: Set<string>; missed: MissedLink[] } {
+  const unlisted = (p: P) =>
+    enabled ? scanBacklinks(tc, moved, p.listed).filter((f) => !p.refused?.has(f.source)) : [];
+  let plan = build();
+  const found = unlisted(plan);
+  if (found.length === 0) return { plan, foundFirst: new Set(), missed: [] };
+  tc.warn(
+    `vault_move: ${found.length} link(s) the link graph did not list were found by a scan of ` +
+      'the index; the graph was rebuilt and the plan made again',
+  );
+  tc.runtime.graph.refresh();
+  plan = build();
+  const missed = unlisted(plan);
+  if (missed.length > 0) {
+    tc.warn(
+      `vault_move: ${missed.length} link(s) were still not listed by the rebuilt link graph; ` +
+        'those notes were reported in failed[], not rewritten',
+    );
+  }
+  return { plan, foundFirst: new Set(found.map((f) => f.source)), missed };
+}
+
 /**
  * Every link of every indexed note that resolves to one of the `moved` paths, found without the
  * graph's backlink tables: the index's own entries, a cheap filter on the last segment of the
@@ -93,14 +139,14 @@ function scanBacklinks(
   tc: ToolContext,
   moved: MovedPath[],
   listed: ReadonlySet<LinkRef>,
-): { source: string; link: LinkRef; oldPath: string; newPath: string }[] {
+): MissedLink[] {
   const { index, graph } = tc.runtime;
   const names = new Set<string>();
   for (const m of moved) {
     names.add(norm(baseName(m.oldPath)));
     names.add(norm(stripMd(baseName(m.oldPath))));
   }
-  const found: { source: string; link: LinkRef; oldPath: string; newPath: string }[] = [];
+  const found: MissedLink[] = [];
   const byOld = new Map(moved.map((m) => [m.oldPath, m.newPath]));
   for (const entry of index.all()) {
     for (const link of entry.links) {
@@ -117,7 +163,7 @@ function scanBacklinks(
       if (r.status !== 'resolved') continue;
       const newPath = byOld.get(r.path);
       if (newPath !== undefined) {
-        found.push({ source: entry.path, link, oldPath: r.path, newPath });
+        found.push({ source: entry.path, link, newPath });
       }
     }
   }
@@ -167,14 +213,37 @@ export async function planMove(
     //   refused and reported (`replanInLock`);
     // - an error in the name tables themselves is guarded only by the oracle tests
     //   (tests/vault/graph-incremental.test.ts, the planner's own included);
-    // - a backlink the graph misses is found by the scan of the index under the lock
-    //   (`replanInLock`); a link missing from its note's own entry is not guarded.
+    // - a backlink the graph misses is found by the scan of the index, here and again under
+    //   the lock (`planWithScan`); a link missing from its note's own entry is not guarded.
     // Whatever the graph says, only text with the planned hash is spliced, never at overlapping
     // spans (`applyLinkRewrites`, `rewriteLinks`).
-    for (const m of moved) {
-      for (const bl of graph.backlinks(m.oldPath))
-        if (bl.link.target !== '') sources.add(bl.source);
-    }
+    // The scan runs here too, outside the lock, so that a source the graph missed is in the
+    // lock set and is rewritten under it like any other backlink.
+    const { plan, missed } = planWithScan(tc, moved, true, () => {
+      const listed = new Set<LinkRef>();
+      const sources = new Set<string>();
+      // Sources with a listed link that is not one of their entry's own (the guard under the
+      // lock refuses and reports them): the scan leaves them out, as it does there.
+      const refused = new Map<string, true>();
+      const entryLinks = new Map<string, ReadonlySet<LinkRef>>();
+      for (const m of moved) {
+        for (const bl of graph.backlinks(m.oldPath)) {
+          if (bl.link.target === '') continue;
+          listed.add(bl.link);
+          sources.add(bl.source);
+          let links = entryLinks.get(bl.source);
+          if (links === undefined) {
+            links = new Set(tc.runtime.index.get(bl.source)?.links);
+            entryLinks.set(bl.source, links);
+          }
+          if (!links.has(bl.link)) refused.set(bl.source, true);
+        }
+      }
+      return { listed, sources, refused };
+    });
+    for (const source of plan.sources) sources.add(source);
+    // Still missed after the rebuild: locked anyway, the plan under the lock reports it.
+    for (const f of missed) sources.add(f.source);
   }
 
   const canvasPaths = effectiveUpdateLinks
@@ -303,38 +372,17 @@ export function replanInLock(tc: ToolContext, first: MovePlan, under: Under): Mo
     return { rewritesBySource, refused, disagreed, listed, staleLinks };
   };
 
-  // A link the graph did not list although the note's own entry holds it and the name tables
-  // resolve it to a moved path. A source already refused is left out: it is reported anyway.
-  const unlisted = (p: ReturnType<typeof planFromGraph>) =>
-    effectiveUpdateLinks
-      ? scanBacklinks(tc, moved, p.listed).filter((f) => !p.refused.has(f.source))
-      : [];
-
-  let plan = planFromGraph();
-  // The sources the scan found links of that even the rebuilt graph did not list.
-  const missed = new Set<string>();
-  let scanFound = unlisted(plan);
-  if (scanFound.length > 0) {
-    tc.warn(
-      `vault_move: ${scanFound.length} link(s) the link graph did not list were found by a scan ` +
-        'of the index; the graph was rebuilt and the plan made again',
-    );
-    graph.refresh();
-    plan = planFromGraph();
-    scanFound = unlisted(plan);
-    for (const f of scanFound) {
-      missed.add(f.source);
-      const list = plan.refused.get(f.source);
-      if (list) list.push(f.newPath);
-      else plan.refused.set(f.source, [f.newPath]);
-    }
-    if (scanFound.length > 0) {
-      tc.warn(
-        `vault_move: ${scanFound.length} link(s) were still not listed by the rebuilt link ` +
-          'graph; those notes were reported in failed[], not rewritten',
-      );
-    }
+  const scanned = planWithScan(tc, moved, effectiveUpdateLinks, planFromGraph);
+  const { plan } = scanned;
+  // Sources the graph did not list: still unlisted after the rebuild, or listed by it only now
+  // and refused for a reason that is the miss's own (not in the lock set).
+  const missed = new Set(scanned.missed.map((f) => f.source));
+  for (const f of scanned.missed) {
+    const list = plan.refused.get(f.source);
+    if (list) list.push(f.newPath);
+    else plan.refused.set(f.source, [f.newPath]);
   }
+  for (const source of scanned.foundFirst) if (plan.refused.has(source)) missed.add(source);
   const { rewritesBySource, refused, disagreed, staleLinks } = plan;
 
   const failed: { path: string; error: string }[] = [];
