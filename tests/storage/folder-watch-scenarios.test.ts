@@ -754,6 +754,17 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
     release();
     w.close();
     vi.restoreAllMocks();
+    // `FOLDER_WATCH_TRACE=<folder>`: each scenario's record and log, one file per seed and mode,
+    // to compare two versions of the watcher on the same machine (the disk's listing order and
+    // timing are part of what a seed does not fix).
+    const traceDir = process.env.FOLDER_WATCH_TRACE;
+    if (traceDir) {
+      const lines = [...record.map((e) => `${e.kind} ${e.rel} ${e.note ?? ''}`), '--', ...log];
+      await fs.writeFile(
+        path.join(traceDir, `${polling ? 'p' : 'e'}${seed}.txt`),
+        lines.join('\n'),
+      );
+    }
     await settled(() => fs.rm(root, { recursive: true, force: true }));
     await settled(() => fs.rm(away, { recursive: true, force: true }));
     await fs.rm(stage, { recursive: true, force: true });
