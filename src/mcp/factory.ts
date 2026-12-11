@@ -72,8 +72,11 @@ const PingOutput = z.looseObject({
      *  share one recursive OS watch on the vault folder) or `polling`;
      *  `failed` counts folders without a live OS watch (events mode) or whose last listing failed
      *  or could not be confirmed (either mode, until a later one succeeds); the reconcile covers
-     *  them. `failed` equal to `folders` means the vault folder itself is unreachable; the count
-     *  goes back down when the watcher recovers. */
+     *  them. `failed` equal to `folders` means every folder counts, for one of three reasons: the
+     *  vault folder itself is unreachable (renamed away, a drive that went offline); no watch could
+     *  be opened at all (for example at the system's limit on watches); or a small vault whose
+     *  only sub-folder fails, which counts as one of one. The count goes back down when the
+     *  watcher recovers. */
     watch: z.looseObject({ mode: z.string(), folders: z.number(), failed: z.number() }).optional(),
     /** THIS boot's use of the machine-local index cache (stdio only — see
      *  `src/storage/local-cache.ts`); absent when no cache was configured (the HTTP server, or
