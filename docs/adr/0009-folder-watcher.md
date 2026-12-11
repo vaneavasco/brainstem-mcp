@@ -27,7 +27,13 @@ In events mode a folder's identity (`dev:ino` from a `bigint` `lstat`, none when
 - Watches fall from one per file to one per folder; `watchStats()` reports the folders tracked and, in `failed`, how many have no live watch (events mode) or a last listing that failed or could not be confirmed (both modes, until a later listing is confirmed).
 - Native events on macOS are exercised in CI: the watcher's four native tests and the adapter's native watch tests ran and passed on GitHub's macOS runner at `6f6599d` (the earlier finding that the runners deliver no events was measured with chokidar).
 - Events mode notices a lost or replaced vault root only through an event or an error of its watch, or a listing below it that answers gone. A share that goes away without any of these is not noticed until something else lists the vault, which is why polling (`VAULT_WATCH_POLL_MS`) is the documented choice for network and cloud drives (README, the `brainstem_ping` paragraph).
-- Observed on macOS (two CI runs): a note changed while the vault folder was at another path was not reported after the folder came back, in events mode. The timed reconcile pass picks such a change up.
-- A missed event is repaired by the periodic reconcile pass, as before.
+- **When a change waits for the timed reconcile.** Every error the watcher reports (a failure, `WATCH_RESUMED`, a pass that threw) makes the runtime reconcile at once (at most one pass per gap, with a trailing one). A change the watcher neither reports nor answers with an error waits for the runtime's timed reconcile (`VAULT_RECONCILE_MS`, 5 minutes by default; never, with `0`). As the code stands, that is:
+  - an event the system dropped without an error (an overflowing OS queue, a backend that loses events);
+  - in a folder without a watch, within an open watch-failure episode, an edit made between the last event the watch delivered and the moment the job that handles its break has taken the stamps (that job waits behind a running flush or tick); in a new episode, the break's own report covers it;
+  - in a folder compared by stamps (no watch, or polling mode), an edit that keeps both the size and the modification time, to the resolution the disk keeps;
+  - a folder that answered gone during its own first listing although it is there (it is dropped and relisted only with its parent's next event);
+  - events mode: a vault folder that went away or was replaced without an event, an error of its watch or a listing below it that answers gone (a share that goes away quietly; polling mode notices it at the next pass);
+  - events mode, once identities are switched off (`identityOff`): a folder replaced by another of the same name (its events go to the old watch);
+  - observed on macOS (two CI runs), events mode: a note changed while the vault folder was at another path, not reported after the folder came back.
 - A file created and removed again before its new folder has been listed is never reported.
 - Rollback is the previous release.

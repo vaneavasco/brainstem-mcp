@@ -245,6 +245,10 @@ type Confirmation = 'real' | 'handled' | 'unconfirmed';
  * | retried by                | the retry timer (`retryMs`) and its own next event; polling:  |
  * |                           | the next pass (a pass stops at a lost root)                   |
  *
+ * What the watcher neither reports nor answers with an error waits for the caller's timed
+ * reconcile; ADR 0009 lists those cases in one place ("When a change waits for the timed
+ * reconcile", under Consequences).
+ *
  * No watch is opened on a path whose `lstat` shows something other than a real directory, or
  * answers gone; when that `lstat` fails with another error the watch is opened without an
  * identity, and the confirmation after the folder's listing decides (`watchFolder`). A retry
