@@ -1419,7 +1419,8 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
   });
 
   /** The vault folder replaced by another directory at its path, and no event delivered (a Linux
-   *  mount point: a drive mounted again over the folder an unmount left behind). */
+   *  mount point: a drive mounted again over the folder an unmount left behind, which inotify(7)
+   *  does not report; the real mounts are in folder-watch-mount.test.ts). */
   const replaceVaultQuietly = async (): Promise<() => Promise<void>> => {
     const moveBack = await moveRootAway();
     await fs.mkdir(root);
