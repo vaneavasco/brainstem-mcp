@@ -57,7 +57,7 @@ describe('vault_search', () => {
     expect(empty.isError).toBe(true);
   });
 
-  it('adds a hint only on zero hits, and only advice that is true for the call', async () => {
+  it('adds the zero-hit hint only on zero hits, and only advice that is true for the call', async () => {
     const zero = await h.call('vault_search', { query: 'nonexistentword' });
     expect((zero.structuredContent as { total: number }).total).toBe(0);
     expect((zero.structuredContent as { hint?: string }).hint).toContain('spelling');
@@ -66,6 +66,43 @@ describe('vault_search', () => {
 
     const some = await h.call('vault_search', { query: 'milk' });
     expect((some.structuredContent as { hint?: string }).hint).toBeUndefined();
+  });
+
+  it('a truncated search with hits carries a hint saying what was cut and how to narrow; an uncut one carries none', async () => {
+    type Sc = { total: number; truncated: boolean; hint?: string };
+    // cut by limit
+    const limited = (await h.call('vault_search', { query: 'milk', limit: 1 })).structuredContent;
+    expect(limited).toMatchObject({ total: 1, truncated: true });
+    const limitHint = (limited as Sc).hint ?? '';
+    expect(limitHint.length).toBeGreaterThan(0);
+    expect(limitHint).toContain('pathPrefix');
+    // cut by the result budget: the adapter answers fifty hits too big to send together (a real
+    // vault needs paths past what Windows allows to get there, so the answer is injected)
+    const adapter = h.runtime.adapter;
+    const real = adapter.search.bind(adapter);
+    adapter.search = async () =>
+      Array.from({ length: 50 }, (_, i) => ({
+        path: `${'deep-folder-name/'.repeat(50)}note-${i}.md`,
+        line: 1,
+        text: 'budgetcut '.repeat(40),
+      }));
+    try {
+      const cut = (await h.call('vault_search', { query: 'budgetcut', limit: 50 }))
+        .structuredContent as Sc;
+      expect(cut.truncated).toBe(true);
+      expect(cut.total).toBeGreaterThan(0);
+      expect(cut.total).toBeLessThan(50);
+      expect((cut.hint ?? '').length).toBeGreaterThan(0);
+      expect(cut.hint).toContain('did not fit');
+      expect(cut.hint).toContain('pathPrefix');
+      expect(JSON.stringify(cut).length).toBeLessThanOrEqual(CLIENT_SAFE_RESULT_CHARS);
+    } finally {
+      adapter.search = real;
+    }
+    // not cut: no hint
+    const whole = (await h.call('vault_search', { query: 'milk' })).structuredContent as Sc;
+    expect(whole).toMatchObject({ truncated: false });
+    expect(whole.hint).toBeUndefined();
   });
 
   it('reports total and truncated alongside the matches', async () => {

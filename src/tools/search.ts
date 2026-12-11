@@ -42,6 +42,16 @@ function zeroHitsHint(why: { regex: boolean; noCandidates: boolean; truncated: b
   return 'No matches: this is a literal substring search. Try a spelling variant or a shorter word.';
 }
 
+/** Attached when a search that found something was cut (ADR 0007: a cut is never silent): what was
+ *  cut, and concrete ways to narrow it. `byBudget` is true when the matches did not fit the
+ *  result's size budget, false when the `limit` (or the scan limit) ended the search. */
+function truncatedHint(shown: number, byBudget: boolean): string {
+  const cut = byBudget
+    ? `${shown} matching lines are shown; more exist but did not fit the result size`
+    : `${shown} matching lines are shown; the search stopped at its limit and more may exist`;
+  return `${cut}: narrow with pathPrefix (a folder), tags, where or glob, or search for something more specific.`;
+}
+
 interface CandidateOpts {
   tags?: Query['tags'];
   where?: Cond[];
@@ -302,13 +312,22 @@ export function registerSearchTools(server: McpServer, tc: ToolContext): void {
         // Fifty long lines in long paths can outgrow what a client accepts: keep the longest run
         // of hits whose grouped rendering (what is sent) fits beside the rest of the result.
         const room = roomBeside(
-          { query, regex: true, files: [], total: matches.length, truncated: true },
+          {
+            query,
+            regex: true,
+            files: [],
+            total: matches.length,
+            truncated: true,
+            hint: truncatedHint(matches.length, true),
+          },
           CLIENT_SAFE_RESULT_CHARS,
         );
         const weight = (count: number) =>
           JSON.stringify(groupByFile(matches.slice(0, count))).length;
         let fit = matches.length;
+        let byBudget = false;
         if (weight(fit) > room) {
+          byBudget = true;
           let low = 0;
           let high = matches.length;
           while (low < high) {
@@ -329,7 +348,9 @@ export function registerSearchTools(server: McpServer, tc: ToolContext): void {
           truncated,
           ...(matches.length === 0
             ? { hint: zeroHitsHint({ regex: regex === true, noCandidates, truncated }) }
-            : {}),
+            : truncated
+              ? { hint: truncatedHint(matches.length, byBudget) }
+              : {}),
         });
       }),
   );
