@@ -648,11 +648,15 @@ export class LocalFSAdapter implements StorageAdapter {
     return this.noteFrom(p, this.decodeText(p, bytes), stat);
   }
 
-  /** Builds a Note for text this adapter just wrote to `p` — fresh stat, no content re-read. */
+  /** Builds a Note for text this adapter just wrote to `p` — fresh stat, no content re-read.
+   *  The content goes through the same decoding as a read of the bytes just written
+   *  (`decodeText`: a leading U+FEFF is stripped, a lone surrogate is already U+FFFD on disk), so
+   *  the returned content and hash are exactly what a read answers; the bytes on disk are not
+   *  touched. */
   private async noteForWritten(p: string, content: string): Promise<Note> {
     const stat = await this.statOrNull(this.abs(p));
     if (!stat) throw new VaultError('IO', `Failed to stat ${p} after writing it.`);
-    return this.noteFrom(p, content, stat);
+    return this.noteFrom(p, this.decodeText(p, Buffer.from(content, 'utf8')), stat);
   }
 
   private noteFrom(p: string, content: string, stat: Stats): Note {
