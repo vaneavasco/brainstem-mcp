@@ -117,6 +117,12 @@ interface Queued {
  *  not usable). */
 type RetryOutcome = 'resumed' | 'quiet' | 'stop';
 
+/** What `watchFolder` did: a watch opened; it could not be opened; no folder at that path (a
+ *  sub-folder: the listing that follows decides); the vault path is no folder, so the vault
+ *  folder is lost (nothing below it may be read); or nothing to do (polling mode, closed, already
+ *  watched, or no longer to be looked at). */
+type WatchOpening = 'opened' | 'failed' | 'absent' | 'lost' | 'skipped';
+
 /** What `confirm` decided. `handled`: nothing read may be used, and what was found (a folder
  *  gone, a link or a file in its place, a lost or replaced folder) has been dealt with. */
 type Confirmation = 'real' | 'handled' | 'unconfirmed';
@@ -126,7 +132,11 @@ type Confirmation = 'real' | 'handled' | 'unconfirmed';
  * It only ever lists folders and `lstat`s entries and never opens a file. It never walks into an
  * entry that is a link, and it confirms a folder with `lstat` after reading it and before using
  * what it read there (`confirm`, which also says what that does not cover). New names enter only
- * from a folder listing, never from an event's file name. A flush lists the folder, except when
+ * from a folder listing, never from an event's file name. The vault path is held to one rule:
+ * the first disk call that shows it is not a real directory (gone, a link or a file) marks the
+ * vault folder lost, and nothing below it is read until a call shows a directory there again
+ * (`watchFolder`, `confirm`, `vanished`; a polling pass starts with an `lstat` of it, a retry
+ * tick while it is lost with `rootIsBack`). A flush lists the folder, except when
  * all of its events since the last flush were of the `change` type and named known entries: those
  * names are `lstat`ed instead (`flushFolder`). A `rename` event is always answered by a listing.
  *
@@ -179,15 +189,18 @@ type Confirmation = 'real' | 'handled' | 'unconfirmed';
  * | brought in line: a pass   | reported once (`reported.pass`), cleared when a pass or tick  |
  * | or tick throws            | gets through                                                  |
  * | retried by                | the retry timer (`retryMs`) and its own next event; polling:  |
- * |                           | the next pass (a pass stops at a lost root)                   |
+ * |                           | the next pass (a pass stops at a lost root, and starts with   |
+ * |                           | one `lstat` of the vault path)                                |
  *
  * What the watcher neither reports nor answers with an error waits for the caller's timed
  * reconcile; ADR 0009 lists those cases in one place ("When a change waits for the timed
  * reconcile", under Consequences).
  *
  * No watch is opened on a path whose `lstat` shows something other than a real directory, or
- * answers gone; when that `lstat` fails with another error the watch is opened without an
- * identity, and the confirmation after the folder's listing decides (`watchFolder`). A retry
+ * answers gone (for the vault path that `lstat` loses the vault folder; for any other folder the
+ * listing that follows decides); when that `lstat` fails with another error the watch is opened
+ * without an identity, and the confirmation after the folder's listing decides (`watchFolder`):
+ * a transient error never loses the vault folder. A retry
  * tick that brings any folder back (a watch that held, a listing confirmed again, a lost root
  * found again) reports one `WATCH_RESUMED_CODE` error (events mode: a watched folder's listing
  * does not show changed files; the caller's reconcile does). Polling compares stamps and reports
@@ -411,13 +424,7 @@ export class FolderWatcher {
         return isGone(error) ? { gone: error } : 'same';
       }
       // A link or a file there now: no folder at all, whatever its identity.
-      if (!st.isDirectory()) {
-        return {
-          gone: Object.assign(new Error('A link or a file is where a folder was.'), {
-            code: 'ENOTDIR',
-          }),
-        };
-      }
+      if (!st.isDirectory()) return { gone: notAFolder() };
       reread.push(identityOf(st));
     }
     const [second, third] = reread;
@@ -602,10 +609,7 @@ export class FolderWatcher {
     }
     if (!this.live(folder)) return 'handled';
     if (!st.isDirectory()) {
-      await this.vanished(
-        folder,
-        Object.assign(new Error('A link or a file is where a folder was.'), { code: 'ENOTDIR' }),
-      );
+      await this.vanished(folder, notAFolder());
       return 'handled';
     }
     const identity = this.identityOff ? null : identityOf(st);
@@ -699,26 +703,39 @@ export class FolderWatcher {
    * Events mode: takes the folder's identity, THEN opens its watch, so a folder replaced in
    * between shows up as another identity at the confirmation after its listing. No watch is
    * opened on a path whose `lstat` does not show a directory (gone, a file, a link: a retry never
-   * opens one through a link); the folder then stays without one and the timer is armed, and the
-   * listing that follows decides what it is. An `lstat` that fails with another error leaves the
+   * opens one through a link). The vault folder is then lost (`lost`: the caller reads nothing
+   * below it); any other folder stays without a watch, the timer is armed, and the listing that
+   * follows decides what it is (`absent`). An `lstat` that fails with another error leaves the
    * identity unknown and opens the watch. A watch that cannot be opened is reported once per
    * episode (`watchFailed`), not on every retry.
    */
-  private async watchFolder(folder: Folder): Promise<void> {
-    if (this.pollMs !== null || this.closed || handleOf(folder.watch)) return;
+  private async watchFolder(folder: Folder): Promise<WatchOpening> {
+    if (this.pollMs !== null || this.closed || handleOf(folder.watch)) return 'skipped';
     let isDirectory = true;
+    let notThere: unknown = null;
     try {
       const st = await fs.lstat(folder.abs, { bigint: true });
       folder.identity = this.identityOff ? null : identityOf(st);
       isDirectory = st.isDirectory();
+      if (!isDirectory) notThere = notAFolder();
     } catch (error) {
       folder.identity = null;
-      if (isGone(error)) isDirectory = false;
+      if (isGone(error)) {
+        isDirectory = false;
+        notThere = error;
+      }
     }
-    if (!this.maySee(folder)) return;
+    if (!this.maySee(folder)) return 'skipped';
     if (!isDirectory) {
+      // The vault path is no real folder (gone, a link, a file): lost here, before anything
+      // below it is read.
+      if (folder.rel === '') {
+        folder.identity = null;
+        this.loseRoot(notThere);
+        return 'lost';
+      }
       this.armRetry(); // still without a watch: the listing that follows decides what it is
-      return;
+      return 'absent';
     }
     try {
       const handle = this.watchDir(folder.abs, (eventType, filename) =>
@@ -726,11 +743,13 @@ export class FolderWatcher {
       );
       handle.on('error', (error) => this.onHandleError(folder, handle, error));
       folder.watch = watchOpened(folder.watch, handle);
+      return 'opened';
     } catch (error) {
       const step = watchFailed(folder.watch);
       folder.watch = step.watch;
       if (step.report) this.fail(error);
       this.armRetry();
+      return 'failed';
     }
   }
 
@@ -741,7 +760,7 @@ export class FolderWatcher {
     const abs = rel === '' ? this.root : path.join(this.root, ...rel.split('/'));
     const folder = newFolder(rel, abs, this.pollMs === null);
     this.folders.set(rel, folder);
-    await this.watchFolder(folder);
+    if ((await this.watchFolder(folder)) === 'lost') return;
     if (!this.maySee(folder)) return;
     const survey = await this.survey(folder);
     if (!survey || !this.maySee(folder)) return;
@@ -1175,6 +1194,23 @@ export class FolderWatcher {
     }
   }
 
+  /** Polling: every pass starts with one `lstat` of the vault path. Gone, a link or a file: the
+   *  vault folder is lost there (reported once), and the pass reads nothing below it. Any other
+   *  error goes on to the listing, which decides; a transient error never loses the vault
+   *  folder. */
+  private async vaultIsFolder(): Promise<boolean> {
+    let notThere: unknown;
+    try {
+      if ((await fs.lstat(this.root)).isDirectory()) return !this.closed;
+      notThere = notAFolder();
+    } catch (error) {
+      if (!isGone(error)) return !this.closed;
+      notThere = error;
+    }
+    this.loseRoot(notThere);
+    return false;
+  }
+
   /** A tick while the vault folder is lost: is a real directory at its path again? Nothing is
    *  opened or listed until one is. */
   private async rootIsBack(): Promise<boolean> {
@@ -1216,7 +1252,9 @@ export class FolderWatcher {
     const episode = inEpisode(folder.watch);
     const wasUnconfirmed = unconfirmed(folder.listing);
     const hadWatch = handleOf(folder.watch) !== null;
-    await this.watchFolder(folder);
+    // The vault path was no folder when its watch was to be opened: lost there (`unwatchAll`,
+    // reported unless it was lost already); the tick goes no further.
+    if ((await this.watchFolder(folder)) === 'lost') return 'stop';
     if (!this.live(folder)) return 'quiet';
     let confirmed: boolean;
     try {
@@ -1283,7 +1321,8 @@ export class FolderWatcher {
    *  folder at the vault path (as a retry tick does in events mode): until then nothing is listed
    *  there, so nothing is read through a link left at the vault's path. */
   private async pass(): Promise<void> {
-    if (this.rootLost && !(await this.rootIsBack())) return;
+    // Lost: nothing until an `lstat` shows a real folder there; else gone, a link or a file loses it.
+    if (!(await (this.rootLost ? this.rootIsBack() : this.vaultIsFolder()))) return;
     const rels = [...this.folders.keys()].sort();
     for (const rel of rels) {
       if (this.closed) return;
@@ -1298,6 +1337,11 @@ export class FolderWatcher {
       if (this.rootLost) return;
     }
   }
+}
+
+/** The error for a link or a file found where a folder was. */
+function notAFolder(): Error {
+  return Object.assign(new Error('A link or a file is where a folder was.'), { code: 'ENOTDIR' });
 }
 
 /** Closes an OS watch, if there is one; a handle that is already closed is no error. */

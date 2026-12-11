@@ -52,8 +52,10 @@ const SEEDS = Number(process.env.FOLDER_WATCH_SEEDS ?? 12);
  *    identity;
  *  - 31 (events): close() while a watch is being opened (after its `lstat`, before `watchDir`);
  *  - 77 (events): the vault folder found lost by a sub-folder's listing in the middle of its
- *    parent's reconcile. */
-const EXTRA_SEEDS = [31, 77, 98, 149, 170];
+ *    parent's reconcile;
+ *  - 249, 300 (events): the `lstat` before the vault folder's watch shows no folder (a one-time
+ *    ENOENT; a link): lost there, nothing below it read. */
+const EXTRA_SEEDS = [31, 77, 98, 149, 170, 249, 300];
 const STEPS = 40;
 /** A tick or pass "by hand": the real timers never fire within a scenario. */
 const BY_HAND = 3_600_000;

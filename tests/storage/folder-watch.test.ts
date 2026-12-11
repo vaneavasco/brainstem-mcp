@@ -170,6 +170,35 @@ async function canLink(): Promise<boolean> {
   }
 }
 
+/** Records every `readdir` and `lstat` of a path at or below the vault path, as `op rel` ('' is
+ *  the vault path itself), until `restore()`. */
+function recordLooks(): { list: () => string[]; restore: () => void } {
+  const looks: string[] = [];
+  const note = (op: string, p: unknown) => {
+    const rel = path.relative(root, path.resolve(String(p)));
+    if (!rel.startsWith('..') && !path.isAbsolute(rel))
+      looks.push(`${op} ${rel.split(path.sep).join('/')}`);
+  };
+  const realReaddir = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+  const realLstat = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+  const spies = [
+    vi.spyOn(fs, 'readdir').mockImplementation(((p: unknown, ...rest: unknown[]) => {
+      note('readdir', p);
+      return realReaddir(p, ...rest);
+    }) as never),
+    vi.spyOn(fs, 'lstat').mockImplementation(((p: unknown, ...rest: unknown[]) => {
+      note('lstat', p);
+      return realLstat(p, ...rest);
+    }) as never),
+  ];
+  return {
+    list: () => [...looks],
+    restore: () => {
+      for (const spy of spies) spy.mockRestore();
+    },
+  };
+}
+
 /** The watcher's "watching again, changes may have been missed" report. */
 const isResumed = (e: unknown) => (e as NodeJS.ErrnoException).code === WATCH_RESUMED_CODE;
 
@@ -1810,7 +1839,7 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     }
   });
 
-  it('a vault folder that answers gone before its watch is opened in the scan counts as failed', async () => {
+  it('a vault folder that answers gone before its watch is opened in the scan is lost, then found back', async () => {
     await write('a.md');
     let once = false;
     const real = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
@@ -1825,15 +1854,24 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     try {
       const f = start({ retryMs: 10 });
       await f.watcher.ready;
+      // The first look at the vault path showed it gone: lost there, reported once, and nothing
+      // below it read.
       expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 1, failed: 1 });
       expect(f.opens.get('')).toBeUndefined();
+      expect(codes(f)).toEqual(['ENOENT']);
       await waitFor(() => f.watcher.stats().failed === 0);
       await f.watcher.whenIdle();
+      // Found back at a tick: its first confirmed listing reports what is there, and the resume.
       expect(f.opens.get('')).toBe(1);
+      expect(codes(f)).toEqual(['ENOENT', WATCH_RESUMED_CODE]);
+      expect(f.events).toEqual([{ type: 'create', path: 'a.md' }]);
       await write('b.md');
       f.fire('', 'b.md');
       await f.watcher.whenIdle();
-      expect(f.events).toEqual([{ type: 'create', path: 'b.md' }]);
+      expect(f.events).toEqual([
+        { type: 'create', path: 'a.md' },
+        { type: 'create', path: 'b.md' },
+      ]);
     } finally {
       spy.mockRestore();
     }
@@ -2262,6 +2300,72 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     } finally {
       await moveBack();
     }
+  });
+
+  it('a tick that meets a link at the vault path while opening its watch reads nothing below it', async (ctx) => {
+    if (!(await canLink())) ctx.skip();
+    await write('top.md');
+    await write('sub/b.md');
+    const failFor = [''];
+    const f = start({ retryMs: BY_HAND }, failFor); // the vault folder has no watch: it is due
+    await f.watcher.ready;
+    failFor.length = 0;
+    const away = `${root}-away`;
+    await fs.rename(root, away);
+    await fs.symlink(away, root, 'junction');
+    const looks = recordLooks();
+    try {
+      await tick(f.watcher);
+    } finally {
+      looks.restore();
+    }
+    try {
+      // The `lstat` before the watch shows a link: the vault folder is lost there, and nothing is
+      // listed, `lstat`-ed or watched through the link.
+      expect(looks.list()).toEqual(['lstat ']);
+      expect(f.opens.get('')).toBeUndefined();
+      expect(codes(f)).toEqual(['ENOSPC', 'ENOTDIR']);
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 2 });
+    } finally {
+      await fs.rm(root, { force: true });
+      await fs.rename(away, root);
+    }
+    await tick(f.watcher);
+    expect(codes(f)).toEqual(['ENOSPC', 'ENOTDIR', WATCH_RESUMED_CODE]);
+    expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 0 });
+    expect(f.events).toEqual([]);
+  });
+
+  it('a scan that meets a link at the vault path reads nothing below it, and the tick finds it back', async (ctx) => {
+    if (!(await canLink())) ctx.skip();
+    await write('top.md');
+    await write('sub/b.md');
+    const away = `${root}-away`;
+    await fs.rename(root, away);
+    await fs.symlink(away, root, 'junction');
+    const looks = recordLooks();
+    let f: Fake;
+    try {
+      f = start({ retryMs: BY_HAND });
+      await f.watcher.ready;
+    } finally {
+      looks.restore();
+    }
+    try {
+      expect(looks.list()).toEqual(['lstat ']);
+      expect(f.opens.get('')).toBeUndefined();
+      expect(codes(f)).toEqual(['ENOTDIR']);
+      // Lost from the start: the vault folder is tracked, nothing below it, and it counts.
+      expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 1, failed: 1 });
+      expect(retryTimerOf(f.watcher)).not.toBeNull();
+    } finally {
+      await fs.rm(root, { force: true });
+      await fs.rename(away, root);
+    }
+    await tick(f.watcher);
+    expect(codes(f)).toEqual(['ENOTDIR', WATCH_RESUMED_CODE]);
+    expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 2, failed: 0 });
+    expect(sorted(f.events)).toEqual(['create sub/b.md', 'create top.md']);
   });
 
   it('a vault folder moved away with a link left at its path is lost, not followed', async (ctx) => {
@@ -3028,6 +3132,37 @@ describe('FolderWatcher (polling)', () => {
 });
 
 describe('FolderWatcher (polling, a link at the vault path)', () => {
+  it('the first pass that meets a link at the vault path reads nothing below it', async (ctx) => {
+    if (!(await canLink())) ctx.skip();
+    await write('n.md');
+    await write('sub/s.md');
+    const errors: unknown[] = [];
+    const watcher = new FolderWatcher({
+      root,
+      pollMs: 3_600_000,
+      onChange: () => undefined,
+      onError: (e) => errors.push(e),
+    });
+    watchers.push(watcher);
+    await watcher.ready;
+    const pass = () => (watcher as unknown as { pass(): Promise<void> }).pass();
+    await fs.rename(root, `${root}-away`);
+    await fs.symlink(`${root}-away`, root, 'junction');
+    const looks = recordLooks();
+    try {
+      await pass();
+      expect(looks.list()).toEqual(['lstat ']);
+      expect(errors.map((e) => (e as NodeJS.ErrnoException).code)).toEqual(['ENOTDIR']);
+      expect(watcher.stats()).toEqual({ mode: 'polling', folders: 2, failed: 2 });
+    } finally {
+      looks.restore();
+      await fs.rm(root, { force: true });
+      await fs.rename(`${root}-away`, root);
+    }
+    await pass();
+    expect(watcher.stats()).toEqual({ mode: 'polling', folders: 2, failed: 0 });
+  });
+
   it('a pass after the vault folder was found lost looks at nothing below a link left there', async (ctx) => {
     // Decided before the spies exist.
     if (!(await canLink())) ctx.skip();
@@ -3058,7 +3193,7 @@ describe('FolderWatcher (polling, a link at the vault path)', () => {
       }) as never),
     ];
     try {
-      await pass(); // lists through the link, then finds the vault path is no folder: lost
+      await pass(); // its first look shows the vault path is no folder: lost
       expect(watcher.stats()).toEqual({ mode: 'polling', folders: 2, failed: 2 });
       looks.length = 0;
       await pass(); // lost: only the vault path itself is looked at
