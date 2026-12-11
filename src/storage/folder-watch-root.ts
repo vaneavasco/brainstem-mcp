@@ -226,10 +226,12 @@ export class VaultRoot {
   }
 
   /** A retry tick that began by finding the vault folder again has listed it (`confirmed`: that
-   *  listing was used; false too when the listing threw). Still no usable folder: what the tick
-   *  opened is closed again and the tick ends (`stop`). Found: within an episode this is its
-   *  resume, and the tick reports one either way (`resumed`: what changed meanwhile was missed).
-   *  Null for any other folder or tick. The polling half of this rule is in `Poll.pass`. */
+   *  listing was used; false too when the listing threw, even after it had been confirmed: the
+   *  tick ends then as well, every watch closed, and the next tick opens them again). Still no
+   *  usable folder: what the tick opened is closed again and the tick ends (`stop`). Found:
+   *  within an episode this is its resume, and the tick reports one either way (`resumed`: what
+   *  changed meanwhile was missed). Null for any other folder or tick. The polling half of this
+   *  rule is in `Poll.pass`. */
   afterRetryListing(
     folder: Folder,
     start: TickStart,

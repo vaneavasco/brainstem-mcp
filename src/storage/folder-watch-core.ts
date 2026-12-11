@@ -6,8 +6,8 @@
  * the two handlers it reports to. Every report goes through here, and nothing is reported once
  * the watcher is closed. A folder's failure records (`listing`, `reported`) are set only by the
  * methods below (`fail…`, and `distrustListing` where another report stands for the failure), so
- * each failure is reported once, when it starts; they are cleared where a listing or a pass gets
- * through (Listing, Retry, Poll).
+ * each failure is reported once, when it starts; they are cleared where a listing, a pass or a
+ * name's own read gets through (Listing, Retry, Poll; Flush for `reported.entries`).
  * May ask: whether the flush has anything pending, and to arm it after a job (`IdleSource`).
  * Never: reads the disk or decides anything about a folder.
  */
