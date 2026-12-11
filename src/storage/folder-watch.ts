@@ -74,6 +74,38 @@ const defaultWatchDir: WatchDir = (absDir, listener) =>
     listener(eventType, filename === null ? null : String(filename)),
   );
 
+/**
+ * One tracked folder. Its state, and the watcher's own, obey these invariants whenever the
+ * watcher is open and idle (`whenIdle()` has resolved); `tests/storage/folder-watch-invariants.ts`
+ * checks every one of them each time a fake-watch scenario waits for the watcher to be idle.
+ *
+ * The watcher:
+ * - W1. Nothing is queued or pending: `queue` is empty, no flush timer, `flushing` is false.
+ * - W2. Polling mode: no retry timer; no folder has a handle, `failed`, `stamped`, `held` above
+ *   0, `reported.watch` or `reported.resumed`; every known file has a stamp (not `NO_STAMP`).
+ * - W3. Events mode: while `rootLost`, or any folder is `due()` (`failed`, `unconfirmed`, or an
+ *   open episode), the retry timer is armed. Not the converse: it may stay armed for one tick
+ *   after the last folder that was due has been dropped.
+ * - W4. Events mode, `rootLost`: every folder is `failed` (has no handle).
+ * - W5. `identityOff`: no folder has an `identity`.
+ * - W6. The tree is whole: the root is tracked; every other folder's parent is tracked and has
+ *   its name in `subs`; every name in a `subs` is a tracked folder.
+ *
+ * A folder, events mode:
+ * - F1. `failed` exactly when `handle` is null.
+ * - F2. `held` above 0 only within an episode (`reported.watch`), with a live watch, and below
+ *   `settleTicks`.
+ * - F3. `reported.resumed` only within an episode (`reported.watch`).
+ * - F4. A file's value other than `NO_STAMP` only while `stamped`.
+ * - F5. `stamped` with a live watch only while `unconfirmed`: the tick that opened the watch
+ *   again could not use its listing, so the folder is due and the next tick compares and drops
+ *   the stamps.
+ * - F6. A folder other than the root that has not been `listed` knows no files and no
+ *   sub-folders (the root keeps what it knew when it is found replaced).
+ *
+ * `stats().failed` counts the folders that are `failed` or `unconfirmed` (all of them while
+ * `rootLost`), so by W3 a count above 0 in events mode means the retry timer is armed.
+ */
 interface Folder {
   /** Vault-relative, forward slashes; '' for the root. */
   rel: string;

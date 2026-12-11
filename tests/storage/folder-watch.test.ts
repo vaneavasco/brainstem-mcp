@@ -13,6 +13,7 @@ import {
 } from '../../src/storage/folder-watch.ts';
 import type { ChangeEvent } from '../../src/storage/types.ts';
 import { proveWatching, skipWithoutFreeWatches } from '../helpers/watch-ready.ts';
+import { invariantViolations } from './folder-watch-invariants.ts';
 
 let root: string;
 const watchers: FolderWatcher[] = [];
@@ -22,7 +23,22 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  for (const w of watchers.splice(0)) w.close();
+  const open = watchers.splice(0);
+  try {
+    // Every scenario ends by checking the invariants listed at `Folder` in folder-watch.ts, on
+    // each watcher it left open, once that watcher is idle.
+    for (const w of open) {
+      if ((w as unknown as { closed: boolean }).closed) continue;
+      const idle = await Promise.race([
+        w.whenIdle().then(() => true),
+        new Promise<boolean>((r) => setTimeout(() => r(false), 5_000)),
+      ]);
+      expect(idle, 'the watcher became idle after the test').toBe(true);
+      expect(invariantViolations(w)).toEqual([]);
+    }
+  } finally {
+    for (const w of open) w.close();
+  }
   await fs.rm(root, { recursive: true, force: true });
   // Where the root-moving tests park the vault folder or a replaced subfolder.
   await fs.rm(`${root}-away`, { recursive: true, force: true });
@@ -92,6 +108,15 @@ function start(extra: Partial<FolderWatcherOptions> = {}, failFor: string[] = []
     ...extra,
   });
   watchers.push(watcher);
+  // Each time a fake-watch scenario waits for the watcher to be idle, the invariants listed at
+  // `Folder` in folder-watch.ts are checked as well.
+  const whenIdle = watcher.whenIdle.bind(watcher);
+  watcher.whenIdle = async () => {
+    await whenIdle();
+    if (!(watcher as unknown as { closed: boolean }).closed) {
+      expect(invariantViolations(watcher)).toEqual([]);
+    }
+  };
   const fire = (folder: string, name: string | null, type: 'rename' | 'change' = 'change') => {
     const l = listeners.get(folder);
     if (!l) throw new Error(`no watch on "${folder}"`);
