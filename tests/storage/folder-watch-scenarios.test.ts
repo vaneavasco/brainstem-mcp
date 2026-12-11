@@ -18,8 +18,11 @@ import { invariantViolations, type WatchCounts } from './folder-watch-invariants
  * About one step in three lands a second step in the middle of the job the first one starts:
  * one of the watcher's next few disk calls (which one comes from the seed, never from a clock) is
  * held before it reaches the disk, and while it is held the vault folder moves or is replaced, a
- * folder is removed, an event or a watch error arrives, or a retry tick is queued. Every scenario
- * ends with `close()` in the middle of a job (some of them early, at a step of their own).
+ * folder is removed, an event or a watch error arrives, or a retry tick is queued. Now and then a
+ * whole tree is moved in at once and the job adding it is held on one of its own listings while
+ * the vault folder moves away. A watch whose own folder went away gets what a system sends: an
+ * event named with the folder's name, an error, or an event without a name. Every scenario ends
+ * with `close()` in the middle of a job (some of them early, at a step of their own).
  *
  * The oracle is the disk and a record of what the watcher did, not an older version of it. Every
  * disk call the watcher makes through `readdir`, `lstat` and `watchDir` is recorded when it
@@ -46,16 +49,19 @@ import { invariantViolations, type WatchCounts } from './folder-watch-invariants
 
 /** A dozen seeds per mode by default; `FOLDER_WATCH_SEEDS` runs more (a deeper local search). */
 const SEEDS = Number(process.env.FOLDER_WATCH_SEEDS ?? 12);
-/** Seeds run by default besides the first `SEEDS`, each for a case the first dozen miss:
- *  - 98, 170: a flush confirms a listing the reopening tick could not use (its stamps must go, F5);
- *  - 149 (events): a link takes the vault path between a confirmation's two re-reads of its
+/** Seeds run by default besides the first `SEEDS`, each for a case the first dozen miss (found
+ *  by deeper runs with the protection in question removed):
+ *  - 1177, 1379 (events): a flush confirms a listing the reopening tick could not use (its stamps
+ *    must go, F5);
+ *  - 668 (events): a link takes the vault path between a confirmation's two re-reads of its
  *    identity;
+ *  - 249, 300 (events), 77: the `lstat` before the vault folder's watch shows no folder (a
+ *    one-time ENOENT; a link): lost there, nothing below it read;
  *  - 31 (events): close() while a watch is being opened (after its `lstat`, before `watchDir`);
- *  - 77 (events): the vault folder found lost by a sub-folder's listing in the middle of its
- *    parent's reconcile;
- *  - 249, 300 (events): the `lstat` before the vault folder's watch shows no folder (a one-time
- *    ENOENT; a link): lost there, nothing below it read. */
-const EXTRA_SEEDS = [31, 77, 98, 149, 170, 249, 300];
+ *  - 98 (events): close() while a broken watch's job takes its stamps;
+ *  - 227 (polling): the vault folder found lost by a sub-folder's listing in the middle of its
+ *    parent's reconcile. */
+const EXTRA_SEEDS = [31, 77, 98, 227, 249, 300, 668, 1177, 1379];
 const STEPS = 40;
 /** A tick or pass "by hand": the real timers never fire within a scenario. */
 const BY_HAND = 3_600_000;
@@ -109,6 +115,20 @@ beforeAll(async () => {
 afterEach(() => {
   vi.restoreAllMocks();
 });
+
+/** The test's own moves and removals of the vault folder, retried for a moment on EPERM/EBUSY (a
+ *  virus scanner on Windows can hold a folder that was just renamed); never the watcher's. */
+async function settled<T>(op: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await op();
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (attempt >= 20 || (code !== 'EPERM' && code !== 'EBUSY')) throw error;
+      await new Promise((res) => setTimeout(res, 25));
+    }
+  }
+}
 
 async function exists(p: string): Promise<boolean> {
   try {
@@ -319,6 +339,10 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
   // first one picks stay what they were for every seed.
   const r2 = rng(seed * 7919 + 17);
   const pick2 = <T>(xs: readonly T[]): T => xs[Math.floor(r2() * xs.length)] as T;
+  // A third stream for the trees moved in and the form of the system's own event, so the first
+  // two decide what they decided before.
+  const r3 = rng(seed * 104_729 + 31);
+  const pick3 = <T>(xs: readonly T[]): T => xs[Math.floor(r3() * xs.length)] as T;
   const where = (step: string) => `seed ${seed} ${polling ? 'polling' : 'events'}, ${step}`;
   const idle = async (step: string) => {
     const done = await Promise.race([
@@ -341,11 +365,17 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
   /** What the OS does for a watch whose own folder was removed, moved or replaced (its folder is
    *  no longer the one at its path): one event on that watch. Without it a watch on a folder
    *  that is gone would stay silent, which no system does. */
+  // It comes in one of three forms, from the seed: named with the folder's own name (Linux), an
+  // error of the watch (Windows), or without a name. All three lead to a listing.
   const selfEvents = () => {
-    for (const h of handles.values()) {
+    for (const [rel, h] of [...handles].sort(([a], [b]) => (a < b ? -1 : 1))) {
       if (h.closed || h.wentAway || inoOf(h.abs) === h.ino) continue;
       h.wentAway = true;
-      h.listener('rename', null);
+      const form = pick3(['named', 'error', 'nameless'] as const);
+      if (form === 'named') h.listener('rename', rel === '' ? path.basename(root) : nameOf(rel));
+      else if (form === 'error') {
+        h.onError?.(Object.assign(new Error('the watched folder went away'), { code: 'EPERM' }));
+      } else h.listener('rename', null);
     }
   };
   const fire = (rel: string, name: string | null, type: 'rename' | 'change') => {
@@ -361,7 +391,7 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
       .sort(); // the order watches were opened in follows the order the disk lists names in
   let rootIs: 'here' | 'away' | 'link' | 'file' | 'other' = 'here';
   const moveVaultAway = async (kind: 'away' | 'link' | 'file' | 'other') => {
-    await fs.rename(root, away);
+    await settled(() => fs.rename(root, away));
     if (kind === 'link') await fs.symlink(away, root, 'junction');
     if (kind === 'file') await fs.writeFile(root, 'not a folder');
     if (kind === 'other') {
@@ -371,10 +401,50 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
     rootIs = kind;
   };
   const moveVaultBack = async () => {
-    if (rootIs === 'other') await fs.rm(root, { recursive: true, force: true });
-    else await fs.rm(root, { force: true });
-    await fs.rename(away, root);
+    if (rootIs === 'other') await settled(() => fs.rm(root, { recursive: true, force: true }));
+    else await settled(() => fs.rm(root, { force: true }));
+    await settled(() => fs.rename(away, root));
     rootIs = 'here';
+  };
+  // A whole tree moved in at once (two sub-folders and a file, made aside) while a file of its
+  // parent is removed, fired on the parent; the job that adds it is held on one of its own
+  // listings while the vault folder moves away, so the vault folder is found lost in the middle
+  // of adding the tree, with the parent's deletion still to make.
+  const stage = `${root}-stage`;
+  let trees = 0;
+  const treeIn = async (): Promise<string> => {
+    const parent = pick3(['', 'a', 'b'] as const);
+    const target = path.join(root, ...parent.split('/').filter(Boolean), 't');
+    if (rootIs !== 'here' || !(await exists(path.dirname(target))) || (await exists(target))) {
+      return `tree into ${parent}/t: skipped`;
+    }
+    const made = path.join(stage, `t${trees++}`);
+    await fs.mkdir(path.join(made, 's1'), { recursive: true });
+    await fs.mkdir(path.join(made, 's2'));
+    await fs.writeFile(path.join(made, 's1', 'n0.md'), 's1');
+    await fs.writeFile(path.join(made, 's2', 'n1.md'), 's2');
+    await fs.writeFile(path.join(made, 'n2.md'), 't');
+    await fs.rename(made, target);
+    // A file of the parent goes in the same moment, so the parent's listing has a deletion to
+    // make after it has added the tree.
+    const gone = pick3(FILES);
+    await fs.rm(path.join(path.dirname(target), gone), { force: true });
+    const heldNow = new Promise<void>((res) => {
+      onHeld = res;
+    });
+    holdAt = calls + 3 + Math.floor(r3() * 6);
+    fire(parent, 't', 'rename');
+    let what = `tree into ${parent}/t`;
+    if (await reached(heldNow, Promise.resolve())) {
+      const kind = pick3(
+        canLink ? (['away', 'away', 'file', 'link'] as const) : (['away', 'away', 'file'] as const),
+      );
+      await moveVaultAway(kind);
+      selfEvents();
+      what += `, held: vault folder -> ${kind}`;
+    }
+    release();
+    return what;
   };
   /** Arms the hold `1..spread` disk calls ahead; resolves when that call is held. */
   const holdSoon = (spread: number): Promise<void> => {
@@ -594,6 +664,12 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
       await pending;
       selfEvents();
       await idle(`${i} ${step}`);
+      if (r3() < 0.15) {
+        const tree = await treeIn();
+        log.push(`-- ${i}+ ${tree}`);
+        selfEvents();
+        await idle(`${i}+ ${tree}`);
+      }
     }
     // The end: the vault folder back, every failure switched off, then ticks (passes) until
     // nothing is due and the timer is not armed, bounded.
@@ -677,8 +753,9 @@ async function scenario(seed: number, polling: boolean): Promise<void> {
     release();
     w.close();
     vi.restoreAllMocks();
-    await fs.rm(root, { recursive: true, force: true });
-    await fs.rm(away, { recursive: true, force: true });
+    await settled(() => fs.rm(root, { recursive: true, force: true }));
+    await settled(() => fs.rm(away, { recursive: true, force: true }));
+    await fs.rm(stage, { recursive: true, force: true });
   }
 }
 
