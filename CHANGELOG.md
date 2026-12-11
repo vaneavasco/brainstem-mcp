@@ -91,6 +91,11 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 - `vault_append` with a heading and the canvas tools (add a node or an edge, update a node,
   remove) no longer overwrite an edit another program made to the file in the moment between
   reading it and writing it back: they answer `CONFLICT`, even when no `expectedHash` was given.
+- A tool that checks a note's hash before writing it (a move's link rewrites, the canvas tools,
+  `vault_append` at a heading, a write, move or delete with `expectedHash`,
+  `vault_create_from_template`) answered `INTERNAL: unexpected error` when the file could not be
+  read at that moment (another program holding it, no permission). It now answers
+  `IO: Could not read <path>.`, and a move lists that note in `failed` and goes on with the others.
 - A note changed while the server was starting, after the index was filled and before the
   watcher was ready, could stay stale until the first timed check five minutes later: the server
   now checks the index once more as soon as the watcher has finished its first scan.
