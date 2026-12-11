@@ -4,8 +4,10 @@
  * Owns: whether the watcher is closed, the job chain (`run`: one job after another, after the
  * initial scan), the count of jobs and polling passes in flight, the waiters of `whenIdle()`, and
  * the two handlers it reports to. Every report goes through here, and nothing is reported once
- * the watcher is closed. A folder's own failure records (`listing`, `reported`) are written by the
- * `fail…` methods below, so each failure is reported once, when it starts.
+ * the watcher is closed. A folder's failure records (`listing`, `reported`) are set only by the
+ * methods below (`fail…`, and `distrustListing` where another report stands for the failure), so
+ * each failure is reported once, when it starts; they are cleared where a listing or a pass gets
+ * through (Listing, Retry, Poll).
  * May ask: whether the flush has anything pending, and to arm it after a job (`IdleSource`).
  * Never: reads the disk or decides anything about a folder.
  */
@@ -30,6 +32,9 @@ export interface Outlet {
   failListing(folder: Folder, error: unknown): void;
   /** A polling pass or a retry tick threw for `folder`. */
   failPass(folder: Folder, error: unknown): void;
+  /** The listing of `folder` is not trusted until one is confirmed, as with `failListing`, with
+   *  no report of its own: a retry tick whose refresh threw has reported that (`failPass`). */
+  distrustListing(folder: Folder): void;
   /** An `lstat` of the entry `name` in `folder` failed with an error other than gone. */
   failEntry(folder: Folder, name: string, error: unknown): void;
 }
@@ -175,6 +180,10 @@ export class Core implements Outlet, Chain {
     const step = listingFailed(folder.listing);
     folder.listing = step.listing;
     if (step.report) this.fail(error);
+  }
+
+  distrustListing(folder: Folder): void {
+    folder.listing = listingFailed(folder.listing).listing;
   }
 
   failPass(folder: Folder, error: unknown): void {

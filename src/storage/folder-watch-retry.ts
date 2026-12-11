@@ -7,8 +7,9 @@
  * always armed while the watcher is open, W7); in polling mode (`Poll`) the poll timer. None
  * counts for `whenIdle()`; a running tick or check does (each is a job on the chain), and so does
  * a running pass. `Retry` writes a folder's `watch` (a tick that finds a reopened watch alive),
- * `stamps` (dropped once a reopened watch's listing has compared them) and `reported.pass`;
- * `Poll` writes `reported.pass`.
+ * `stamps` (dropped once a reopened watch's listing has compared them) and `reported.pass`
+ * (cleared), and has the core distrust a folder's listing when its refresh threw
+ * (`Outlet.distrustListing`); `Poll` writes `reported.pass` (cleared).
  * May ask: the chain, the gate, the tracked folders, the vault folder's rule (a tick or a pass
  * starts by asking it, and stops where it is lost), the watches, the listing, and to report.
  * Never: reads the disk itself.
@@ -22,7 +23,6 @@ import {
   type Folder,
   handleOf,
   inEpisode,
-  listingFailed,
   retriesSubs,
   unconfirmed,
 } from './folder-watch-state.ts';
@@ -38,7 +38,7 @@ export interface RetryDeps {
   retryMs: number;
   settleTicks: number;
   chain: Chain;
-  outlet: Pick<Outlet, 'resumed' | 'failPass'>;
+  outlet: Pick<Outlet, 'resumed' | 'failPass' | 'distrustListing'>;
   gate: Gate;
   tree: Pick<Tree, 'dueSorted' | 'anyDue' | 'holds'>;
   root: Pick<VaultRoot, 'lost' | 'blocks' | 'retryLost' | 'afterRetryListing' | 'checkPath'>;
@@ -217,9 +217,8 @@ export class Retry implements RetryArm {
     } catch (error) {
       outlet.failPass(folder, error);
       // Its listing is not trusted until one gets through: the folder stays due, so the next
-      // tick lists it again and reports the resume then. The pass failure is the report of it
-      // (`listingFailed`'s own report is not made).
-      folder.listing = listingFailed(folder.listing).listing;
+      // tick lists it again and reports the resume then.
+      outlet.distrustListing(folder);
       // Watched again all the same: its events say what changes from now on (the report makes
       // the caller reconcile what this listing did not get to).
       if (folder.stamps && handleOf(folder.watch)) dropStamps(folder);
