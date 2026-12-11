@@ -1267,8 +1267,11 @@ export class FolderWatcher {
   }
 
   /** One pass over every folder, parents first. It is also the retry: a pass stops as soon as the
-   *  root is lost, and the next one starts with the root again. */
+   *  root is lost, and the next one starts with the root again, once an `lstat` shows a real
+   *  folder at the vault path (as a retry tick does in events mode): until then nothing is listed
+   *  there, so nothing is read through a link left at the vault's path. */
   private async pass(): Promise<void> {
+    if (this.rootLost && !(await this.rootIsBack())) return;
     const rels = [...this.folders.keys()].sort();
     for (const rel of rels) {
       if (this.closed) return;

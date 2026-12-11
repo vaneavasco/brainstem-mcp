@@ -1401,11 +1401,17 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
   it('polling: a vault folder gone for two passes deletes nothing; when back, stamps decide', async () => {
     await write('a.md', 'one');
     await write('b.md');
+    // Looks at the vault path: a pass lists it, or, while it is lost, `lstat`s it first.
     let rootListings = 0;
     const real = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const realLstat = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
     const spy = vi.spyOn(fs, 'readdir').mockImplementation(((p: string, ...rest: unknown[]) => {
       if (path.resolve(String(p)) === root) rootListings += 1;
       return real(p, ...rest);
+    }) as never);
+    const lstatSpy = vi.spyOn(fs, 'lstat').mockImplementation(((p: string, ...rest: unknown[]) => {
+      if (path.resolve(String(p)) === root) rootListings += 1;
+      return realLstat(p, ...rest);
     }) as never);
     const events: ChangeEvent[] = [];
     const errors: unknown[] = [];
@@ -1438,6 +1444,7 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
       expect(watcher.stats()).toEqual({ mode: 'polling', folders: 1, failed: 0 });
     } finally {
       spy.mockRestore();
+      lstatSpy.mockRestore();
       await moveBack();
     }
   }, 15_000);
@@ -2941,6 +2948,54 @@ describe('FolderWatcher (polling)', () => {
     expect(events.some((e) => e.path === 'seed.md')).toBe(false);
     // Four waits of up to 5 s each: the worst case of a failing run stays inside this timeout.
   }, 30_000);
+});
+
+describe('FolderWatcher (polling, a link at the vault path)', () => {
+  it('a pass after the vault folder was found lost looks at nothing below a link left there', async (ctx) => {
+    // Decided before the spies exist.
+    if (!(await canLink())) ctx.skip();
+    await write('n.md');
+    await write('sub/s.md');
+    const watcher = new FolderWatcher({ root, pollMs: 3_600_000, onChange: () => undefined });
+    watchers.push(watcher);
+    await watcher.ready;
+    const pass = () => (watcher as unknown as { pass(): Promise<void> }).pass();
+    // The vault folder moved away, a link to it left at its path.
+    await fs.rename(root, `${root}-away`);
+    await fs.symlink(`${root}-away`, root, 'junction');
+    const looks: string[] = [];
+    const record = (op: string) => (p: unknown) => {
+      const rel = path.relative(root, String(p)).split(path.sep).join('/');
+      looks.push(`${op} ${rel}`);
+    };
+    const realReaddir = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const realLstat = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
+    const spies = [
+      vi.spyOn(fs, 'readdir').mockImplementation(((p: unknown, ...rest: unknown[]) => {
+        record('readdir')(p);
+        return realReaddir(p, ...rest);
+      }) as never),
+      vi.spyOn(fs, 'lstat').mockImplementation(((p: unknown, ...rest: unknown[]) => {
+        record('lstat')(p);
+        return realLstat(p, ...rest);
+      }) as never),
+    ];
+    try {
+      await pass(); // lists through the link, then finds the vault path is no folder: lost
+      expect(watcher.stats()).toEqual({ mode: 'polling', folders: 2, failed: 2 });
+      looks.length = 0;
+      await pass(); // lost: only the vault path itself is looked at
+      expect(looks).toEqual(['lstat ']);
+      expect(watcher.stats()).toEqual({ mode: 'polling', folders: 2, failed: 2 });
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+      await fs.rm(root, { force: true });
+      await fs.rename(`${root}-away`, root);
+    }
+    // Back: the next pass finds it again.
+    await pass();
+    expect(watcher.stats()).toEqual({ mode: 'polling', folders: 2, failed: 0 });
+  });
 });
 
 describe('FolderWatcher (polling, unreadable folder)', () => {
