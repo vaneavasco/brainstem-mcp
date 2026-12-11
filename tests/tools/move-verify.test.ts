@@ -280,6 +280,27 @@ describe('vault_move: what the index held when the move planned', () => {
   });
 });
 
+describe('vault_move: a folder move leaves no moved note missing from the index', () => {
+  it('a moved note whose old entry a watcher refresh removed during the rename is read again', async () => {
+    // n.md is also a source: it links to another note that moves with it.
+    await h.call('vault_write', { path: 'f/n.md', content: 'N [[f/other]]\n' });
+    await h.call('vault_write', { path: 'f/other.md', content: 'see [[n]] too\n' });
+    await h.call('vault_write', { path: 'a.md', content: 'see [[n]] and [m](f/n.md)\n' });
+    // As a watcher refresh that began before the rename and reads after it: NOT_FOUND, so the
+    // refresh removes f/n.md, and the move's index.rename then has nothing to carry.
+    afterAdapterMove(() => h.runtime.index.refreshPath(h.runtime.adapter, 'f/n.md'));
+    const body = await move('f', 'g');
+    expect(h.runtime.index.get('f/n.md')).toBeUndefined();
+    expect(h.runtime.index.get('g/n.md')?.path).toBe('g/n.md');
+    expect(body.failed).toEqual([]);
+    // n is still the only note of that name, so the bare links stay bare.
+    expect(await read('a.md')).toBe('see [[n]] and [m](g/n.md)\n');
+    expect(await read('g/other.md')).toBe('see [[n]] too\n');
+    // Its entry was re-created, but the plan's hash still names its text: rewritten correctly.
+    expect(await read('g/n.md')).toBe('N [[g/other]]\n');
+  });
+});
+
 describe('vault_move cross-checks each backlink against the name tables', () => {
   it('a current link the graph attributes to the wrong note is refused, not rewritten', async () => {
     await h.call('vault_write', { path: 'x.md', content: 'X\n' });
@@ -465,15 +486,9 @@ const FOLDER: Move = {
 
 /**
  * A note's text before the move, and what a correct rewrite of it reads after `mv`: `after` with
- * bare wikilinks kept bare, `afterFull` with them written as full paths. The move picks one style
- * for all of them: bare when the new base name resolves to exactly one note in the index when it
- * applies. Both are expected because of a measured ordering, not the generator (which makes no
- * second note named t): the watcher's refresh of tf/t.md (from the test's own earlier write) can
- * start before the folder rename and read after it; the read fails NOT_FOUND, so the refresh
- * removes tf/t.md from the index, and the move's own `index.rename(tf/t.md, mf/t.md)` then finds
- * nothing to carry. Until the watcher's event for mf/t.md (or the move's rewrite of the moved
- * note itself) puts it back, the index holds neither path, `[[t]]` does not resolve, and the move
- * writes the full path: still a correct link to the moved note.
+ * bare wikilinks kept bare, `afterFull` with them written as full paths. The move writes a bare
+ * wikilink bare when the new base name names exactly one note; the test decides which from the
+ * vault's own files (`uniqueOnDisk`), so exactly one form is right.
  */
 function render(
   doc: Pick<Doc, 'tokens' | 'words' | 'folder' | 'eol'>,
@@ -531,6 +546,20 @@ function randomDoc(r: () => number, p: string, folder: string): Doc {
     tokens: Array.from({ length: n }, () => pick(TOKENS)),
     words: Array.from({ length: n }, () => pick(WORDS)),
   };
+}
+
+/** Whether exactly one note in the vault (dot folders and `_brainstem/` aside) is named `file`. */
+async function uniqueOnDisk(root: string, file: string): Promise<boolean> {
+  let count = 0;
+  const walk = async (dir: string): Promise<void> => {
+    for (const e of await fs.readdir(dir, { withFileTypes: true })) {
+      if (e.name.startsWith('.') || e.name === '_brainstem') continue;
+      if (e.isDirectory()) await walk(path.join(dir, e.name));
+      else if (e.name.toLowerCase() === file.toLowerCase()) count += 1;
+    }
+  };
+  await walk(root);
+  return count === 1;
 }
 
 /** Writes `content` to `abs` as an editor that saves atomically does: a hidden temp file in the
@@ -595,13 +624,14 @@ describe('vault_move under random edits (property)', () => {
 
       const failed = new Map(body.failed.map((f) => [f.path, f.error]));
       const updated = new Set(body.linksUpdated.map((u) => u.path));
+      const bare = await uniqueOnDisk(h.root, `${mv.bareAfter}.md`);
       for (const p of updated) expect(failed.has(p), `${p} is in both lists`).toBe(false);
-      const check = (p: string, before: string, after: string[], label: string, final: string) => {
+      const check = (p: string, before: string, after: string, label: string, final: string) => {
         if (failed.has(p)) {
           expect(final, label).toBe(before);
           expect(failed.get(p), label).toContain(CHANGED);
         } else {
-          expect(after, `${label}: got ${JSON.stringify(final)}`).toContain(final);
+          expect(final, label).toBe(after);
         }
         if (updated.has(p)) expect(final, `${label}: listed as updated`).not.toBe(before);
         else if (!failed.has(p)) expect(final, `${label}: not listed`).toBe(before);
@@ -611,12 +641,12 @@ describe('vault_move under random edits (property)', () => {
         const { before, after, afterFull } = render(e?.doc ?? d, mv);
         const final = await fs.readFile(path.join(h.root, d.path), 'utf8');
         const label = `seed ${seed} ${d.path} (${e ? `edited ${e.when}${e.disk ? ' on disk' : ''}` : 'not edited'})`;
-        check(d.path, before, [after, afterFull], label, final);
+        check(d.path, before, bare ? after : afterFull, label, final);
         if (!e) expect(failed.has(d.path), `${label}: an unedited note must not fail`).toBe(false);
       }
       const moved = await fs.readFile(path.join(h.root, mv.movedTarget), 'utf8');
-      const selfForms = [selfAfter(mv.bareAfter), selfAfter(mv.fullAfter)];
-      check(mv.movedTarget, SELF.before, selfForms, `seed ${seed} the moved note`, moved);
+      const selfForm = selfAfter(bare ? mv.bareAfter : mv.fullAfter);
+      check(mv.movedTarget, SELF.before, selfForm, `seed ${seed} the moved note`, moved);
       expect(failed.has(mv.movedTarget)).toBe(false);
     });
   }

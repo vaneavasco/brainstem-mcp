@@ -235,6 +235,16 @@ export function registerManageTools(server: McpServer, tc: ToolContext): void {
             else index.renameAsset(m.oldPath, m.newPath);
           }
           if (plan.singleFile) await touch(tc, dst);
+          // A watcher refresh of an old path that began before the rename and read after it
+          // found nothing and removed the entry, so the rename above had nothing to carry: read
+          // every moved note the index does not hold at its new path, before the rewrites (whose
+          // bare-name checks need it). A source among them keeps its plan: the plan's hash names
+          // the text its offsets index, and applyLinkRewrites splices only that text.
+          for (const m of plan.moved) {
+            if (m.kind === 'note' && index.get(m.newPath) === undefined) {
+              await index.refreshPath(adapter, m.newPath);
+            }
+          }
 
           const { linksUpdated, failed } = await applyLinkRewrites(tc, plan);
 
