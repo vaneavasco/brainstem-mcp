@@ -1,9 +1,9 @@
 /**
  * The state of one folder the watcher tracks (`Folder`), in types whose shape rules out what the
  * watcher's invariants forbid, and the pure transitions of its watch: each takes the current state
- * and an event and returns the next state and what must be reported. `FolderWatcher`
- * (`folder-watch.ts`) never assigns a watch state itself; it calls a transition and stores what
- * it returns, then acts on the report (it holds the error to report and the handle to close).
+ * and an event and returns the next state and what must be reported. No other module of the
+ * watcher assigns a watch state itself; each calls a transition and stores what it returns, then
+ * acts on the report (it holds the error to report and the handle to close).
  *
  * The episode rules, which `tests/storage/folder-watch-state.test.ts` lays out as a table:
  * - A watch that cannot be opened, or breaks, opens an episode; its failure is reported once,
@@ -189,15 +189,15 @@ export function resumeReported(watch: WatchState): WatchState {
  * not compared by stamps has no place to be).
  *
  * The watcher:
- * - W1. Nothing is queued or pending: `queue` is empty, no flush timer, `flushing` is false.
+ * - W1. Nothing is queued or pending (`Flush`): no event queued, no flush timer, no flush running.
  * - W2. Polling mode: no retry timer; every folder's watch is `polled`, and every known file has
  *   a stamp. Events mode: no folder's watch is `polled`.
- * - W3. Events mode: while `rootLost`, or any folder is due (`due`: its watch missing, its last
- *   listing unconfirmed, an untracked sub-folder to try again, or an episode open), the retry
- *   timer is armed. Not the converse: it may stay armed for one tick after the last folder that
- *   was due has been dropped.
- * - W4. Events mode, `rootLost`: no folder has a live watch.
- * - W5. `identityOff`: no folder has an `identity`.
+ * - W3. Events mode: while the vault folder is lost (`VaultRoot.lost`), or any folder is due
+ *   (`due`: its watch missing, its last listing unconfirmed, an untracked sub-folder to try
+ *   again, or an episode open), the retry timer is armed. Not the converse: it may stay armed for
+ *   one tick after the last folder that was due has been dropped.
+ * - W4. Events mode, the vault folder lost: no folder has a live watch.
+ * - W5. Identities switched off (`Identity.off`): no folder has an `identity`.
  * - W6. The tree is whole: the root is tracked; every other folder's parent is tracked and has
  *   its name in `subs`; every name in a `subs` is a tracked folder.
  *
@@ -213,8 +213,8 @@ export function resumeReported(watch: WatchState): WatchState {
  *   sub-folders (the root keeps what it knew when it is found replaced).
  *
  * `stats().failed` counts the folders whose watch is missing, whose listing is unconfirmed, or
- * that hold an untracked sub-folder to try again (all of them while `rootLost`), so by W3 a count
- * above 0 in events mode means the retry timer is armed.
+ * that hold an untracked sub-folder to try again (all of them while the vault folder is lost), so
+ * by W3 a count above 0 in events mode means the retry timer is armed.
  */
 export interface Folder {
   /** Vault-relative, forward slashes; '' for the root. */
@@ -226,7 +226,7 @@ export interface Folder {
   /** Events mode: `dev:ino` of the folder at this path, taken before its watch was opened, so a
    *  later confirmation that finds another one knows the watch is on a folder that was replaced.
    *  A staleness check, not a security control. Null in polling mode (every pass lists and
-   *  compares), on a disk without file numbers or without stable ones (`identityOff`), and when
+   *  compares), on a disk without file numbers or without stable ones (`Identity.off`), and when
    *  that `lstat` failed with an error other than gone (the first confirmed listing takes it). */
   identity: string | null;
   /** Where its listings stand (`ListingState`). Assigned only from what a transition of this

@@ -14,7 +14,7 @@
  */
 import { type BigIntStats, type Dirent, promises as fs, type Stats } from 'node:fs';
 import path from 'node:path';
-import { identityOf, isGone, type Kind, kindOf } from './folder-watch-helpers.ts';
+import { identityOf, isGone, type Kind, kindOf, notAFolder } from './folder-watch-helpers.ts';
 import type { Folder } from './folder-watch-state.ts';
 
 declare const sealedBrand: unique symbol;
@@ -105,10 +105,12 @@ export class Gate {
 export class Reads {
   readonly #events: boolean;
   readonly #closed: () => boolean;
+  readonly #concurrency: number;
 
-  constructor(events: boolean, closed: () => boolean) {
+  constructor(events: boolean, closed: () => boolean, concurrency: number) {
     this.#events = events;
     this.#closed = closed;
+    this.#concurrency = concurrency;
   }
 
   /** `readdir` of the folder, with file types. */
@@ -131,11 +133,7 @@ export class Reads {
   }
 
   /** One `lstat` per name (bounded concurrency); none is started once the watcher is closed. */
-  async stampAll(
-    folder: Folder,
-    names: readonly string[],
-    concurrency: number,
-  ): Promise<Sealed<Map<string, Probe>>> {
+  async stampAll(folder: Folder, names: readonly string[]): Promise<Sealed<Map<string, Probe>>> {
     const out = new Map<string, Probe>();
     let next = 0;
     const worker = async (): Promise<void> => {
@@ -144,7 +142,7 @@ export class Reads {
         out.set(name, await this.#probe(path.join(folder.abs, name)));
       }
     };
-    await Promise.all(Array.from({ length: Math.min(concurrency, names.length) }, worker));
+    await Promise.all(Array.from({ length: Math.min(this.#concurrency, names.length) }, worker));
     return sealed(out);
   }
 
@@ -158,6 +156,69 @@ export class Reads {
     } catch (error) {
       return notFound(error);
     }
+  }
+}
+
+/** What a fresh look at a folder's path says about the folder recorded there. */
+export type Sameness = 'same' | 'replaced' | { readonly gone: unknown };
+
+/** Events mode: folder identities (`dev:ino`), and their switch-off on a disk without stable ones.
+ *  Owns `off`; writes `identity` of every folder when it switches them off. */
+export class Identity {
+  readonly #closed: () => boolean;
+  readonly #folders: () => Iterable<Folder>;
+  #off = false;
+
+  constructor(closed: () => boolean, folders: () => Iterable<Folder>) {
+    this.#closed = closed;
+    this.#folders = folders;
+  }
+
+  /** Set when three `lstat`s of one folder in a row gave three different identities: the disk has
+   *  no stable `dev:ino`, so identities are no longer recorded or compared, and nothing is
+   *  reported. A replaced folder is then not noticed by the watcher at all (its events go to the
+   *  old watch); the caller's timed reconcile repairs the index. */
+  get off(): boolean {
+    return this.#off;
+  }
+
+  /** The identity to record from `st`; null once identities are off. */
+  of(st: Stats | BigIntStats): string | null {
+    return this.#off ? null : identityOf(st);
+  }
+
+  /**
+   * Does `fresh`, an identity just read at `folder.abs`, show that the folder there is not the one
+   * recorded? A different identity is read twice more before anyone acts on it. The two re-reads
+   * agree: that is the folder there now (`replaced` if it is not the recorded one; it may have
+   * been replaced twice). All three differ: the disk gives no stable identity, and identities are
+   * switched off for this watcher (`off`), with nothing reported. Otherwise nothing is decided
+   * now (`same`). A re-read that fails as gone, or finds a link or a file there, says the folder
+   * is gone.
+   */
+  async compare(folder: Folder, fresh: string | null): Promise<Sealed<Sameness>> {
+    if (this.#off || folder.identity === null || fresh === null) return sealed('same');
+    if (fresh === folder.identity) return sealed('same');
+    const reread: (string | null)[] = [];
+    for (let i = 0; i < 2; i++) {
+      if (this.#closed()) return sealed('same'); // nothing more is read once the watcher is closed
+      let st: BigIntStats;
+      try {
+        st = await fs.lstat(folder.abs, { bigint: true });
+      } catch (error) {
+        return sealed(isGone(error) ? { gone: error } : 'same');
+      }
+      // A link or a file there now: no folder at all, whatever its identity.
+      if (!st.isDirectory()) return sealed({ gone: notAFolder() });
+      reread.push(identityOf(st));
+    }
+    const [second, third] = reread;
+    if (second === third) return sealed(second === folder.identity ? 'same' : 'replaced');
+    if (fresh !== second && fresh !== third) {
+      this.#off = true;
+      for (const f of this.#folders()) f.identity = null;
+    }
+    return sealed('same');
   }
 }
 

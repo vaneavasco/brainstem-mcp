@@ -49,3 +49,15 @@ export function splitRel(rel: string): [string, string] {
 /** Orders by vault-relative path, so a parent comes before everything below it. */
 export const byRel = (a: { rel: string }, b: { rel: string }): number =>
   a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0;
+
+/** The error for a link or a file found where a folder was. */
+export function notAFolder(): Error {
+  return Object.assign(new Error('A link or a file is where a folder was.'), { code: 'ENOTDIR' });
+}
+
+/** The error reported for a sub-folder found replaced during its own first listing. */
+export function replacedError(): Error {
+  return Object.assign(new Error('A folder was replaced while it was listed for the first time.'), {
+    code: 'EREPLACED',
+  });
+}
