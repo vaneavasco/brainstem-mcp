@@ -606,20 +606,26 @@ export class FolderWatcher {
    * files `lstat`ed while the root is away and the root back before this confirmation (each such
    * file gets a `delete`, and a `create` at the next pass or retry tick, up to `retryMs` later);
    * in events mode, the same for the names the all-known route of a flush `lstat`s.
-   * Not covered either: a folder, or an ancestor, swapped away and back while it is listed. It
-   * takes two swaps (away and back) of the folder itself or of any ancestor, the vault folder
-   * included, inside one listing and its confirmation. The listing of the folder in between can
-   * then be used, with deletes and creates for what differs, until the folder's next listing or
-   * the timed reconcile; for the vault folder, a sub-folder not in the listing in between is
-   * dropped and stays unwatched until the vault folder is next listed (the timed reconcile
-   * repairs the index, not the watch). A swap away and back that completes before this `lstat`
-   * cannot be seen with `readdir` plus `lstat` (Node gives no `fstat` of a folder being listed),
-   * so it is not closed. When the folder in between is a real directory inside the vault it is a
-   * correctness limit, not a visibility one. When it is a link, swapped in and out within that
-   * moment, the names behind the link can be taken for one listing as entries of the folder
-   * (with, for a stamped folder, their sizes and times, only ever compared): no content is read,
-   * and once the folder is back a path built from those names does not exist in the vault, so
-   * the index's read of a reported one finds nothing.
+   * Not covered either: a folder, or an ancestor (the vault folder included), swapped away and
+   * back while it is listed. It takes two swaps (away and back) of the folder itself or of any
+   * ancestor inside one listing and its confirmation: either both complete before this `lstat`,
+   * which then sees the recorded identity, or this `lstat` sees another identity and both
+   * re-reads the recorded one, which `compareIdentity` takes as the folder there now. The listing
+   * of the folder in between is then used, with creates, updates and deletes for what differs,
+   * until the folder's next listing (polling mode: the next pass; events mode: its next listing,
+   * or the timed reconcile for the index); for the vault folder, a sub-folder not in the listing
+   * in between is dropped and stays unwatched until the vault folder is next listed (the timed
+   * reconcile repairs the index, not the watch). A swap away and back that completes before this
+   * `lstat` cannot be seen with `readdir` plus `lstat` (Node gives no `fstat` of a folder being
+   * listed), so it is not closed. When the folder in between is a real directory inside the
+   * vault, that is a correctness limit. When it is a link, swapped in and out within that moment,
+   * it is also a visibility one, limited to names and stamps: the names behind the link are taken
+   * as entries of the folder and reported as events for that one listing, and their sizes and
+   * times can be `lstat`ed (a stamped folder's listing, or the all-known route of a flush), only
+   * ever compared; no content is read. Once the folder is back, a path built from those names
+   * leads either to nothing or to the folder's own entry of that name, so the index, which reads
+   * each through the adapter, finds nothing from behind the link (and the adapter refuses a link
+   * out of the vault if one is there again when it reads).
    */
   private async confirm(folder: Folder): Promise<Confirmation> {
     let st: Stats | BigIntStats;

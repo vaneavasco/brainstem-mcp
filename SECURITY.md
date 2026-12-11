@@ -131,14 +131,18 @@ Not covered:
   (or of the replaced ancestor); until then the watcher can report paths below it. The adapter's
   own path check still refuses to read through a link that leads outside the vault or into
   `_brainstem/`.
-- A folder, or an ancestor, swapped away and back within one listing and its confirmation (two
-  swaps in milliseconds): the watcher's check sees the original folder again and uses the listing.
-  When the folder in between is a real directory inside the vault, that is only a correctness
-  limit (wrong deletes and creates until the next listing or the timed reconcile). When it is a
-  link, the names behind the link can be taken for that one listing as entries of the folder
-  (for a folder compared by stamps, with their sizes and times, which are only compared): no
-  content is read, and once the folder is back a path built from those names does not exist in
-  the vault, so the index, which reads each through the adapter, finds nothing there.
+- A folder (the vault folder included), or an ancestor, swapped away and back within one listing
+  and its confirmation (two swaps in milliseconds): the watcher's check sees the original folder
+  again and uses the listing. When the folder in between is a real directory inside the vault,
+  that is only a correctness limit (wrong creates, updates and deletes until the folder's next
+  listing or the timed reconcile). When it is a link, it is also a visibility limit, to names
+  and stamps: the names behind the link are taken for that one listing as entries of the folder
+  and reported as create, update and delete events (and their sizes and times can be read, which
+  are only compared); no content is read. Once the folder is back, a path built from those names
+  leads either to nothing or to the folder's own entry of that name, so the index, which reads
+  each through the adapter, finds nothing from behind the link (and the adapter refuses a link
+  out of the vault if one is there again when it reads); nothing from behind the link reaches a
+  tool result, a log line or the index cache.
 
 Limits on notes another program writes at the same time:
 
