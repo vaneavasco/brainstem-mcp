@@ -37,16 +37,16 @@ export interface RetryDeps {
   outlet: Pick<Outlet, 'resumed' | 'failPass'>;
   gate: Gate;
   tree: Pick<Tree, 'dueSorted' | 'anyDue' | 'holds'>;
-  root: Pick<VaultRoot, 'lost' | 'blocks' | 'lookAgain' | 'afterRetryListing' | 'look'>;
+  root: Pick<VaultRoot, 'lost' | 'blocks' | 'retryLost' | 'afterRetryListing' | 'checkPath'>;
   watches: Pick<Watches, 'open'>;
   listing: Pick<Listing, 'refresh'>;
 }
 
-/** Events mode: the retry timer and its tick, and the timer of the look at the vault path. */
+/** Events mode: the retry timer and its tick, and the timer of the vault path check. */
 export class Retry implements RetryArm {
   readonly #deps: RetryDeps;
   #timer: NodeJS.Timeout | null = null;
-  #look: NodeJS.Timeout | null = null;
+  #pathCheck: NodeJS.Timeout | null = null;
   #delay = 0;
   #dueAt = 0;
 
@@ -76,25 +76,25 @@ export class Retry implements RetryArm {
     this.#set(delay);
   }
 
-  get lookArmed(): boolean {
-    return this.#look !== null;
+  get pathCheckArmed(): boolean {
+    return this.#pathCheck !== null;
   }
 
-  /** Arms the timer of the look at the vault path (`VaultRoot.look`), one retry period away. */
-  lookLater(): void {
-    if (this.#deps.chain.closed || this.#look) return;
-    this.#look = setTimeout(() => this.fireLook(), this.#deps.retryMs);
-    this.#look.unref();
+  /** Arms the timer of the vault path check (`VaultRoot.checkPath`), one retry period away. */
+  pathCheckLater(): void {
+    if (this.#deps.chain.closed || this.#pathCheck) return;
+    this.#pathCheck = setTimeout(() => this.firePathCheck(), this.#deps.retryMs);
+    this.#pathCheck.unref();
   }
 
-  /** What that timer does when it fires (cleared first, if armed): one look on the job chain,
-   *  and the timer armed again once it is over. */
-  fireLook(): void {
-    if (this.#look) clearTimeout(this.#look);
-    this.#look = null;
+  /** What that timer does when it fires (cleared first, if armed): one vault path check on the
+   *  job chain, and the timer armed again once it is over. */
+  firePathCheck(): void {
+    if (this.#pathCheck) clearTimeout(this.#pathCheck);
+    this.#pathCheck = null;
     this.#deps.chain.run(
-      () => this.#deps.root.look(),
-      () => this.lookLater(),
+      () => this.#deps.root.checkPath(),
+      () => this.pathCheckLater(),
     );
   }
 
@@ -112,9 +112,9 @@ export class Retry implements RetryArm {
   /** `close()`: both timers cleared. */
   stop(): void {
     if (this.#timer) clearTimeout(this.#timer);
-    if (this.#look) clearTimeout(this.#look);
+    if (this.#pathCheck) clearTimeout(this.#pathCheck);
     this.#timer = null;
-    this.#look = null;
+    this.#pathCheck = null;
   }
 
   #set(delay: number): void {
@@ -151,7 +151,7 @@ export class Retry implements RetryArm {
     try {
       let start: TickStart = 'notLost';
       if (root.lost) {
-        if (!(await root.lookAgain())) return;
+        if (!(await root.retryLost())) return;
         start = 'foundAgain';
       }
       let resumed = 0;

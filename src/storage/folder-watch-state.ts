@@ -190,8 +190,8 @@ export function resumeReported(watch: WatchState): WatchState {
  *
  * The watcher:
  * - W1. Nothing is queued or pending (`Flush`): no event queued, no flush timer, no flush running.
- * - W2. Polling mode: no retry timer and no look timer; every folder's watch is `polled`, and
- *   every known file has a stamp. Events mode: no folder's watch is `polled`.
+ * - W2. Polling mode: no retry timer and no vault path check timer; every folder's watch is
+ *   `polled`, and every known file has a stamp. Events mode: no folder's watch is `polled`.
  * - W3. Events mode: while the vault folder is lost (`VaultRoot.lost`), or any folder is due
  *   (`due`: its watch missing, its last listing unconfirmed, an untracked sub-folder to try
  *   again, or an episode open), the retry timer is armed. Not the converse: it may stay armed for
@@ -200,9 +200,10 @@ export function resumeReported(watch: WatchState): WatchState {
  * - W5. Identities switched off (`Identity.off`): no folder has an `identity`.
  * - W6. The tree is whole: the root is tracked; every other folder's parent is tracked and has
  *   its name in `subs`; every name in a `subs` is a tracked folder.
- * - W7. Events mode: the timer of the look at the vault path is armed (`Retry.lookLater`; the
- *   look runs once per retry period whether or not anything is due). So an open watcher in events
- *   mode always holds one timer; it does not keep the process alive, and `close()` clears it.
+ * - W7. Events mode: the timer of the vault path check is armed (`Retry.pathCheckLater`; the
+ *   check runs once per retry period whether or not anything is due). So an open watcher in
+ *   events mode always holds one timer; it does not keep the process alive, and `close()` clears
+ *   it.
  *
  * A folder, events mode:
  * - F1. Its watch is not `broken`: the job that handles a break always ends that state.

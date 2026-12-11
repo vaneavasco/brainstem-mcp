@@ -39,15 +39,15 @@ export interface WatcherTestView {
   /** The delay the retry timer was armed with; null when it is not armed. */
   readonly retryDelay: number | null;
   readonly pollArmed: boolean;
-  /** Events mode: the timer of the look at the vault path is armed. */
-  readonly lookArmed: boolean;
+  /** Events mode: the timer of the vault path check is armed. */
+  readonly pathCheckArmed: boolean;
   readonly folders: ReadonlyMap<string, FolderView>;
   /** Does now what the retry timer does when it fires (clearing it, if armed): one tick, queued
    *  on the job chain. */
   fireRetry(): void;
-  /** Does now what the timer of the look at the vault path does when it fires (clearing it):
-   *  one look, queued on the job chain. */
-  fireLook(): void;
+  /** Does now what the timer of the vault path check does when it fires (clearing it):
+   *  one vault path check, queued on the job chain. */
+  firePathCheck(): void;
   /** One polling pass, off the job chain, as the poll timer runs it. */
   pass(): Promise<void>;
   /** Settles when every job on the chain now has run out (also after `close()`). */

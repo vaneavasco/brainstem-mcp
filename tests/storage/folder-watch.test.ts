@@ -1430,7 +1430,7 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     };
   };
 
-  it('a vault folder replaced with no event is noticed by the look within one retry period', async () => {
+  it('a vault folder replaced with no event is noticed by the vault path check within one retry period', async () => {
     await write('a.md');
     const f = start({ retryMs: 40 });
     await f.watcher.ready;
@@ -1446,13 +1446,13 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     }
   });
 
-  it('the look at an unchanged vault folder costs one lstat and reports nothing', async () => {
+  it('the vault path check of an unchanged vault folder costs one lstat and reports nothing', async () => {
     await write('a.md');
     await write('sub/b.md');
     const f = start({ retryMs: BY_HAND });
     await f.watcher.ready;
     const view = testView(f.watcher);
-    expect(view.lookArmed).toBe(true);
+    expect(view.pathCheckArmed).toBe(true);
     const calls: string[] = [];
     const realLstat = fs.lstat.bind(fs) as (...a: unknown[]) => Promise<unknown>;
     const realReaddir = fs.readdir.bind(fs) as (...a: unknown[]) => Promise<unknown>;
@@ -1469,7 +1469,7 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
       return realReaddir(p, ...rest);
     }) as never);
     try {
-      view.fireLook();
+      view.firePathCheck();
       await f.watcher.whenIdle();
     } finally {
       lstat.mockRestore();
@@ -1478,17 +1478,17 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     expect(calls).toEqual(['lstat ']);
     expect(f.events).toEqual([]);
     expect(f.errors).toEqual([]);
-    expect(view.lookArmed).toBe(true);
+    expect(view.pathCheckArmed).toBe(true);
     expect(retryArmed(f.watcher)).toBe(false);
   });
 
-  it('a vault path that answers gone at the look loses the vault folder, as any other look does', async () => {
+  it('a vault path that answers gone at the vault path check loses the vault folder, as any other look does', async () => {
     await write('a.md');
     const f = start({ retryMs: BY_HAND });
     await f.watcher.ready;
     const moveBack = await moveRootAway();
     try {
-      testView(f.watcher).fireLook();
+      testView(f.watcher).firePathCheck();
       await f.watcher.whenIdle();
       expect(codes(f)).toEqual(['ENOENT']);
       expect(f.watcher.stats()).toEqual({ mode: 'events', folders: 1, failed: 1 });
@@ -1498,12 +1498,12 @@ describe('FolderWatcher (lost root, retries, replaced folders)', () => {
     }
   });
 
-  it('close() leaves no timer of the look at the vault path', async () => {
+  it('close() leaves no timer of the vault path check', async () => {
     const f = start({ retryMs: BY_HAND });
     await f.watcher.ready;
-    expect(testView(f.watcher).lookArmed).toBe(true);
+    expect(testView(f.watcher).pathCheckArmed).toBe(true);
     f.watcher.close();
-    expect(testView(f.watcher).lookArmed).toBe(false);
+    expect(testView(f.watcher).pathCheckArmed).toBe(false);
   });
 
   it('a known file whose lstat failed, found again with no stamp to compare, is reported updated', async () => {

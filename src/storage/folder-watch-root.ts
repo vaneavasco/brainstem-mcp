@@ -168,7 +168,7 @@ export class VaultRoot {
    * watch on the covered folder) is handled as any replaced vault folder; gone, a link or a file
    * loses it, as any other look does. Nothing while it is lost: the retry tick looks for it then.
    */
-  async look(): Promise<void> {
+  async checkPath(): Promise<void> {
     const { chain, tree, identity, gate } = this.#deps;
     const vault = tree.get('');
     if (this.#lost || !vault) return;
@@ -195,7 +195,7 @@ export class VaultRoot {
    *  (reported once), and the pass reads nothing below it; any other error goes on to the
    *  listing, which decides. */
   async passMayStart(): Promise<boolean> {
-    if (this.#lost) return this.lookAgain();
+    if (this.#lost) return this.retryLost();
     let notThere: unknown;
     try {
       if ((await fs.lstat(this.#deps.path)).isDirectory()) return !this.#deps.chain.closed;
@@ -210,7 +210,7 @@ export class VaultRoot {
 
   /** While lost: is a real directory at the vault path again? Nothing is opened or listed until
    *  one is. */
-  async lookAgain(): Promise<boolean> {
+  async retryLost(): Promise<boolean> {
     try {
       if (!(await fs.lstat(this.#deps.path)).isDirectory()) return false;
     } catch {
