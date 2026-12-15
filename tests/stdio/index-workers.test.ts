@@ -42,7 +42,8 @@ afterEach(async () => {
 });
 
 /** Boots a child with `workers` as VAULT_INDEX_WORKERS, waits for the index, and returns its
- *  ping and the answers of a few index-backed tools. The index cache is off, so the fill is cold. */
+ *  ping and the answers of a few index-backed tools. The index cache is off, so the fill is
+ *  cold. */
 async function boot(root: string, workers: string): Promise<{ ping: PingOut; answers: unknown[] }> {
   const homes = testMachineHomeEnv();
   cleanupHomes.push(homes);

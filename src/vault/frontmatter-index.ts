@@ -416,8 +416,9 @@ export class FrontmatterIndex {
           read = notes.length;
         }
         fromDisk += chunk.length;
-        // A note that vanished or could not be read is not "done": the unreadable ones are kept apart, and the
-        // reconcile pass that follows the fill is what picks it up once it can be read.
+        // A note that vanished or could not be read is not "done": the unreadable ones are kept
+        // apart, and the reconcile pass that follows the fill is what picks it up once it can be
+        // read.
         done += read;
         onProgress?.({ done, total });
       }

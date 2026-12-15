@@ -1,11 +1,11 @@
 /**
  * `npm run bundle:build` — bundles `src/stdio-main.ts` into `bundle/dist/stdio-main.js` with
  * esbuild: one JavaScript file carrying everything the stdio server needs (tools, vault, storage,
- * its dependencies) and nothing it doesn't. Beside it, `bundle/dist/index-worker.js`: the index's
- * worker thread (`src/vault/index-worker.ts`), which the server starts from its own folder. This is the Claude Desktop bundle's whole server: no
+ * its dependencies) and nothing it doesn't. This is the Claude Desktop bundle's whole server: no
  * Express, no authorization server, no tunnel supervisor, no CLI — `tests/bundle/build.test.ts`
  * greps the output for each of those and fails on a hit, so a stray import can't reintroduce
- * them silently.
+ * them silently. Beside it, `bundle/dist/index-worker.js`: the index's worker thread
+ * (`src/vault/index-worker.ts`), which the server starts from its own folder.
  *
  * The version a bundled server reports is fixed HERE, at build time (`define`), from
  * package.json at this moment — see `src/version.ts` for why (the bundle carries no

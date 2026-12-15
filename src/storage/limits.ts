@@ -89,6 +89,9 @@ export const STOPPING_INDEX_WAIT_MS = 2_000;
 export const INDEX_POOL_MIN_NOTES = 2000;
 /** Most workers a fill starts by default (`availableParallelism() - 1`, up to this). */
 export const INDEX_POOL_MAX_WORKERS = 4;
+/** Most workers `VAULT_INDEX_WORKERS=N` or the runtime option `indexWorkers.size` can start: a
+ *  larger N is this many (with a warning for the variable). */
+export const INDEX_POOL_FORCED_MAX_WORKERS = 16;
 /** How long a worker may take to load and say it is ready before the fill reads in its own
  *  thread instead. A worker starts in about 120 ms. */
 export const INDEX_WORKER_START_MS = 5_000;

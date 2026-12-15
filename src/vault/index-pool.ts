@@ -1,7 +1,7 @@
 /**
- * Worker threads for the CPU work of a cold index fill: YAML, links, headings. `FrontmatterIndex.fill`
- * hands the pool chunks of note paths, in listing order, and applies what comes back in that same
- * order, so the index it builds is the one an in-thread fill builds. Each worker reads its notes
+ * Worker threads for the CPU work of a cold index fill: YAML, links, headings.
+ * `FrontmatterIndex.fill` hands the pool chunks of note paths, in listing order, and applies what
+ * comes back in that same order, so the index it builds is the one an in-thread fill builds. Each worker reads its notes
  * through its own `LocalFSAdapter.forReading` (`src/vault/index-worker.ts`), which applies every
  * path check the main thread's adapter does.
  *
@@ -16,6 +16,7 @@ import { extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import {
+  INDEX_POOL_FORCED_MAX_WORKERS,
   INDEX_POOL_MAX_WORKERS,
   INDEX_POOL_MIN_NOTES,
   INDEX_WORKER_START_MS,
@@ -105,17 +106,22 @@ export function defaultPoolSize(cores: number = availableParallelism()): number 
   return Math.max(0, Math.min(INDEX_POOL_MAX_WORKERS, cores - 1));
 }
 
-/** The plan a runtime gives its fill, from its option; undefined when there is to be no pool. */
+/** The plan a runtime gives its fill, from its option; undefined when there is to be no pool. A
+ *  size above INDEX_POOL_FORCED_MAX_WORKERS is that ceiling. */
 export function workerPlanFor(option: IndexWorkersOption | undefined): IndexWorkerPlan | undefined {
   if (option === false) return undefined;
-  const size = Math.floor(option?.size ?? defaultPoolSize());
+  const size = Math.min(
+    INDEX_POOL_FORCED_MAX_WORKERS,
+    Math.floor(option?.size ?? defaultPoolSize()),
+  );
   if (!(size >= 1)) return undefined;
   return { size, minNotes: option?.minNotes ?? INDEX_POOL_MIN_NOTES };
 }
 
 /** `VAULT_INDEX_WORKERS`, read leniently: unset, blank or `auto` is the default; `0` is off; a
- *  whole number N is N workers whatever the vault's size; anything else is the default, with a
- *  warning for the log and `brainstem_ping`'s `configWarnings`. */
+ *  whole number N is N workers whatever the vault's size, at most INDEX_POOL_FORCED_MAX_WORKERS
+ *  (a larger N is that, with a warning); anything else is the default, with a warning. A warning
+ *  goes to the log and, on the stdio server, `brainstem_ping`'s `configWarnings`. */
 export function indexWorkersFromEnv(raw: string | undefined): {
   option: IndexWorkersOption | undefined;
   warning?: string;
@@ -124,7 +130,14 @@ export function indexWorkersFromEnv(raw: string | undefined): {
   if (value === '' || value.toLowerCase() === 'auto') return { option: undefined };
   if (/^\d+$/.test(value)) {
     const size = Number(value);
-    return size === 0 ? { option: false } : { option: { size, minNotes: 0 } };
+    if (size === 0) return { option: false };
+    if (size > INDEX_POOL_FORCED_MAX_WORKERS) {
+      return {
+        option: { size: INDEX_POOL_FORCED_MAX_WORKERS, minNotes: 0 },
+        warning: `VAULT_INDEX_WORKERS is at most ${INDEX_POOL_FORCED_MAX_WORKERS}; ${value} was lowered to ${INDEX_POOL_FORCED_MAX_WORKERS}`,
+      };
+    }
+    return { option: { size, minNotes: 0 } };
   }
   return {
     option: undefined,
@@ -137,7 +150,9 @@ function workerFileBesideThisModule(): URL {
   return new URL(`./index-worker${extname(fileURLToPath(import.meta.url))}`, import.meta.url);
 }
 
-const startRealWorker: StartWorker = (file, spec, events) => {
+/** The real `StartWorker` (the default of `IndexPoolDeps.startWorker`); exported so a test can
+ *  wrap it and still run real workers. */
+export const startRealWorker: StartWorker = (file, spec, events) => {
   // execArgv: [] — a parent started with `--input-type=module -e …` would otherwise hand those
   // flags to the worker, which then fails to load its file. stdout: true keeps the worker off the
   // process's stdout, which the stdio server keeps for the protocol; what it holds is dropped.
@@ -235,7 +250,13 @@ export function startIndexPool(plan: IndexWorkerPlan, spec: ReadSpec): IndexPool
         }
         if (message?.type === 'result') {
           const job = slot.running.get(message.id);
-          if (job === undefined || !Array.isArray(message.entries)) {
+          // an answer of the wrong shape is a worker problem like any other
+          if (
+            job === undefined ||
+            !Array.isArray(message.entries) ||
+            !Array.isArray(message.missing) ||
+            !Array.isArray(message.failed)
+          ) {
             fail();
             return;
           }

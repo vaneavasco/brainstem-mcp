@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  INDEX_POOL_FORCED_MAX_WORKERS,
   INDEX_POOL_MAX_WORKERS,
   INDEX_POOL_MIN_NOTES,
   MAX_BATCH,
@@ -19,7 +20,10 @@ import {
   indexWorkersFromEnv,
   type StartWorker,
   startIndexPool,
+  startRealWorker,
   type WorkerEvents,
+  type WorkerMessage,
+  workerPlanFor,
 } from '../../src/vault/index-pool.ts';
 import { createLocalRuntime } from '../../src/vault/runtime.ts';
 
@@ -134,8 +138,12 @@ function fakeWorkers(
   behaviour: {
     hold?: boolean;
     ready?: 'ready' | 'init-failed' | 'never';
-    /** Called with each request; return 'die' or 'error' to fail that chunk that way. */
-    onChunk?: (request: ChunkRequest, seen: number) => 'die' | 'error' | undefined;
+    /** Called with each request; return 'die' or 'error' to fail that chunk that way, or
+     *  'bad-missing' / 'bad-failed' to answer it with that field not an array. */
+    onChunk?: (
+      request: ChunkRequest,
+      seen: number,
+    ) => 'die' | 'error' | 'bad-missing' | 'bad-failed' | undefined;
   } = {},
 ): {
   startWorker: StartWorker;
@@ -185,6 +193,21 @@ function fakeWorkers(
           if (verdict === 'error') {
             setImmediate(() => {
               if (alive) events.message({ type: 'error', id: request.id });
+            });
+            return;
+          }
+          if (verdict === 'bad-missing' || verdict === 'bad-failed') {
+            setImmediate(() => {
+              if (!alive) return;
+              const field = verdict === 'bad-missing' ? 'missing' : 'failed';
+              const malformed = {
+                type: 'result',
+                id: request.id,
+                entries: [],
+                missing: [],
+                failed: [],
+              };
+              events.message({ ...malformed, [field]: 'not an array' } as unknown as WorkerMessage);
             });
             return;
           }
@@ -366,6 +389,24 @@ describe('a pool that cannot do its work falls back to reading in this thread', 
     expectSameFill(pooled, inThread);
   });
 
+  it.each(['bad-missing', 'bad-failed'] as const)(
+    'falls back when a result is malformed (%s)',
+    async (verdict) => {
+      const fake = fakeWorkers(specOf(vault), {
+        onChunk: (_request, seen) => (seen === 2 ? verdict : undefined),
+      });
+      const inThread = await recordFill(undefined);
+      const pooled = await recordFill({
+        size: 2,
+        minNotes: 0,
+        deps: { startWorker: fake.startWorker },
+      });
+      expect(pooled.result.workers).toEqual({ used: 2, fellBack: true });
+      expectSameFill(pooled, inThread);
+      expect(fake.terminated).toBe(2);
+    },
+  );
+
   it('an error the in-thread read throws still surfaces after a fallback', async () => {
     const fake = fakeWorkers(specOf(vault), { ready: 'init-failed' });
     const failing = LocalFSAdapter.forReading(specOf(vault));
@@ -408,9 +449,23 @@ describe('stopping', () => {
   });
 
   it('stopping with real workers ends the fill and leaves no worker running', async () => {
+    // real workers, each terminate() counted on its way to the real one
+    let started = 0;
+    let terminated = 0;
+    const counting: StartWorker = (file, spec, events) => {
+      const handle = startRealWorker(file, spec, events);
+      started += 1;
+      return {
+        post: (request) => handle.post(request),
+        terminate: async () => {
+          terminated += 1;
+          await handle.terminate();
+        },
+      };
+    };
     let stop = false;
     const stopped = await recordFill(
-      { size: 2, minNotes: 0 },
+      { size: 2, minNotes: 0, deps: { startWorker: counting } },
       {
         onProgress: (p) => {
           if (p.done > 0) stop = true;
@@ -419,6 +474,8 @@ describe('stopping', () => {
       },
     );
     expect(stopped.result).toMatchObject({ stopped: true, workers: { used: 2, fellBack: false } });
+    expect(started).toBe(2);
+    expect(terminated).toBe(started);
   });
 });
 
@@ -525,8 +582,12 @@ describe('a worker reads only what the adapter lets it read', () => {
       expect(answer.missing).toEqual(expected.missing);
       expect(answer.entries).toEqual(expected.notes.map((n) => FrontmatterIndex.fromNote(n)));
       // nothing that names a place outside the vault
-      expect(JSON.stringify(answer)).not.toContain(outside);
-      expect(JSON.stringify(answer)).not.toContain(root);
+      // as given and as the realpath (macOS: /private/var/…), raw and JSON-escaped (Windows: \\)
+      const text = JSON.stringify(answer);
+      for (const place of [outside, root, specOf(vault).root, await fs.realpath(outside)]) {
+        expect(text).not.toContain(place);
+        expect(text).not.toContain(JSON.stringify(place).slice(1, -1));
+      }
     } finally {
       await pool.close();
     }
@@ -566,6 +627,23 @@ describe('VAULT_INDEX_WORKERS', () => {
     expect(indexWorkersFromEnv('AUTO')).toEqual({ option: undefined });
     expect(indexWorkersFromEnv('0')).toEqual({ option: false });
     expect(indexWorkersFromEnv('3')).toEqual({ option: { size: 3, minNotes: 0 } });
+  });
+
+  it('a forced count above INDEX_POOL_FORCED_MAX_WORKERS is that ceiling, with a warning', () => {
+    expect(INDEX_POOL_FORCED_MAX_WORKERS).toBe(16);
+    expect(indexWorkersFromEnv('16')).toEqual({ option: { size: 16, minNotes: 0 } });
+    const read = indexWorkersFromEnv('40');
+    expect(read.option).toEqual({ size: 16, minNotes: 0 });
+    expect(read.warning).toMatch(/^VAULT_INDEX_WORKERS /);
+    expect(read.warning).toContain('40');
+    expect(read.warning).toContain('16');
+  });
+
+  it('the runtime option is clamped the same way', () => {
+    expect(workerPlanFor({ size: 40 })).toEqual({ size: 16, minNotes: INDEX_POOL_MIN_NOTES });
+    expect(workerPlanFor({ size: 3, minNotes: 0 })).toEqual({ size: 3, minNotes: 0 });
+    expect(workerPlanFor(false)).toBeUndefined();
+    expect(workerPlanFor({ size: 0 })).toBeUndefined();
   });
 
   it('anything else is the default, with a warning that names the value', () => {

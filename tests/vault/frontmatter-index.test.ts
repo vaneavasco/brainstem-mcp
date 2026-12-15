@@ -109,6 +109,9 @@ describe.each(MODES)(
       const cached = new Map<string, IndexEntry>([['a.md', real]]);
       const index = FrontmatterIndex.empty();
       const result = await index.fill(countingVault, undefined, undefined, cached, plan);
+      // Object.create(vault) has no readSpec(), so the pooled mode reads in this thread here too:
+      // a pool would read around the counting batchRead and prove nothing.
+      expect(result.workers).toBeUndefined();
       expect(result.fromCache).toBe(1);
       expect(result.fromDisk).toBe(27); // every other markdown note, still read
       expect(index.get('a.md')).toEqual(real);
