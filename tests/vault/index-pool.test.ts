@@ -57,7 +57,9 @@ beforeEach(async () => {
   );
   await fs.writeFile(
     path.join(root, 'odd', 'date.md'),
-    '---\nday: 2026-01-02\nwhen: 2026-01-02T10:00:00Z\n---\n# A day\n',
+    // a markdown link beside the wiki ones; tags both listed and inline, one of them long
+    '---\nday: 2026-01-02\nwhen: 2026-01-02T10:00:00Z\ntags: [short, a-rather-long-tag-name]\n---\n' +
+      '# A day\n\nSee [alpha](projects/alpha.md) and [[n002]]. #short #inline-only\n',
   );
   await fs.writeFile(path.join(root, 'odd', 'broken.md'), '---\ntitle: [unclosed\n---\nbody\n');
   await fs.writeFile(path.join(root, 'odd', 'latin1.md'), Buffer.from([0x63, 0x61, 0x66, 0xe9]));
@@ -270,6 +272,9 @@ describe('a pooled fill', () => {
       Object.is(inThread.index.get('odd/numbers.md')?.frontmatter.zero, -0),
     );
     expect(pooled.index.get('odd/broken.md')?.hasFrontmatter).toBe(false);
+    const day = pooled.index.get('odd/date.md');
+    expect(day?.links.map((l) => l.kind)).toEqual(['md', 'wiki']);
+    expect(day?.tags).toEqual(['short', 'a-rather-long-tag-name', 'inline-only']);
   });
 
   it('chunks are applied in listing order when they finish in reverse', async () => {

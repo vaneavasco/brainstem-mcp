@@ -111,6 +111,25 @@ function readSpecOf(adapter: StorageAdapter): ReadSpec | null {
   return typeof reader.readSpec === 'function' ? reader.readSpec() : null;
 }
 
+/**
+ * An entry from a worker, with the strings an in-thread entry shares shared again. A structured
+ * clone copies every string it meets, so a cloned entry held its own copy of each link's `kind`
+ * (a literal shared by every in-thread link) and of each tag also listed in the frontmatter's
+ * `tags` (one string in an in-thread entry): 359 B/note more heap at 40,000 notes, measured. The
+ * values do not change; the entry is the fill's own, so it is changed in place.
+ */
+function sharedAsInThread(entry: IndexEntry): IndexEntry {
+  for (const link of entry.links) link.kind = link.kind === 'wiki' ? 'wiki' : 'md';
+  const listed = entry.frontmatter.tags;
+  if (Array.isArray(listed)) {
+    for (let i = 0; i < entry.tags.length; i += 1) {
+      const at = listed.indexOf(entry.tags[i]);
+      if (at >= 0) entry.tags[i] = listed[at] as string;
+    }
+  }
+  return entry;
+}
+
 /** Strings shorter than this are copied by V8 when sliced, never kept as a view of their parent. */
 const SLICE_THRESHOLD = 13;
 
@@ -405,7 +424,7 @@ export class FrontmatterIndex {
         let read: number;
         if (answer !== undefined && answer !== 'failed') {
           // a structured clone owns its strings: no `detached` copy (see `fromNote`)
-          for (const entry of answer.entries) this.upsert(entry);
+          for (const entry of answer.entries) this.upsert(sharedAsInThread(entry));
           for (const { path, error } of answer.failed) this.unreadablePaths.set(path, error);
           read = answer.entries.length;
         } else {

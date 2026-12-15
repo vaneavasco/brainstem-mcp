@@ -54,6 +54,10 @@ const WARM_VS_POOLED_COLD_DIVISOR = 1;
 /** The warm boot loads entries from the cache instead of reading and parsing every note, so its
  *  heap should be no worse than the cold boot's; 10% covers run-to-run GC/measurement noise. */
 const WARM_HEAP_OVER_COLD_TOLERANCE = 0.1;
+/** The pooled build's heap against the in-thread one's: 2.3% above it for the index (3,382 against
+ *  3,306 B/note) and 1.6% with the graph, the same in three runs, once the fill shares strings as
+ *  an in-thread entry does (13% above before). 5% leaves room without letting that come back. */
+const POOLED_HEAP_OVER_IN_THREAD = 1.05;
 
 // 18 characters: V8 copies a substring under 13, and a copy cannot show a retention bug
 const name = (i: number): string => `working-note-${String(i).padStart(5, '0')}`;
@@ -527,10 +531,11 @@ describe(`a vault of ${NOTES} notes`, () => {
     // resolutions and sources instead of a record per link, ADR 0010's amendment).
     // With the copy in FrontmatterIndex.fromNote disabled the same seed measured 11.4 KB and
     // 13.9 KB, so the retention bug fails all three heap assertions.
-    // The same bounds hold for the in-thread build (t) and the pooled one (m). The pooled index
-    // measured 3,741 B/note of heap and 5,190 with the graph in three runs, against 3,306 and
-    // 4,755 in this thread: an entry built from a structured clone keeps about 7% more than the
-    // in-thread copy (`detached`), measured on the entries alone as well.
+    // The same bounds hold for the in-thread build (t) and the pooled one (m), and the pooled
+    // index holds no more than the in-thread one: a structured clone copies every string, so
+    // before the fill shared what an in-thread entry shares (the link kind literal, a tag that is
+    // the frontmatter's own string) the pooled index measured 3,741 B/note of heap and 5,190 with
+    // the graph, against 3,306 and 4,755 in this thread; now 3,382 and 4,832.
     for (const run of [t, m]) {
       expect(perNote(run.indexBytes)).toBeLessThan(2_800);
       expect(perNote(run.indexHeap)).toBeLessThan(4_800);
@@ -538,6 +543,8 @@ describe(`a vault of ${NOTES} notes`, () => {
       expect(perNote(run.withGraphHeap - run.indexHeap)).toBeLessThan(1_820);
       expect(run.indexHeap / run.indexBytes).toBeLessThan(2.5);
     }
+    expect(m.indexHeap).toBeLessThan(t.indexHeap * POOLED_HEAP_OVER_IN_THREAD);
+    expect(m.withGraphHeap).toBeLessThan(t.withGraphHeap * POOLED_HEAP_OVER_IN_THREAD);
     expect(m.pass).toMatchObject({ refreshed: 0, removed: 0, added: 0 });
     expect(m.pass.durationMs).toBeLessThan(30_000);
   });
