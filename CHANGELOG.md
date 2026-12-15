@@ -6,8 +6,23 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- The Docker stack keeps the index cache in a named volume, `brainstem-cache` (mounted at `/cache`;
+  the host's vault path is mixed into its key, so another vault starts another cache).
+  `./brainstem down` keeps it; `docker compose --profile tunnel down -v` removes it; what it holds
+  is in `SECURITY.md`. `BRAINSTEM_INDEX_CACHE=off` in `.env` turns it off.
+- `/health` reports `vault.indexCache`: `used` (this start took entries from the cache), `built`
+  (the cache is on but gave this start nothing) or `off`.
+
 ### Changed
 
+- The HTTP server starts from the index cache the stdio server already used, instead of reading
+  every note at each restart and each `./brainstem update`: on the 40,000-note scale run, about
+  1.1 s from the cache against 12.6 s without it. A stop saves the cache when the index changed;
+  a save cut short leaves the previous cache file. For both servers, the warning logged when the
+  cache folder cannot be used is now decided at start (a write probe), names an error code instead
+  of a path, and a save that fails is logged once instead of at every save.
 - A batch read starts all its reads together and a folder listing takes its file stats 32 at a time
   (they ran one after another). On the 40,000-note scale run a cold index build takes 13.5 s, a
   warm start 1.5 s and one idle reconcile pass 0.3 s. Results and their order are unchanged.

@@ -78,9 +78,9 @@ const PingOutput = z.looseObject({
      *  only sub-folder fails, which counts as one of one. The count goes back down when the
      *  watcher recovers. */
     watch: z.looseObject({ mode: z.string(), folders: z.number(), failed: z.number() }).optional(),
-    /** THIS boot's use of the machine-local index cache (stdio only — see
-     *  `src/storage/local-cache.ts`); absent when no cache was configured (the HTTP server, or
-     *  `BRAINSTEM_INDEX_CACHE=off`). */
+    /** THIS boot's use of the machine-local index cache (either server — see
+     *  `src/storage/local-cache.ts`); absent when no cache was configured
+     *  (`BRAINSTEM_INDEX_CACHE=off`, or a cache folder that could not be used). */
     cache: z
       .looseObject({
         used: z.boolean(),

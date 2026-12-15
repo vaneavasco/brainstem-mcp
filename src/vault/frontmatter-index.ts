@@ -263,7 +263,7 @@ export class FrontmatterIndex {
    * sweep instead); `build()` is exactly `empty()` followed by `fill()`.
    *
    * `cached` (optional, from the machine-local index cache — `src/storage/local-cache.ts`, used
-   * only by the stdio entrypoint) is a hint, never a source: a markdown path in this boot's own
+   * by both entry points) is a hint, never a source: a markdown path in this boot's own
    * listing is upserted straight from `cached` — no disk read — only when its `size` and
    * `modifiedAt` are byte-for-byte equal to what the listing just reported; every other path (not
    * in `cached`, or changed) goes through `batchRead` exactly as it would without a cache. A path
