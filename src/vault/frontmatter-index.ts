@@ -155,8 +155,9 @@ export class FrontmatterIndex {
   private _reconciledAt: Date | null = null;
   /** Markdown paths a reconcile could not index, with the size:mtime they had then. */
   private readonly unindexable = new Map<string, string>();
-  /** Notes whose last read failed; see `unreadableCount`. */
-  private readonly unreadablePaths = new Set<string>();
+  /** Notes whose last read failed, with the message that read gave; see `unreadableCount`. In
+   *  memory only: not part of `IndexEntry`, never written to the cache. */
+  private readonly unreadablePaths = new Map<string, string>();
   /** How many times each path was removed, renamed or rewritten by a tool, so a refresh that
    *  began before such a withdrawal knows not to write its stale result (see `refreshPath`). */
   private readonly withdrawals = new Map<string, number>();
@@ -317,7 +318,7 @@ export class FrontmatterIndex {
       const chunk = toRead.slice(i, i + MAX_BATCH);
       const { notes, failed } = await adapter.batchRead(chunk);
       for (const note of notes) this.upsert(FrontmatterIndex.fromNote(note));
-      for (const { path } of failed) this.unreadablePaths.add(path);
+      for (const { path, error } of failed) this.unreadablePaths.set(path, error);
       fromDisk += chunk.length;
       // A note that vanished or could not be read is not "done": the unreadable ones are kept apart, and the
       // reconcile pass that follows the fill is what picks it up once it can be read.
@@ -369,7 +370,11 @@ export class FrontmatterIndex {
     this.withdraw(from);
     this.withdraw(to); // whatever a refresh read under the new name before the move is stale too
     // an unreadable note moves like any other (a rename needs no read permission)
-    if (this.unreadablePaths.delete(from)) this.unreadablePaths.add(to);
+    const reason = this.unreadablePaths.get(from);
+    if (reason !== undefined) {
+      this.unreadablePaths.delete(from);
+      this.unreadablePaths.set(to, reason);
+    }
     const existing = this.entries.get(from);
     if (!existing) return;
     this.bytes -= this.entrySize(existing);
@@ -403,10 +408,16 @@ export class FrontmatterIndex {
     return this.unreadablePaths.size;
   }
 
+  /** The unreadable notes and the message the failed read gave, e.g. `<path> is not valid UTF-8
+   *  text.` for an encoding failure. Memory only: it is not in `IndexEntry` or in the cache. */
+  unreadableReasons(): ReadonlyMap<string, string> {
+    return this.unreadablePaths;
+  }
+
   /** Notes the vault holds: the indexed ones, and the unreadable ones the index has no entry for. */
   knownNoteCount(): number {
     let missing = 0;
-    for (const path of this.unreadablePaths) if (!this.entries.has(path)) missing += 1;
+    for (const path of this.unreadablePaths.keys()) if (!this.entries.has(path)) missing += 1;
     return this.entries.size + missing;
   }
 
@@ -494,10 +505,10 @@ export class FrontmatterIndex {
       }
       if (error instanceof VaultError && error.code === 'ENCODING') {
         this.remove(path);
-        this.unreadablePaths.add(path); // after remove(), which clears it
+        this.unreadablePaths.set(path, error.message); // after remove(), which clears it
         return;
       }
-      this.unreadablePaths.add(path);
+      this.unreadablePaths.set(path, error instanceof Error ? error.message : String(error));
       throw error;
     }
   }
@@ -546,8 +557,13 @@ export class FrontmatterIndex {
       if (!existing && this.unindexable.get(file.path) === stamp) continue;
       try {
         await this.refreshPath(adapter, file.path);
-      } catch {
-        this.unreadablePaths.add(file.path);
+      } catch (error) {
+        if (!this.unreadablePaths.has(file.path)) {
+          this.unreadablePaths.set(
+            file.path,
+            error instanceof Error ? error.message : String(error),
+          );
+        }
         continue; // one unreadable file must never abort the whole reconcile pass
       }
       if (this.entries.has(file.path)) {
@@ -560,7 +576,7 @@ export class FrontmatterIndex {
         this.unindexable.set(file.path, stamp);
       }
     }
-    for (const path of this.unreadablePaths) {
+    for (const path of [...this.unreadablePaths.keys()]) {
       if (!seenNotes.has(path)) this.unreadablePaths.delete(path); // gone from the disk
     }
 

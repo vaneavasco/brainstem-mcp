@@ -520,6 +520,7 @@ describe(`a vault of ${NOTES} notes`, () => {
       ['vault_search', { query: 'ordinary words', limit: 50 }],
       ['vault_search_frontmatter', { field: 'status', equals: 'open' }],
       ['vault_batch_read', { paths: Array.from({ length: 20 }, (_, i) => notePath(i * 1_000)) }],
+      ['vault_analytics_summary', {}],
       ['vault_analytics_findings', { category: 'orphan_notes', limit: 100 }],
     ];
     for (const [tool, args] of calls) {

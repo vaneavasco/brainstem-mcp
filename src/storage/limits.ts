@@ -37,7 +37,6 @@ export const CLIENT_SAFE_RESULT_CHARS = 48_000;
 /** Longest heading path a read may ask for; an unknown one is echoed back in the error or in
  *  "missingSections", so it counts against the result. */
 export const MAX_SECTION_NAME_CHARS = 200;
-export const MAX_ANALYTICS_FILES = 2000;
 export const MAX_LIST_ENTRIES = 2000;
 /** A listing deeper than one level, without a glob, shows its shape (shallowest entries, files
  *  per folder) instead of every path once it holds more entries than this. */
