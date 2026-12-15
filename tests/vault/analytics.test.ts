@@ -7,10 +7,10 @@ import { analyzeVault } from '../../src/vault/analytics.ts';
 import { FrontmatterIndex } from '../../src/vault/frontmatter-index.ts';
 import { VaultGraph } from '../../src/vault/graph.ts';
 
-/** Builds a fresh graph reflecting the vault's current contents, for tests that write files after
- *  the shared beforeEach fixture and then call analyzeVault. */
-async function buildGraph(v: LocalFSAdapter): Promise<VaultGraph> {
-  return new VaultGraph(await FrontmatterIndex.build(v));
+/** The index and the graph over it, as the tool wrapper holds them. */
+async function build(v: LocalFSAdapter): Promise<{ index: FrontmatterIndex; graph: VaultGraph }> {
+  const index = await FrontmatterIndex.build(v);
+  return { index, graph: new VaultGraph(index) };
 }
 
 let root: string;
@@ -38,9 +38,10 @@ afterEach(async () => {
 
 describe('analyzeVault', () => {
   it('produces counts, examples and detailed findings per category', async () => {
-    const { summary, findings } = await analyzeVault(vault, {
+    const { index, graph } = await build(vault);
+    const { summary, findings } = await analyzeVault(vault, index, {
       requiredFrontmatter: ['type', 'status'],
-      graph: await buildGraph(vault),
+      graph,
     });
     expect(summary.scannedFiles).toBe(5);
     expect(summary.truncated).toBe(false);
@@ -72,24 +73,24 @@ describe('analyzeVault', () => {
       'links.md',
       '[[target]] [[TARGET.md]] [[sub/deep.md]] [[deep]] [[Sub/Deep]]\n',
     );
-    const { findings } = await analyzeVault(vault, { graph: await buildGraph(vault) });
+    const { index, graph } = await build(vault);
+    const { findings } = await analyzeVault(vault, index, { graph });
     expect(
       findings.filter((f) => f.category === 'broken_wikilinks' && f.path === 'links.md'),
     ).toEqual([]);
   });
 
   it('honors the oversized threshold option and defaults requiredFrontmatter to none', async () => {
-    const { summary } = await analyzeVault(vault, {
-      oversizedBytes: 10,
-      graph: await buildGraph(vault),
-    });
+    const { index, graph } = await build(vault);
+    const { summary } = await analyzeVault(vault, index, { oversizedBytes: 10, graph });
     expect(summary.categories.oversized_files.count).toBeGreaterThanOrEqual(4);
     expect(summary.categories.required_frontmatter_missing.count).toBe(0);
   });
 
   it('does not treat a wikilink target split across lines as a broken link', async () => {
     await vault.write('multiline.md', 'See [[a\nb]] here.\n');
-    const { findings } = await analyzeVault(vault, { graph: await buildGraph(vault) });
+    const { index, graph } = await build(vault);
+    const { findings } = await analyzeVault(vault, index, { graph });
     expect(
       findings.filter((f) => f.category === 'broken_wikilinks' && f.path === 'multiline.md'),
     ).toEqual([]);
@@ -104,8 +105,9 @@ describe('analyzeVault', () => {
     await vault.write('lonely-note.md', 'nothing here\n');
     await vault.write('daily/2026-08-29.md', 'nothing here either\n');
 
-    const { summary, findings } = await analyzeVault(vault, {
-      graph: await buildGraph(vault),
+    const { index, graph } = await build(vault);
+    const { summary, findings } = await analyzeVault(vault, index, {
+      graph,
       dailyNotesFolder: 'daily',
     });
 
@@ -123,5 +125,62 @@ describe('analyzeVault', () => {
 
     const noteBHub = summary.hubs.find((h) => h.path === 'note-b.md');
     expect(noteBHub).toEqual({ path: 'note-b.md', backlinks: 1 });
+  });
+
+  it('reads nothing: neither batchRead nor read is called', async () => {
+    const { index, graph } = await build(vault);
+    let reads = 0;
+    const counting = Object.create(vault) as LocalFSAdapter;
+    counting.batchRead = async () => {
+      reads += 1;
+      throw new Error('analyzeVault must not read');
+    };
+    counting.read = async () => {
+      reads += 1;
+      throw new Error('analyzeVault must not read');
+    };
+    const { summary } = await analyzeVault(counting, index, { graph });
+    expect(reads).toBe(0);
+    expect(summary.categories.encoding_issues.count).toBe(1);
+  });
+
+  it('reports the encoding failure with the same text a read gives', async () => {
+    const { index, graph } = await build(vault);
+    const { findings } = await analyzeVault(vault, index, { graph });
+    const issue = findings.find((f) => f.category === 'encoding_issues');
+    expect(issue).toEqual({
+      category: 'encoding_issues',
+      path: 'bad.md',
+      detail: 'bad.md is not valid UTF-8 text.',
+    });
+    await expect(vault.read('bad.md')).rejects.toThrow(issue?.detail ?? '');
+  });
+
+  it('drops the reason when the note heals or is removed', async () => {
+    const { index } = await build(vault);
+    expect(index.unreadableReasons().has('bad.md')).toBe(true);
+    await vault.write('bad.md', 'fine now\n');
+    await index.refreshPath(vault, 'bad.md');
+    expect(index.unreadableReasons().has('bad.md')).toBe(false);
+  });
+
+  it('counts a note with invalid YAML frontmatter as missing frontmatter', async () => {
+    await vault.write('broken-yaml.md', '---\nkey: [unclosed\n---\nbody\n');
+    const { index, graph } = await build(vault);
+    const { findings } = await analyzeVault(vault, index, { graph });
+    expect(
+      findings.filter((f) => f.category === 'frontmatter_missing').map((f) => f.path),
+    ).toContain('broken-yaml.md');
+  });
+
+  it('checks every note of a vault above 2,000 files and reports it as not truncated', async () => {
+    for (let i = 0; i < 2100; i += 1) {
+      await fs.writeFile(path.join(root, `bulk-${String(i).padStart(4, '0')}.md`), 'plain\n');
+    }
+    const { index, graph } = await build(vault);
+    const { summary } = await analyzeVault(vault, index, { graph });
+    expect(summary.scannedFiles).toBe(2105);
+    expect(summary.truncated).toBe(false);
+    expect(summary.categories.frontmatter_missing.count).toBe(2101);
   });
 });
