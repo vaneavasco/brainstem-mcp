@@ -99,6 +99,13 @@ export interface LocalFSOptions {
   listNames?: (absDir: string) => Promise<string[]>;
 }
 
+/** All a reader on another thread needs to read the vault exactly as this adapter does: the
+ *  vault's real path and whether its disk folds letter case (see `LocalFSAdapter.readSpec`). */
+export interface ReadSpec {
+  root: string;
+  caseInsensitive: boolean;
+}
+
 /** What makes two paths the same folder on disk. */
 export interface FileIdentity {
   dev: bigint;
@@ -337,6 +344,9 @@ export class LocalFSAdapter implements StorageAdapter {
   private readonly realpathNative: (absPath: string) => Promise<string>;
   private readonly identityOf: (absPath: string) => Promise<FileIdentity | null>;
   private readonly listNames: (absDir: string) => Promise<string[]>;
+  /** Set by `create` when a test replaced one of the seams above: another thread could not
+   *  read the way this object does, so `readSpec` answers null. */
+  private seamed = false;
 
   private constructor(
     root: string,
@@ -374,7 +384,40 @@ export class LocalFSAdapter implements StorageAdapter {
       opts.listNames ?? ((absDir) => fs.readdir(absDir)),
     );
     adapter.watchRetryMs = opts.watchRetryMs;
+    adapter.seamed =
+      opts.realpathNative !== undefined ||
+      opts.identityOf !== undefined ||
+      opts.listNames !== undefined;
     return adapter;
+  }
+
+  /**
+   * An adapter for reading only, built from another adapter's `readSpec()` (the index's worker
+   * threads, `src/vault/index-worker.ts`): the root is already the real path, so nothing is
+   * created, probed or looked up — no `mkdir`, no case probe, no ripgrep. Every read passes the
+   * same checks (`assertInsideRoot`: the reserved folder, hidden folders, links, short names) as
+   * on the adapter the spec came from.
+   */
+  static forReading(spec: ReadSpec): LocalFSAdapter {
+    return new LocalFSAdapter(
+      spec.root,
+      null,
+      null,
+      MAX_BINARY_BYTES,
+      spec.caseInsensitive,
+      defaultRealpathNative,
+      defaultIdentityOf,
+      (absDir) => fs.readdir(absDir),
+    );
+  }
+
+  /** What `forReading` needs to read this vault the way this adapter does; null when that cannot
+   *  be promised: a seam was injected (`LocalFSOptions.realpathNative`, `identityOf`,
+   *  `listNames`), or this object is not a plain `LocalFSAdapter` (a subclass, or an object made
+   *  from one, whose reads may differ). */
+  readSpec(): ReadSpec | null {
+    if (this.seamed || Object.getPrototypeOf(this) !== LocalFSAdapter.prototype) return null;
+    return { root: this.root, caseInsensitive: this.caseInsensitive };
   }
 
   capabilities(): Caps {

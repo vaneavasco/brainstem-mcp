@@ -82,6 +82,16 @@ export const DEFAULT_RECONCILE_MS = 300_000;
 export const INDEX_WAIT_MS = 45_000;
 /** How long a call already waiting for the index keeps waiting once the server is stopping. */
 export const STOPPING_INDEX_WAIT_MS = 2_000;
+/** Fewest notes a fill must read from disk (after the index cache's hits) before it parses them
+ *  on worker threads (`src/vault/index-pool.ts`): starting a worker costs about 120 ms, which a
+ *  fill of a few hundred notes would not win back. `VAULT_INDEX_WORKERS=N` starts N whatever the
+ *  count. */
+export const INDEX_POOL_MIN_NOTES = 2000;
+/** Most workers a fill starts by default (`availableParallelism() - 1`, up to this). */
+export const INDEX_POOL_MAX_WORKERS = 4;
+/** How long a worker may take to load and say it is ready before the fill reads in its own
+ *  thread instead. A worker starts in about 120 ms. */
+export const INDEX_WORKER_START_MS = 5_000;
 /** Pauses between attempts of the pass that must succeed before a deferred index is ready: a
  *  transient failure (a folder unreadable for a moment) is retried for about half a minute. */
 export const DEFAULT_SETTLE_RETRY_MS = [1_000, 2_000, 4_000, 8_000, 16_000];

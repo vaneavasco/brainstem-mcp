@@ -24,6 +24,7 @@ import {
   pathRipgrepWarning,
 } from './storage/ripgrep-locate.ts';
 import { scanLeftoverJournals } from './storage/transaction.ts';
+import { indexWorkersFromEnv } from './vault/index-pool.ts';
 import {
   createInstructionsProvider,
   ripgrepAbsentInstructionsNote,
@@ -201,6 +202,10 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
     return fail(`Unusable vault folder: "${vaultConfig.vaultPath}" is inside a _brainstem folder`);
   }
 
+  // Read here, not in loadVaultConfig: only the runtime of a local vault has workers to start.
+  const indexWorkers = indexWorkersFromEnv(env.VAULT_INDEX_WORKERS);
+  if (indexWorkers.warning) vaultConfig.warnings.push(indexWorkers.warning);
+
   const logger: Logger = createLogger(vaultConfig.logLevel, stderr);
   // An install form is free text: a wrong optional value fell back to its default (config.ts),
   // and is said here and in brainstem_ping rather than stopping the server before its first byte.
@@ -303,6 +308,7 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
       maxBinaryBytes: vaultConfig.maxBinaryBytes,
       reconcileMs: vaultConfig.reconcileMs,
       deferIndex: true,
+      indexWorkers: indexWorkers.option,
       indexCache: indexCacheWiring.indexCache,
       onIndexCacheSaved: indexCacheWiring.onIndexCacheSaved,
       onIndexCacheSaveError: indexCacheWiring.onIndexCacheSaveError,

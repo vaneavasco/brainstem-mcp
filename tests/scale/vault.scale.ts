@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { CLIENT_SAFE_RESULT_CHARS } from '../../src/storage/limits.ts';
+import { defaultPoolSize } from '../../src/vault/index-pool.ts';
 import { type Harness, startHarness } from '../tools/harness.ts';
 
 /**
@@ -45,6 +46,11 @@ const WARM_BOOT_MAX_MS = 15_000;
  *  measured ratio was 5.6x) is loose enough to survive a slow CI runner while still catching a
  *  cache that silently stopped helping. */
 const WARM_VS_COLD_DIVISOR = 3;
+/** With worker threads the cold boot itself is about three times faster (12.0 s → 3.9 s here),
+ *  so a warm boot measured 3.4x faster than a pooled cold one: the ratio above is asserted against
+ *  the in-thread cold boot, which still does the work the cache saves; against a pooled one, warm
+ *  only has to be faster. */
+const WARM_VS_POOLED_COLD_DIVISOR = 1;
 /** The warm boot loads entries from the cache instead of reading and parsing every note, so its
  *  heap should be no worse than the cold boot's; 10% covers run-to-run GC/measurement noise. */
 const WARM_HEAP_OVER_COLD_TOLERANCE = 0.1;
@@ -121,8 +127,10 @@ import { createLocalRuntime } from ${fileUrl('src/vault/runtime.ts')};
 const heap = () => { global.gc(); global.gc(); return process.memoryUsage().heapUsed; };
 const before = heap();
 const t0 = performance.now();
+// The default: a vault this size parses on worker threads (src/vault/index-pool.ts).
 const runtime = await createLocalRuntime({ vaultPath: process.argv[1], ripgrepPath: null, reconcileMs: 0 });
 const buildMs = performance.now() - t0;
+const buildRssKB = process.resourceUsage().maxRSS;
 const afterIndex = heap();
 runtime.graph.backlinks('hub.md');
 const afterGraph = heap();
@@ -146,6 +154,7 @@ try {
 const out = {
   watch, notes: runtime.index.size(), buildMs, indexBytes: runtime.index.byteSize(),
   indexHeap: afterIndex - before, withGraphHeap: afterGraph - before, pass,
+  buildRssKB, workers: runtime.indexWorkerStats() ?? null,
 };
 // The graph measurements come last and run in one synchronous stretch (no await between an
 // upsert, its query and the stats read): a background reconcile pass (the runtime answers a
@@ -244,6 +253,31 @@ await runtime.close();
 console.log(JSON.stringify(out));
 `;
 
+/** The same build on the main thread only (`indexWorkers: false`): the index must be the same
+ *  size, and the heap bounds hold for both. */
+const MEASURE_IN_THREAD = `
+import { performance } from 'node:perf_hooks';
+import { createLocalRuntime } from ${fileUrl('src/vault/runtime.ts')};
+const heap = () => { global.gc(); global.gc(); return process.memoryUsage().heapUsed; };
+const before = heap();
+const t0 = performance.now();
+const runtime = await createLocalRuntime({
+  vaultPath: process.argv[1], ripgrepPath: null, reconcileMs: 0, indexWorkers: false,
+});
+const buildMs = performance.now() - t0;
+const buildRssKB = process.resourceUsage().maxRSS;
+const afterIndex = heap();
+runtime.graph.backlinks('hub.md');
+const afterGraph = heap();
+const out = {
+  notes: runtime.index.size(), buildMs, buildRssKB, indexBytes: runtime.index.byteSize(),
+  indexHeap: afterIndex - before, withGraphHeap: afterGraph - before,
+  workers: runtime.indexWorkerStats() ?? null,
+};
+await runtime.close();
+console.log(JSON.stringify(out));
+`;
+
 /** Cold vs warm deferred boot (the stdio server), then a warm blocking boot (the HTTP server's
  *  restart), through the machine-local index cache both entry points use
  *  (src/storage/local-cache.ts) — its own temp cache home, never the developer's real one. */
@@ -258,6 +292,8 @@ import { evaluateQuery } from ${fileUrl('src/vault/query.ts')};
 
 const heap = () => { global.gc(); global.gc(); return process.memoryUsage().heapUsed; };
 const root = process.argv[1];
+// 'in-thread' measures every boot below with the workers off; otherwise the default.
+const indexWorkers = process.argv[2] === 'in-thread' ? false : undefined;
 const cacheHome = await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-scale-cache-'));
 const vaultRealPath = await fs.realpath(root);
 const resolved = await resolveLocalCacheDir(vaultRealPath, {
@@ -278,12 +314,14 @@ let savedInfo = null;
 const before1 = heap();
 const t0 = performance.now();
 const cold = await createLocalRuntime({
-  vaultPath: root, ripgrepPath: null, reconcileMs: 0, deferIndex: true,
+  vaultPath: root, ripgrepPath: null, reconcileMs: 0, deferIndex: true, indexWorkers,
   indexCache: createIndexCacheHandle(resolved.dir, resolved.key, 'scale-test'),
   onIndexCacheSaved: (info) => { savedInfo = info; },
 });
 await cold.indexReady;
 const coldMs = performance.now() - t0;
+const coldRssKB = process.resourceUsage().maxRSS;
+const coldWorkers = cold.indexWorkerStats() ?? null;
 const coldHeap = heap() - before1;
 const coldTotals = QUERIES.map((q) => evaluateQuery(cold.index.all(), cold.graph, q).total);
 await cold.close();
@@ -294,7 +332,7 @@ const cacheFileBytes = (await fs.stat(path.join(resolved.dir, cacheFileName))).s
 const before2 = heap();
 const t1 = performance.now();
 const warm = await createLocalRuntime({
-  vaultPath: root, ripgrepPath: null, reconcileMs: 0, deferIndex: true,
+  vaultPath: root, ripgrepPath: null, reconcileMs: 0, deferIndex: true, indexWorkers,
   indexCache: createIndexCacheHandle(resolved.dir, resolved.key, 'scale-test'),
 });
 await warm.indexReady;
@@ -308,7 +346,7 @@ await warm.close();
 // server would start listening).
 const t2 = performance.now();
 const blocking = await createLocalRuntime({
-  vaultPath: root, ripgrepPath: null, reconcileMs: 0,
+  vaultPath: root, ripgrepPath: null, reconcileMs: 0, indexWorkers,
   indexCache: createIndexCacheHandle(resolved.dir, resolved.key, 'scale-test'),
 });
 const blockingWarmMs = performance.now() - t2;
@@ -319,7 +357,7 @@ await blocking.close();
 await fs.rm(cacheHome, { recursive: true, force: true }).catch(() => {});
 
 console.log(JSON.stringify({
-  coldMs, warmMs, coldHeap, warmHeap, cacheFileBytes,
+  coldMs, warmMs, coldHeap, warmHeap, cacheFileBytes, coldRssKB, coldWorkers,
   saveDurationMs: savedInfo ? savedInfo.durationMs : null,
   coldTotals, warmTotals, warmCacheStats, blockingWarmMs, blockingTotals, blockingCacheStats,
 }));
@@ -372,8 +410,46 @@ describe(`a vault of ${NOTES} notes`, () => {
       graphStats: { rebuilds: number; updates: number };
       passDuringWatch: boolean;
       pass: { refreshed: number; removed: number; added: number; durationMs: number };
+      buildRssKB: number;
+      workers: { used: number; fellBack: boolean } | null;
     };
     const perNote = (n: number): number => Math.round(n / m.notes);
+    // The same build with the workers off, in a child of its own (a heap measured beside the
+    // pooled runtime would count both).
+    const t = JSON.parse(
+      (
+        await promisify(execFile)(
+          process.execPath,
+          ['--expose-gc', '--input-type=module', '-e', MEASURE_IN_THREAD, root],
+          { maxBuffer: 1 << 20 },
+        )
+      ).stdout
+        .trim()
+        .split('\n')
+        .at(-1) ?? '{}',
+    ) as {
+      notes: number;
+      buildMs: number;
+      buildRssKB: number;
+      indexBytes: number;
+      indexHeap: number;
+      withGraphHeap: number;
+      workers: { used: number; fellBack: boolean } | null;
+    };
+    console.log(
+      `[scale] build on ${m.workers ? `${m.workers.used} worker threads${m.workers.fellBack ? ' (fell back)' : ''}` : 'the main thread (no pool)'}: ` +
+        `${Math.round(m.buildMs)} ms, peak RSS ${Math.round(m.buildRssKB / 1024)} MiB · ` +
+        `in-thread: ${Math.round(t.buildMs)} ms, peak RSS ${Math.round(t.buildRssKB / 1024)} MiB, ` +
+        `${perNote(t.indexHeap)} B/note heap, ${perNote(t.withGraphHeap)} B/note with the graph`,
+    );
+    // A vault this size starts the default pool whenever the machine has a core to spare.
+    const expectedWorkers = defaultPoolSize();
+    expect(m.workers).toEqual(
+      expectedWorkers >= 1 ? { used: expectedWorkers, fellBack: false } : null,
+    );
+    expect(t.workers).toBeNull();
+    expect(t.notes).toBe(m.notes);
+    expect(t.indexBytes).toBe(m.indexBytes);
     console.log(
       `[scale] build ${Math.round(m.buildMs)} ms · index ${perNote(m.indexBytes)} B/note serialized, ` +
         `${perNote(m.indexHeap)} B/note heap, ${perNote(m.withGraphHeap)} B/note with the graph · ` +
@@ -451,64 +527,77 @@ describe(`a vault of ${NOTES} notes`, () => {
     // resolutions and sources instead of a record per link, ADR 0010's amendment).
     // With the copy in FrontmatterIndex.fromNote disabled the same seed measured 11.4 KB and
     // 13.9 KB, so the retention bug fails all three heap assertions.
-    expect(perNote(m.indexBytes)).toBeLessThan(2_800);
-    expect(perNote(m.indexHeap)).toBeLessThan(4_800);
-    expect(perNote(m.withGraphHeap)).toBeLessThan(5_950);
-    expect(perNote(m.withGraphHeap - m.indexHeap)).toBeLessThan(1_820);
-    expect(m.indexHeap / m.indexBytes).toBeLessThan(2.5);
+    // The same bounds hold for the in-thread build (t) and the pooled one (m). The pooled index
+    // measured 3,741 B/note of heap and 5,190 with the graph in three runs, against 3,306 and
+    // 4,755 in this thread: an entry built from a structured clone keeps about 7% more than the
+    // in-thread copy (`detached`), measured on the entries alone as well.
+    for (const run of [t, m]) {
+      expect(perNote(run.indexBytes)).toBeLessThan(2_800);
+      expect(perNote(run.indexHeap)).toBeLessThan(4_800);
+      expect(perNote(run.withGraphHeap)).toBeLessThan(5_950);
+      expect(perNote(run.withGraphHeap - run.indexHeap)).toBeLessThan(1_820);
+      expect(run.indexHeap / run.indexBytes).toBeLessThan(2.5);
+    }
     expect(m.pass).toMatchObject({ refreshed: 0, removed: 0, added: 0 });
     expect(m.pass.durationMs).toBeLessThan(30_000);
   });
 
-  it('a warm (cached) deferred boot is fast and small next to a cold one, with identical query results', async () => {
-    const { stdout } = await promisify(execFile)(
-      process.execPath,
-      ['--expose-gc', '--input-type=module', '-e', MEASURE_CACHE, root],
-      { maxBuffer: 1 << 20 },
-    );
-    const m = JSON.parse(stdout.trim().split('\n').at(-1) ?? '{}') as {
-      coldMs: number;
-      warmMs: number;
-      coldHeap: number;
-      warmHeap: number;
-      cacheFileBytes: number;
-      saveDurationMs: number | null;
-      coldTotals: number[];
-      warmTotals: number[];
-      warmCacheStats: { used: boolean; entriesFromCache: number; entriesRead: number };
-      blockingWarmMs: number;
-      blockingTotals: number[];
-      blockingCacheStats: { used: boolean; entriesFromCache: number; entriesRead: number };
-    };
-    console.log(
-      `[scale] index cache: cold ${Math.round(m.coldMs)} ms (incl. a ${Math.round(m.saveDurationMs ?? -1)} ms save) → ` +
-        `warm ${Math.round(m.warmMs)} ms (${(m.coldMs / m.warmMs).toFixed(1)}x) · ` +
-        `heap cold ${Math.round(m.coldHeap / 1024)} KiB, warm ${Math.round(m.warmHeap / 1024)} KiB · ` +
-        `cache file ${Math.round(m.cacheFileBytes / 1024)} KiB · ` +
-        `warm blocking boot (the HTTP server's restart) ${Math.round(m.blockingWarmMs)} ms`,
-    );
-    expect(m.warmCacheStats).toEqual({
-      used: true,
-      entriesFromCache: NOTES + 1,
-      entriesRead: 0,
-      skipped: 0,
-    });
-    expect(m.warmTotals).toEqual(m.coldTotals);
-    expect(m.warmMs).toBeLessThan(WARM_BOOT_MAX_MS);
-    expect(m.warmMs).toBeLessThan(m.coldMs / WARM_VS_COLD_DIVISOR);
-    expect(m.warmHeap).toBeLessThan(m.coldHeap * (1 + WARM_HEAP_OVER_COLD_TOLERANCE));
-    // The HTTP server's blocking boot takes the same cache: every note from it, the same answers,
-    // and the same bounds as the warm deferred boot.
-    expect(m.blockingCacheStats).toEqual({
-      used: true,
-      entriesFromCache: NOTES + 1,
-      entriesRead: 0,
-      skipped: 0,
-    });
-    expect(m.blockingTotals).toEqual(m.coldTotals);
-    expect(m.blockingWarmMs).toBeLessThan(WARM_BOOT_MAX_MS);
-    expect(m.blockingWarmMs).toBeLessThan(m.coldMs / WARM_VS_COLD_DIVISOR);
-  });
+  it.each(['pooled', 'in-thread'])(
+    'a warm (cached) deferred boot is fast and small next to a cold one, with identical query results (%s)',
+    async (mode) => {
+      const { stdout } = await promisify(execFile)(
+        process.execPath,
+        ['--expose-gc', '--input-type=module', '-e', MEASURE_CACHE, root, mode],
+        { maxBuffer: 1 << 20 },
+      );
+      const m = JSON.parse(stdout.trim().split('\n').at(-1) ?? '{}') as {
+        coldMs: number;
+        warmMs: number;
+        coldHeap: number;
+        warmHeap: number;
+        cacheFileBytes: number;
+        saveDurationMs: number | null;
+        coldTotals: number[];
+        warmTotals: number[];
+        warmCacheStats: { used: boolean; entriesFromCache: number; entriesRead: number };
+        blockingWarmMs: number;
+        blockingTotals: number[];
+        blockingCacheStats: { used: boolean; entriesFromCache: number; entriesRead: number };
+        coldRssKB: number;
+        coldWorkers: { used: number; fellBack: boolean } | null;
+      };
+      console.log(
+        `[scale] index cache (${mode}, workers ${JSON.stringify(m.coldWorkers)}, cold peak RSS ${Math.round(m.coldRssKB / 1024)} MiB): cold ${Math.round(m.coldMs)} ms (incl. a ${Math.round(m.saveDurationMs ?? -1)} ms save) → ` +
+          `warm ${Math.round(m.warmMs)} ms (${(m.coldMs / m.warmMs).toFixed(1)}x) · ` +
+          `heap cold ${Math.round(m.coldHeap / 1024)} KiB, warm ${Math.round(m.warmHeap / 1024)} KiB · ` +
+          `cache file ${Math.round(m.cacheFileBytes / 1024)} KiB · ` +
+          `warm blocking boot (the HTTP server's restart) ${Math.round(m.blockingWarmMs)} ms`,
+      );
+      expect(m.warmCacheStats).toEqual({
+        used: true,
+        entriesFromCache: NOTES + 1,
+        entriesRead: 0,
+        skipped: 0,
+      });
+      expect(m.coldWorkers === null).toBe(mode === 'in-thread' || defaultPoolSize() < 1);
+      expect(m.warmTotals).toEqual(m.coldTotals);
+      expect(m.warmMs).toBeLessThan(WARM_BOOT_MAX_MS);
+      const divisor = mode === 'in-thread' ? WARM_VS_COLD_DIVISOR : WARM_VS_POOLED_COLD_DIVISOR;
+      expect(m.warmMs).toBeLessThan(m.coldMs / divisor);
+      expect(m.warmHeap).toBeLessThan(m.coldHeap * (1 + WARM_HEAP_OVER_COLD_TOLERANCE));
+      // The HTTP server's blocking boot takes the same cache: every note from it, the same answers,
+      // and the same bounds as the warm deferred boot.
+      expect(m.blockingCacheStats).toEqual({
+        used: true,
+        entriesFromCache: NOTES + 1,
+        entriesRead: 0,
+        skipped: 0,
+      });
+      expect(m.blockingTotals).toEqual(m.coldTotals);
+      expect(m.blockingWarmMs).toBeLessThan(WARM_BOOT_MAX_MS);
+      expect(m.blockingWarmMs).toBeLessThan(m.coldMs / divisor);
+    },
+  );
 
   it('answers every list-shaped call within what the strictest client accepts', async () => {
     h = await startHarness(undefined, null, root);

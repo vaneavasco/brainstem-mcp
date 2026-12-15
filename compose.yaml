@@ -24,6 +24,8 @@ services:
       VAULT_TIMEZONE: ${VAULT_TIMEZONE:-UTC}
       VAULT_WATCH_POLL_MS: ${VAULT_WATCH_POLL_MS:-}
       VAULT_RECONCILE_MS: ${VAULT_RECONCILE_MS:-}
+      # Worker threads for a cold index fill: empty or auto is the default, 0 is off, N is N workers.
+      VAULT_INDEX_WORKERS: "${VAULT_INDEX_WORKERS:-}"
       VAULT_READ_ONLY: ${VAULT_READ_ONLY:-}
       DAILY_NOTES_FOLDER: ${DAILY_NOTES_FOLDER:-}
       DAILY_NOTES_FORMAT: ${DAILY_NOTES_FORMAT:-yyyy-MM-dd}

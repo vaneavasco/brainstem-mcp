@@ -137,7 +137,7 @@ async function copyVendoredRipgrep(): Promise<void> {
 
 /**
  * Reads the packed archive's entry names and throws, naming every missing one, unless it holds
- * the server, the manifest, the third-party licence texts, the ripgrep notice and one binary per asset.
+ * the server and its index worker, the manifest, the third-party licence texts, the ripgrep notice and one binary per asset.
  */
 export async function verifyPackedBundle(
   mcpbPath: string,
@@ -154,6 +154,7 @@ export async function verifyPackedBundle(
   });
   const required = [
     'dist/stdio-main.js',
+    'dist/index-worker.js',
     'manifest.json',
     'THIRD-PARTY-LICENSES.txt',
     'vendor/ripgrep/NOTICE.md',

@@ -1,6 +1,14 @@
 import { MAX_BATCH, MAX_INDEX_BYTES, WATCH_REFRESH_CONCURRENCY } from '../storage/limits.ts';
+import type { ReadSpec } from '../storage/local-fs.ts';
 import { isMarkdownPath, isReservedPath } from '../storage/path-policy.ts';
 import { type Note, type StorageAdapter, type Unsubscribe, VaultError } from '../storage/types.ts';
+import {
+  type ChunkResult,
+  type IndexPool,
+  type IndexWorkerPlan,
+  type IndexWorkerStats,
+  startIndexPool,
+} from './index-pool.ts';
 import {
   type BlockId,
   type Heading,
@@ -95,6 +103,12 @@ function matchesContains(value: unknown, needle: string): boolean {
   if (Array.isArray(value))
     return value.some((item) => typeof item === 'string' && item.toLowerCase().includes(n));
   return false;
+}
+
+/** The adapter's `readSpec()` (a `LocalFSAdapter`'s), or null for any adapter without one. */
+function readSpecOf(adapter: StorageAdapter): ReadSpec | null {
+  const reader = adapter as StorageAdapter & { readSpec?: () => ReadSpec | null };
+  return typeof reader.readSpec === 'function' ? reader.readSpec() : null;
 }
 
 /** Strings shorter than this are copied by V8 when sliced, never kept as a view of their parent. */
@@ -233,12 +247,10 @@ export class FrontmatterIndex {
   }
 
   // Bump INDEX_CACHE_SCHEMA (above) whenever this changes what it returns.
-  static fromNote(note: Note): IndexEntry {
-    // Everything stored here outlives the note it came from. In V8 a piece cut out of a larger
-    // string (a link target, a heading, a YAML value) keeps the whole string alive, so without
-    // `detached` the index silently held the text of the entire vault: 940 MB of heap for 264 MB
-    // of index, measured on a 37,000-note vault.
-    return detached({
+  /** The entry of a note, its strings still slices of the note's text: what `fromNote` copies,
+   *  and what an index worker sends (a structured clone is a copy already). */
+  static entryOf(note: Note): IndexEntry {
+    return {
       path: note.path,
       frontmatter: note.frontmatter,
       hasFrontmatter: note.hasFrontmatter,
@@ -246,7 +258,15 @@ export class FrontmatterIndex {
       modifiedAt: note.meta.modifiedAt,
       hash: note.hash,
       ...parseNote(note.content, note.frontmatter, note.body),
-    });
+    };
+  }
+
+  static fromNote(note: Note): IndexEntry {
+    // Everything stored here outlives the note it came from. In V8 a piece cut out of a larger
+    // string (a link target, a heading, a YAML value) keeps the whole string alive, so without
+    // `detached` the index silently held the text of the entire vault: 940 MB of heap for 264 MB
+    // of index, measured on a 37,000-note vault.
+    return detached(FrontmatterIndex.entryOf(note));
   }
 
   /** An index with nothing in it yet — the starting point for a background `fill()` (see
@@ -272,6 +292,12 @@ export class FrontmatterIndex {
    * counts a cache hit the same as a disk read — both are notes the fill no longer has to wait
    * for. The known blind spot (a file rewritten with the same size and mtime, in the same second
    * a coarse filesystem clock resolves to) is the same one `reconcile` already accepts.
+   *
+   * `workers` (optional; `src/vault/index-pool.ts`): with at least `minNotes` notes to read after
+   * the cache's hits, and an adapter whose `readSpec()` answers, the notes are read and parsed on
+   * `size` worker threads. The index is the same either way — same entries, in the same order,
+   * with the same version bumps, progress calls and unreadable paths — and any worker problem
+   * means the chunks not yet applied are read here instead (`workers.fellBack` in the result).
    */
   async fill(
     adapter: StorageAdapter,
@@ -279,7 +305,15 @@ export class FrontmatterIndex {
     /** Asked between batches: a fill that is no longer wanted (the runtime is closing) stops. */
     shouldStop: () => boolean = () => false,
     cached?: ReadonlyMap<string, IndexEntry>,
-  ): Promise<{ unreadable: number; stopped: boolean; fromCache: number; fromDisk: number }> {
+    workers?: IndexWorkerPlan,
+  ): Promise<{
+    unreadable: number;
+    stopped: boolean;
+    fromCache: number;
+    fromDisk: number;
+    /** Present when the fill tried a pool. */
+    workers?: IndexWorkerStats;
+  }> {
     const files = await adapter.list('', { depth: Number.POSITIVE_INFINITY, includeDirs: false });
     const mdFiles: { path: string; size: number; modifiedAt: string }[] = [];
     for (const file of files) {
@@ -310,27 +344,96 @@ export class FrontmatterIndex {
     done = fromCache;
     if (fromCache > 0) onProgress?.({ done, total });
 
-    let fromDisk = 0;
-    for (let i = 0; i < toRead.length; i += MAX_BATCH) {
-      if (shouldStop()) {
-        return { unreadable: this.unreadablePaths.size, stopped: true, fromCache, fromDisk };
+    const chunks: string[][] = [];
+    for (let i = 0; i < toRead.length; i += MAX_BATCH) chunks.push(toRead.slice(i, i + MAX_BATCH));
+
+    // Workers only with a plan, enough notes to read, and an adapter another thread can read
+    // exactly as this one does (`readSpec`).
+    let pool: IndexPool | null = null;
+    let workersTried = false;
+    let fellBack = false;
+    if (workers && workers.size >= 1 && toRead.length > 0 && toRead.length >= workers.minNotes) {
+      const spec = readSpecOf(adapter);
+      if (spec) {
+        workersTried = true;
+        pool = startIndexPool(workers, spec);
+        fellBack = pool === null;
       }
-      const chunk = toRead.slice(i, i + MAX_BATCH);
-      const { notes, failed } = await adapter.batchRead(chunk);
-      for (const note of notes) this.upsert(FrontmatterIndex.fromNote(note));
-      for (const { path, error } of failed) this.unreadablePaths.set(path, error);
-      fromDisk += chunk.length;
-      // A note that vanished or could not be read is not "done": the unreadable ones are kept apart, and the
-      // reconcile pass that follows the fill is what picks it up once it can be read.
-      done += notes.length;
-      onProgress?.({ done, total });
     }
-    return { unreadable: this.unreadablePaths.size, stopped: false, fromCache, fromDisk };
+
+    let fromDisk = 0;
+    const outcome = (stopped: boolean) => ({
+      unreadable: this.unreadablePaths.size,
+      stopped,
+      fromCache,
+      fromDisk,
+      ...(workersTried ? { workers: { used: pool?.size ?? 0, fellBack } } : {}),
+    });
+    // Chunk `id` is chunk `id` of `toRead`. What workers answer is kept here until every chunk
+    // before it has been applied, so entries reach the index in listing order whatever order the
+    // workers finish in.
+    const answers = new Map<number, ChunkResult | 'failed'>();
+    let wake: (() => void) | undefined;
+    let dispatched = 0;
+    try {
+      for (let next = 0; next < chunks.length; next += 1) {
+        if (shouldStop()) return outcome(true);
+        const chunk = chunks[next] as string[];
+        let answer: ChunkResult | 'failed' | undefined;
+        if (pool) {
+          // at most 2 × size chunks read ahead of the one applied next
+          while (!pool.failed && dispatched < chunks.length && dispatched <= next + 2 * pool.size) {
+            if (shouldStop()) return outcome(true);
+            const id = dispatched;
+            dispatched += 1;
+            void pool.run(id, chunks[id] as string[]).then((a) => {
+              answers.set(id, a);
+              wake?.();
+            });
+          }
+          if (next < dispatched) {
+            while (!answers.has(next)) {
+              await new Promise<void>((resolve) => {
+                wake = resolve;
+              });
+            }
+            answer = answers.get(next);
+            answers.delete(next);
+            if (shouldStop()) return outcome(true);
+          }
+        }
+        let read: number;
+        if (answer !== undefined && answer !== 'failed') {
+          // a structured clone owns its strings: no `detached` copy (see `fromNote`)
+          for (const entry of answer.entries) this.upsert(entry);
+          for (const { path, error } of answer.failed) this.unreadablePaths.set(path, error);
+          read = answer.entries.length;
+        } else {
+          if (pool) fellBack = true;
+          const { notes, failed } = await adapter.batchRead(chunk);
+          for (const note of notes) this.upsert(FrontmatterIndex.fromNote(note));
+          for (const { path, error } of failed) this.unreadablePaths.set(path, error);
+          read = notes.length;
+        }
+        fromDisk += chunk.length;
+        // A note that vanished or could not be read is not "done": the unreadable ones are kept apart, and the
+        // reconcile pass that follows the fill is what picks it up once it can be read.
+        done += read;
+        onProgress?.({ done, total });
+      }
+    } finally {
+      await pool?.close();
+    }
+    return outcome(false);
   }
 
-  static async build(adapter: StorageAdapter): Promise<FrontmatterIndex> {
+  /** `empty()` then `fill()`; `workers` as `fill` takes it. */
+  static async build(
+    adapter: StorageAdapter,
+    workers?: IndexWorkerPlan,
+  ): Promise<FrontmatterIndex> {
     const index = FrontmatterIndex.empty();
-    await index.fill(adapter);
+    await index.fill(adapter, undefined, undefined, undefined, workers);
     return index;
   }
 

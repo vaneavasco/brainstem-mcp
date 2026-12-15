@@ -29,6 +29,7 @@ import {
   type ReconcileResult,
 } from './frontmatter-index.ts';
 import { VaultGraph } from './graph.ts';
+import { type IndexWorkerStats, type IndexWorkersOption, workerPlanFor } from './index-pool.ts';
 
 /**
  * The machine-local index cache (`src/storage/local-cache.ts`, wired for both entry points by
@@ -130,6 +131,9 @@ export interface VaultRuntime {
   /** THIS boot's use of the machine-local index cache, in either boot; undefined when no
    *  `indexCache` option was given (the cache is off, or its folder could not be used). */
   indexCacheStats(): IndexCacheStats | undefined;
+  /** THIS boot's index workers (`src/vault/index-pool.ts`): undefined unless its fill tried a
+   *  pool (`brainstem_ping`'s `index.workers`). */
+  indexWorkerStats(): IndexWorkerStats | undefined;
   /** `reason: 'client-dead'` (the stdio entrypoint's abrupt-disconnect shutdown routes — a broken
    *  pipe, a destroyed stdout, stdin closing without an 'end') lets the index-cache save skip
    *  itself for a large index instead of spending the shutdown window on a write nobody is
@@ -230,6 +234,12 @@ export interface LocalRuntimeOptions {
   indexCacheBootSaveBudgetMs?: number;
   /** Overrides INDEX_CACHE_DEAD_CLIENT_SKIP_NOTES; tests shrink it. */
   indexCacheDeadClientSkipNotes?: number;
+  /** Worker threads for the fill's parsing (`src/vault/index-pool.ts`): `false` is off; `size`
+   *  defaults to `min(INDEX_POOL_MAX_WORKERS, availableParallelism() - 1)`, `minNotes` (the
+   *  fewest notes to read, after the cache's hits, for a pool to start) to INDEX_POOL_MIN_NOTES.
+   *  Never with `createAdapter`: a pool reads through its own plain adapter, which an injected
+   *  one may not behave like. */
+  indexWorkers?: IndexWorkersOption;
 }
 
 /** The `code` of a watcher error when it is a string, `'unknown'` otherwise: the only part of a
@@ -299,6 +309,7 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
   let lastSavedCacheVersion = 0;
   let cacheHourlyTimer: ReturnType<typeof setInterval> | null = null;
   let racyResaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let workerStats: IndexWorkerStats | undefined;
 
   const runIndexCacheSave = async (
     budgetMs?: number,
@@ -535,7 +546,9 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
       },
       () => closed,
       cachedEntries,
+      opts.createAdapter ? undefined : workerPlanFor(opts.indexWorkers),
     );
+    workerStats = filled.workers;
     cacheEntriesFromCache = filled.fromCache;
     cacheEntriesRead = filled.fromDisk;
     // close() ran mid-fill: the fill stopped between batches; stopping is not failing, and a
@@ -639,6 +652,9 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
         skipped: cacheSkipped,
         ...(cacheRejected !== undefined ? { rejected: cacheRejected } : {}),
       };
+    },
+    indexWorkerStats(): IndexWorkerStats | undefined {
+      return workerStats;
     },
     async close(closeOpts) {
       closed = true;

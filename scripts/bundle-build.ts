@@ -1,7 +1,8 @@
 /**
  * `npm run bundle:build` — bundles `src/stdio-main.ts` into `bundle/dist/stdio-main.js` with
  * esbuild: one JavaScript file carrying everything the stdio server needs (tools, vault, storage,
- * its dependencies) and nothing it doesn't. This is the Claude Desktop bundle's whole server: no
+ * its dependencies) and nothing it doesn't. Beside it, `bundle/dist/index-worker.js`: the index's
+ * worker thread (`src/vault/index-worker.ts`), which the server starts from its own folder. This is the Claude Desktop bundle's whole server: no
  * Express, no authorization server, no tunnel supervisor, no CLI — `tests/bundle/build.test.ts`
  * greps the output for each of those and fails on a hit, so a stray import can't reintroduce
  * them silently.
@@ -61,20 +62,30 @@ export function embeddedPackagesIn(sourceText: string): { name: string; version:
 export async function bundleBuild(): Promise<{
   version: string;
   outfile: string;
+  /** The index's worker thread (`src/vault/index-worker.ts`), beside `outfile`: the server
+   *  starts it from the folder its own file is in (`src/vault/index-pool.ts`). */
+  workerOutfile: string;
   /** Absolute folder of every npm package that contributes bytes to the output. */
   packageDirs: string[];
   /** Packages inlined inside those packages' own files, not already in `packageDirs`. */
   embeddedPackages: { name: string; version: string }[];
 }> {
   const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as PackageJson;
-  const outfile = path.join(repoRoot, 'bundle', 'dist', 'stdio-main.js');
+  const outdir = path.join(repoRoot, 'bundle', 'dist');
+  const outfile = path.join(outdir, 'stdio-main.js');
+  const workerOutfile = path.join(outdir, 'index-worker.js');
 
   const result = await build({
     // The metafile's keys are relative to this folder, which `packageDirs` are resolved against,
     // whatever the caller's working directory is.
     absWorkingDir: repoRoot,
-    entryPoints: [path.join(repoRoot, 'src', 'stdio-main.ts')],
-    outfile,
+    // Two programs, each one whole file: the server, and the index worker it starts beside it
+    // (a worker thread loads a file of its own). No code splitting: each carries what it uses.
+    entryPoints: {
+      'stdio-main': path.join(repoRoot, 'src', 'stdio-main.ts'),
+      'index-worker': path.join(repoRoot, 'src', 'vault', 'index-worker.ts'),
+    },
+    outdir,
     bundle: true,
     platform: 'node',
     target: 'node24',
@@ -97,7 +108,7 @@ export async function bundleBuild(): Promise<{
       // `const require` here makes every one of esbuild's internal `typeof require` checks true,
       // for the whole bundle, with no per-dependency special-casing.
       js:
-        `// brainstem-mcp v${pkg.version} — bundled stdio server (Claude Desktop extension / MCPB). Built from src/stdio-main.ts by scripts/bundle-build.ts; do not edit directly.\n` +
+        `// brainstem-mcp v${pkg.version} — bundled stdio server (Claude Desktop extension / MCPB). Built from src/stdio-main.ts and src/vault/index-worker.ts by scripts/bundle-build.ts; do not edit directly.\n` +
         "import { createRequire as __brainstemCreateRequire } from 'node:module';\n" +
         'const require = __brainstemCreateRequire(import.meta.url);',
     },
@@ -112,16 +123,20 @@ export async function bundleBuild(): Promise<{
     for (const w of result.warnings) console.warn(w.text);
   }
 
-  const output = Object.values(result.metafile.outputs).find((o) => o.entryPoint !== undefined);
+  // Every output that ships (both programs; not their source maps), so a package only the worker
+  // carries still has its licence in THIRD-PARTY-LICENSES.txt.
+  const outputs = Object.values(result.metafile.outputs).filter((o) => o.entryPoint !== undefined);
   const roots = new Set<string>();
   const embedded = new Map<string, { name: string; version: string }>();
-  for (const [key, input] of Object.entries(output?.inputs ?? {})) {
-    if (input.bytesInOutput <= 0) continue;
-    const root = packageRootOf(key);
-    if (root === null) continue;
-    roots.add(path.resolve(repoRoot, root));
-    for (const e of embeddedPackagesIn(readFileSync(path.join(repoRoot, key), 'utf8'))) {
-      embedded.set(`${e.name}@${e.version}`, e);
+  for (const output of outputs) {
+    for (const [key, input] of Object.entries(output.inputs)) {
+      if (input.bytesInOutput <= 0) continue;
+      const root = packageRootOf(key);
+      if (root === null) continue;
+      roots.add(path.resolve(repoRoot, root));
+      for (const e of embeddedPackagesIn(readFileSync(path.join(repoRoot, key), 'utf8'))) {
+        embedded.set(`${e.name}@${e.version}`, e);
+      }
     }
   }
   const packageDirs = [...roots].sort();
@@ -138,15 +153,16 @@ export async function bundleBuild(): Promise<{
     .filter(([id]) => !direct.has(id))
     .map(([, e]) => e)
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.version < b.version ? -1 : 1));
-  return { version: pkg.version, outfile, packageDirs, embeddedPackages };
+  return { version: pkg.version, outfile, workerOutfile, packageDirs, embeddedPackages };
 }
 
 const isMain = isMainModule(import.meta.url);
 
 if (isMain) {
   const started = Date.now();
-  const { version, outfile } = await bundleBuild();
+  const { version, outfile, workerOutfile } = await bundleBuild();
   console.log(
-    `bundled stdio-main.ts v${version} -> ${path.relative(repoRoot, outfile)} in ${Date.now() - started}ms`,
+    `bundled stdio-main.ts v${version} -> ${path.relative(repoRoot, outfile)} and ` +
+      `index-worker.ts -> ${path.relative(repoRoot, workerOutfile)} in ${Date.now() - started}ms`,
   );
 }

@@ -104,3 +104,10 @@ describe('the index cache under Docker', () => {
     expect(HTTP_SHUTDOWN_TIMEOUT_MS).toBeLessThanOrEqual(graceMs);
   });
 });
+
+describe('the index workers under Docker', () => {
+  it('VAULT_INDEX_WORKERS reaches the app; empty means the default', () => {
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: the literal Compose interpolation text
+    expect(appBlock()).toContain('VAULT_INDEX_WORKERS: "${VAULT_INDEX_WORKERS:-}"');
+  });
+});

@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { bundleBuild } from '../../scripts/bundle-build.ts';
 
@@ -20,11 +21,31 @@ import { bundleBuild } from '../../scripts/bundle-build.ts';
  * is in the shared schema, but stdio never reads, requires or otherwise touches its VALUE.
  */
 let bundleText: string;
+let workerText: string;
+let workerOutfile: string;
 
 beforeAll(async () => {
-  const { outfile } = await bundleBuild();
-  bundleText = readFileSync(outfile, 'utf8');
+  const built = await bundleBuild();
+  bundleText = readFileSync(built.outfile, 'utf8');
+  workerOutfile = built.workerOutfile;
+  workerText = readFileSync(workerOutfile, 'utf8');
 }, 60_000);
+
+/** Source files neither bundle output may carry. */
+const FORBIDDEN_SOURCE_FILES = [
+  'src/auth/as/',
+  'src/auth/rs/',
+  'src/auth/mount.ts',
+  'src/auth/context.ts',
+  'src/auth/store/',
+  'src/tunnel/',
+  'src/cli/brainstem.ts',
+  'src/cli/catalog.ts',
+  'src/cli/commands/',
+  'src/app.ts',
+  'src/server.ts',
+  'src/main.ts',
+];
 
 /** Standalone occurrences of `term` — a real identifier/import boundary, never a substring inside
  *  a longer word or identifier (`express` inside "regular expression", `authorization` inside the
@@ -80,21 +101,7 @@ describe('the bundled stdio server (bundle/dist/stdio-main.js)', () => {
   );
 
   it('never pulls in the authorization server, the tunnel supervisor, the CLI, or the HTTP app', () => {
-    const forbiddenSourceFiles = [
-      'src/auth/as/',
-      'src/auth/rs/',
-      'src/auth/mount.ts',
-      'src/auth/context.ts',
-      'src/auth/store/',
-      'src/tunnel/',
-      'src/cli/brainstem.ts',
-      'src/cli/catalog.ts',
-      'src/cli/commands/',
-      'src/app.ts',
-      'src/server.ts',
-      'src/main.ts',
-    ];
-    for (const forbidden of forbiddenSourceFiles) {
+    for (const forbidden of FORBIDDEN_SOURCE_FILES) {
       // esbuild (minify: false) leaves a `// <path>` comment before every bundled module — the
       // one place a pulled-in file is guaranteed to name itself, regardless of how deep inside
       // some other module's code it's referenced from.
@@ -107,5 +114,32 @@ describe('the bundled stdio server (bundle/dist/stdio-main.js)', () => {
     // not an empty or truncated build) and carries the version banner scripts/bundle-build.ts adds.
     expect(bundleText.length).toBeGreaterThan(100_000);
     expect(bundleText.startsWith('// brainstem-mcp v')).toBe(true);
+  });
+});
+
+/** The index's worker thread (`src/vault/index-worker.ts`), the bundle's second output: the
+ *  stdio server starts it from the file beside its own (`src/vault/index-pool.ts`). */
+describe('the bundled index worker (bundle/dist/index-worker.js)', () => {
+  it('is built beside the server, with the same banner', () => {
+    expect(path.basename(workerOutfile)).toBe('index-worker.js');
+    expect(path.dirname(workerOutfile)).toBe(
+      path.dirname(path.resolve('bundle/dist/stdio-main.js')),
+    );
+    expect(workerText.startsWith('// brainstem-mcp v')).toBe(true);
+    expect(workerText).toContain('const require = __brainstemCreateRequire(import.meta.url);');
+    expect(workerText).toContain('// src/vault/index-worker.ts');
+  });
+
+  it('passes the same forbidden-term checks as the server', () => {
+    expect(wholeWordOccurrences(workerText, 'cloudflared')).toHaveLength(0);
+    expect(wholeWordOccurrences(workerText, 'express')).toHaveLength(0);
+    expect(wholeWordOccurrences(workerText, 'OWNER_SECRET')).toHaveLength(0);
+    for (const hit of wholeWordOccurrences(workerText, 'authorization')) {
+      const start = hit.index ?? 0;
+      expect(workerText.slice(start - 1, start + hit[0].length + 1)).toBe('"authorization"');
+    }
+    for (const forbidden of FORBIDDEN_SOURCE_FILES) {
+      expect(workerText.includes(`// ${forbidden}`), forbidden).toBe(false);
+    }
   });
 });

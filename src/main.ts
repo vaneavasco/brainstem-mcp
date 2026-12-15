@@ -14,6 +14,7 @@ import { locateRipgrep, pathRipgrepWarning } from './storage/ripgrep-locate.ts';
 import { scanLeftoverJournals } from './storage/transaction.ts';
 import { waitForPublicUrl, watchPublicUrl } from './tunnel/public-url-file.ts';
 import { writeConnectionNote, writeInstanceFile } from './vault/connection-note.ts';
+import { indexWorkersFromEnv } from './vault/index-pool.ts';
 import {
   createInstructionsProvider,
   ripgrepAbsentInstructionsNote,
@@ -118,6 +119,12 @@ async function main(): Promise<void> {
     deps: realIndexCacheDeps(env),
   });
 
+  // Lenient, as the stdio server reads it: a value it cannot read is the default, and a warning.
+  const indexWorkers = indexWorkersFromEnv(env.VAULT_INDEX_WORKERS);
+  if (indexWorkers.warning) {
+    logger.warn({ setting: 'VAULT_INDEX_WORKERS' }, `setting ignored: ${indexWorkers.warning}`);
+  }
+
   const runtime = await createLocalRuntime({
     vaultPath: config.storage.vaultPath,
     ripgrepPath: ripgrep.location?.path ?? null,
@@ -126,6 +133,7 @@ async function main(): Promise<void> {
     stateDir,
     maxBinaryBytes: config.maxBinaryBytes,
     reconcileMs: config.reconcileMs,
+    indexWorkers: indexWorkers.option,
     indexCache: indexCacheWiring.indexCache,
     // Both saves something waits for are short here: the boot's (the server does not listen
     // yet) and close()'s, which follows the HTTP drain inside the hard exit below.
@@ -157,6 +165,7 @@ async function main(): Promise<void> {
       vaultPath: config.storage.vaultPath,
       indexed: runtime.index.size(),
       indexCache: indexCacheHealth(runtime.indexCacheStats()),
+      indexWorkers: runtime.indexWorkerStats(),
     },
     'vault runtime ready',
   );
