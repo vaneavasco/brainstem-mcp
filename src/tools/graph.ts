@@ -196,7 +196,7 @@ export function registerGraphTools(server: McpServer, tc: ToolContext): void {
         let unlinkedTotal = 0;
         if (want.has('unlinkedMentions')) {
           // Which notes "already link" is unaffected by the filter — only which results are shown.
-          const backlinkSources = new Set(graph.backlinks(p).map((b) => b.source));
+          const backlinkSources = new Set(graph.backlinkSources(p));
           const found = await findUnlinkedMentions(adapter, p, entry.frontmatter, backlinkSources, {
             pathPrefix,
           });
@@ -379,7 +379,7 @@ export function registerGraphTools(server: McpServer, tc: ToolContext): void {
           headings: buildHeadingTree(entry.headings),
           blockIds: blockIds.kept,
           linkCount: entry.links.length,
-          backlinkCount: graph.backlinks(p).length,
+          backlinkCount: graph.backlinkCount(p),
         });
       }),
   );

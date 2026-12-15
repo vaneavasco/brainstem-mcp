@@ -71,6 +71,12 @@ export class VaultGraph {
     return { rebuilds: this.rebuilds, updates: this.updates };
   }
 
+  /** Brings the tables up to date with the index now, and does nothing else: the next query
+   *  then pays neither a rebuild nor an update. */
+  warm(): void {
+    this.ensureFresh();
+  }
+
   resolve(target: string, fromPath: string, anchor?: Anchor): Resolution {
     this.ensureFresh();
     return this.links.resolve(target, fromPath, anchor);
@@ -85,6 +91,18 @@ export class VaultGraph {
   backlinks(path: string): Backlink[] {
     this.ensureFresh();
     return this.links.backlinks(path);
+  }
+
+  /** `backlinks(path).length`, without listing them. */
+  backlinkCount(path: string): number {
+    this.ensureFresh();
+    return this.links.backlinkCount(path);
+  }
+
+  /** The distinct notes linking to `path`, in the order `backlinks` lists them (code units). */
+  backlinkSources(path: string): string[] {
+    this.ensureFresh();
+    return this.links.backlinkSources(path);
   }
 
   embedsOf(path: string): Backlink[] {
@@ -116,8 +134,8 @@ export class VaultGraph {
     const result: string[] = [];
     for (const path of this.links.entryPaths()) {
       if (!isMarkdownPath(path)) continue;
-      const hasResolvedOut = (this.links.outgoing(path) ?? []).some(
-        (rl) => rl.resolution.status === 'resolved' && rl.resolution.path !== path,
+      const hasResolvedOut = (this.links.resolutionsOf(path) ?? []).some(
+        (r) => r.status === 'resolved' && r.path !== path,
       );
       const hasBacklinks = this.links.foreignBacklinkCount(path) > 0;
       if (hasResolvedOut || hasBacklinks) continue;
@@ -142,8 +160,11 @@ export class VaultGraph {
     this.ensureFresh();
     const result: { source: string; link: LinkRef }[] = [];
     for (const source of this.links.entryPaths()) {
-      for (const rl of this.links.outgoing(source) ?? []) {
-        if (rl.resolution.status === 'unresolved') result.push({ source, link: rl.link });
+      const resolutions = this.links.resolutionsOf(source) ?? [];
+      const links = this.links.linksOf(source) ?? [];
+      for (let i = 0; i < resolutions.length; i += 1) {
+        if (resolutions[i]?.status !== 'unresolved') continue;
+        result.push({ source, link: links[i] as LinkRef });
       }
     }
     return result;
@@ -153,10 +174,12 @@ export class VaultGraph {
     this.ensureFresh();
     const result: { source: string; link: LinkRef; candidates: string[] }[] = [];
     for (const source of this.links.entryPaths()) {
-      for (const rl of this.links.outgoing(source) ?? []) {
-        if (rl.resolution.status === 'ambiguous') {
-          result.push({ source, link: rl.link, candidates: rl.resolution.candidates });
-        }
+      const resolutions = this.links.resolutionsOf(source) ?? [];
+      const links = this.links.linksOf(source) ?? [];
+      for (let i = 0; i < resolutions.length; i += 1) {
+        const r = resolutions[i];
+        if (r?.status !== 'ambiguous') continue;
+        result.push({ source, link: links[i] as LinkRef, candidates: r.candidates });
       }
     }
     return result;

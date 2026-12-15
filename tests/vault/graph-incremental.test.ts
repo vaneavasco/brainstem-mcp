@@ -10,6 +10,7 @@ import { type MovePlan, planMove, replanInLock } from '../../src/tools/move.ts';
 import type { ToolContext } from '../../src/tools/register.ts';
 import { FrontmatterIndex, type IndexEntry } from '../../src/vault/frontmatter-index.ts';
 import { INTERN_FLOOR, MAX_INCREMENTAL_CHANGES, VaultGraph } from '../../src/vault/graph.ts';
+import { SOURCE_SET_THRESHOLD } from '../../src/vault/graph-incremental.ts';
 import { parseNote } from '../../src/vault/note-parse.ts';
 import type { VaultRuntime } from '../../src/vault/runtime.ts';
 
@@ -180,6 +181,16 @@ function compare(inc: VaultGraph, label: string): void {
     same(inc.outgoing(p), ref.outgoing(p), say(`outgoing ${p}`));
     same(inc.backlinks(p), ref.backlinks(p), say(`backlinks ${p}`));
     same(inc.embedsOf(p), ref.embedsOf(p), say(`embedsOf ${p}`));
+    // backlinkCount and backlinkSources agree with backlinks(), for both implementations
+    for (const [mode, g] of [
+      ['incremental', inc],
+      ['reference', ref],
+    ] as const) {
+      const listed = g.backlinks(p);
+      same(g.backlinkCount(p), listed.length, say(`${mode} backlinkCount ${p}`));
+      const sources = [...new Set(listed.map((b) => b.source))];
+      same(g.backlinkSources(p), sources, say(`${mode} backlinkSources ${p}`));
+    }
   }
   for (const from of ['alpha.md', 'a/beta.md']) {
     for (const t of PROBES) {
@@ -407,6 +418,119 @@ describe('incremental graph equals a full rebuild', () => {
     expect(g.stats().rebuilds).toBe(2);
     g.orphans();
     expect(g.stats().rebuilds).toBe(2);
+  });
+});
+
+describe('the compact link tables', () => {
+  type Held = { incremental: { backlinksBySource: Map<string, { sources: unknown }> } };
+
+  /** How the incremental tables hold one target's sources: one string, an array, or a Set. */
+  function heldAs(inc: VaultGraph, target: string): string {
+    const record = (inc as unknown as Held).incremental.backlinksBySource.get(target);
+    if (!record) return 'nothing';
+    if (typeof record.sources === 'string') return 'one string';
+    if (Array.isArray(record.sources)) return `an array of ${record.sources.length}`;
+    if (record.sources instanceof Set) return `a set of ${record.sources.size}`;
+    return 'something else';
+  }
+
+  const expectedHold = (sources: number): string =>
+    sources === 0
+      ? 'nothing'
+      : sources === 1
+        ? 'one string'
+        : sources <= SOURCE_SET_THRESHOLD
+          ? `an array of ${sources}`
+          : `a set of ${sources}`;
+
+  it('a target that crosses SOURCE_SET_THRESHOLD up and down equals the reference after every step', () => {
+    index.upsert(entry('t.md', '# Intro\ntext ^b1\n'));
+    const inc = new VaultGraph(index);
+    compare(inc, 'start');
+    const n = SOURCE_SET_THRESHOLD + 3;
+    // Added out of path order, so backlinks() has to sort them; some sources link more than once.
+    const sources = Array.from(
+      { length: n },
+      (_, i) => `s/${String((i * 7) % n).padStart(2, '0')}.md`,
+    );
+    const linking = new Set<string>();
+    const step = (label: string) => {
+      compare(inc, label);
+      expect(heldAs(inc, 't.md'), label).toBe(expectedHold(linking.size));
+    };
+    for (const [i, s] of sources.entries()) {
+      index.upsert(entry(s, i % 3 === 0 ? '[[t]] [[t#Intro]] ![[t]]' : 'see [[t]]'));
+      linking.add(s);
+      step(`add ${s}`);
+    }
+    // The target links to itself: a source like any other for backlinks(), not for hubs().
+    index.upsert(entry('t.md', '# Intro\ntext ^b1\n[[t#^b1]]'));
+    linking.add('t.md');
+    step('t.md links to itself');
+    // A source drops its link and gets it back while the target is held as a Set.
+    const [first] = sources as [string];
+    index.upsert(entry(first, 'no link any more'));
+    linking.delete(first);
+    step(`unlink ${first}`);
+    index.upsert(entry(first, '[[t]] [[t]]'));
+    linking.add(first);
+    step(`link ${first} again`);
+    // The target's headings change: its anchored backlinks resolve again.
+    index.upsert(entry('t.md', '# Other\n[[t#^b1]]'));
+    step('t.md headings changed');
+    for (const s of [...sources].reverse()) {
+      index.remove(s);
+      linking.delete(s);
+      step(`remove ${s}`);
+    }
+    index.upsert(entry('t.md', '# Other\n'));
+    linking.delete('t.md');
+    step('t.md no longer links to itself');
+    expect(inc.stats().rebuilds).toBe(1);
+  });
+
+  it("backlinks()[i].link is the index entry's own LinkRef object", () => {
+    index.upsert(entry('t.md', '# Intro\n'));
+    index.upsert(entry('a.md', '[[t]] text [[t#Intro]]'));
+    index.upsert(entry('b.md', '![[t]]'));
+    const inc = new VaultGraph(index);
+    const check = () => {
+      const a = index.get('a.md') as IndexEntry;
+      const b = index.get('b.md') as IndexEntry;
+      const listed = inc.backlinks('t.md');
+      expect(listed.map((x) => x.source)).toEqual(['a.md', 'a.md', 'b.md']);
+      expect(listed[0]?.link).toBe(a.links[0]);
+      expect(listed[1]?.link).toBe(a.links[1]);
+      expect(listed[2]?.link).toBe(b.links[0]);
+      const out = inc.outgoing('a.md');
+      expect(out[0]?.link).toBe(a.links[0]);
+      expect(out[1]?.link).toBe(a.links[1]);
+    };
+    check();
+    index.upsert(entry('b.md', 'changed ![[t]]'));
+    index.upsert(entry('a.md', '[[t]] changed [[t#Intro]]'));
+    check();
+    expect(inc.stats()).toEqual({ rebuilds: 1, updates: 1 });
+  });
+
+  it('shared resolutions are frozen', () => {
+    index.upsert(entry('t.md', '# Intro\n'));
+    index.upsert(entry('a.md', '[[t]] [[missing]] [[t#Intro]]'));
+    index.upsert(entry('b.md', '[[t]] [[gone]] [[t#Intro]]'));
+    const inc = new VaultGraph(index);
+    const a = inc.outgoing('a.md').map((rl) => rl.resolution);
+    const b = inc.outgoing('b.md').map((rl) => rl.resolution);
+    expect(a[0]).toBe(b[0]); // resolved, no anchor: one object per target
+    expect(a[1]).toBe(b[1]); // unresolved: one object for every link
+    expect(a[2]).toEqual({ status: 'resolved', path: 't.md', anchorFound: true });
+    for (const shared of [a[0], a[1]]) {
+      expect(Object.isFrozen(shared)).toBe(true);
+      expect(() => {
+        (shared as { status: string }).status = 'ambiguous';
+      }).toThrow(TypeError);
+    }
+    expect(a[0]).toEqual({ status: 'resolved', path: 't.md' });
+    expect(a[1]).toEqual({ status: 'unresolved' });
   });
 });
 

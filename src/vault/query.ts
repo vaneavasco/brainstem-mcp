@@ -162,11 +162,11 @@ export function fieldValue(entry: IndexEntry, graph: VaultGraph, field: string):
     case 'tags':
       return entry.tags;
     case 'backlinks':
-      return graph.backlinks(entry.path).length;
+      return graph.backlinkCount(entry.path);
     case 'outgoing':
       return graph.outgoing(entry.path).filter((rl) => rl.resolution.status === 'resolved').length;
     case 'backlinkPaths':
-      return [...new Set(graph.backlinks(entry.path).map((b) => b.source))].sort();
+      return graph.backlinkSources(entry.path);
     case 'outgoingPaths':
       return resolvedOutgoingPaths(entry, graph);
     default:

@@ -13,6 +13,7 @@ import type { FrontmatterIndex, IndexEntry } from './frontmatter-index.ts';
 import { norm, stripMd } from './graph-lookup.ts';
 import { NameTables } from './graph-names.ts';
 import type { Anchor, Backlink, LinkTables, Resolution, ResolvedLink } from './graph-types.ts';
+import type { LinkRef } from './note-parse.ts';
 
 export class ReferenceLinks implements LinkTables {
   private readonly index: FrontmatterIndex;
@@ -76,8 +77,28 @@ export class ReferenceLinks implements LinkTables {
     return this.outgoingByPath.get(path);
   }
 
+  linksOf(path: string): readonly LinkRef[] | undefined {
+    return this.outgoingByPath.get(path)?.map((rl) => rl.link);
+  }
+
+  resolutionsOf(path: string): readonly Resolution[] | undefined {
+    return this.outgoingByPath.get(path)?.map((rl) => rl.resolution);
+  }
+
   backlinks(path: string): Backlink[] {
     return this.backlinksByTarget.get(path) ?? [];
+  }
+
+  backlinkCount(path: string): number {
+    return this.backlinksByTarget.get(path)?.length ?? 0;
+  }
+
+  backlinkSources(path: string): string[] {
+    const sources: string[] = [];
+    for (const b of this.backlinksByTarget.get(path) ?? []) {
+      if (sources.at(-1) !== b.source) sources.push(b.source);
+    }
+    return sources;
   }
 
   foreignBacklinkCount(path: string): number {

@@ -125,6 +125,17 @@ describe('backlinks, embeds and hubs', () => {
   it('ranks hubs by backlink count desc, then path asc', () => {
     expect(graph.hubs(1)).toEqual([{ path: 'b.md', backlinks: 4 }]);
   });
+
+  it('counts backlinks per link and lists their distinct sources in backlink order', () => {
+    index.upsert(entry('z.md', '[[b]] [[b#Sec]]'));
+    for (const g of [graph, new VaultGraph(index, { incremental: false })]) {
+      expect(g.backlinkCount('b.md')).toBe(6);
+      expect(g.backlinkSources('b.md')).toEqual(['a.md', 'z.md']);
+      expect(g.backlinkCount('lonely.md')).toBe(0);
+      expect(g.backlinkSources('lonely.md')).toEqual([]);
+      expect(g.backlinkCount('not-a-note.md')).toBe(0);
+    }
+  });
 });
 
 describe('tags', () => {
@@ -215,6 +226,20 @@ describe('freshness', () => {
     expect(graph.stats()).toEqual({ rebuilds: 1, updates: 1 });
 
     graph.orphans();
+    expect(graph.stats()).toEqual({ rebuilds: 1, updates: 1 });
+  });
+
+  it('warm() makes the next query do no rebuild', () => {
+    graph.warm();
+    expect(graph.stats()).toEqual({ rebuilds: 1, updates: 0 });
+    graph.backlinks('b.md');
+    graph.orphans();
+    expect(graph.stats()).toEqual({ rebuilds: 1, updates: 0 });
+
+    index.upsert(entry('d.md', '[[a]]'));
+    graph.warm();
+    expect(graph.stats()).toEqual({ rebuilds: 1, updates: 1 });
+    expect(graph.backlinkSources('a.md')).toEqual(['b.md', 'd.md']);
     expect(graph.stats()).toEqual({ rebuilds: 1, updates: 1 });
   });
 });

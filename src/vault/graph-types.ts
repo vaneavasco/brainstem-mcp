@@ -38,8 +38,17 @@ export interface LinkTables {
   resolve(target: string, fromPath: string, anchor?: Anchor): Resolution;
   /** The note's resolved links, in link order; undefined for a path that is not a note. */
   outgoing(path: string): ResolvedLink[] | undefined;
+  /** The links of the entry the tables resolved for this note, in link order (the index entry's
+   *  own `LinkRef` objects); undefined for a path that is not a note. */
+  linksOf(path: string): readonly LinkRef[] | undefined;
+  /** What each of `linksOf(path)` resolved to, index-aligned with it. */
+  resolutionsOf(path: string): readonly Resolution[] | undefined;
   /** Ordered by source path (code units), then link position. */
   backlinks(path: string): Backlink[];
+  /** `backlinks(path).length`. */
+  backlinkCount(path: string): number;
+  /** The distinct sources of `backlinks(path)`, in its order (code units). */
+  backlinkSources(path: string): string[];
   /** Backlinks from *other* notes only (a self-link connects a note to nothing). */
   foreignBacklinkCount(path: string): number;
   /** Every note path in code-unit order (what `index.all()` yields). */
