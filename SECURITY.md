@@ -54,6 +54,13 @@ a security issue means a new brainstem-mcp release: the bundled copy does not
 update itself. The binaries statically include PCRE2; the server never enables it
 (it does not pass `-P`).
 
+A source checkout gets the same binary at run time: when `./brainstem stdio`
+finds no ripgrep, it downloads this machine's pinned archive into
+`vendor/ripgrep/` through the same code (`vendorRipgrep`), so the same SHA-256
+check runs before anything is unpacked; a download that finishes after its 10 s
+deadline is refused before that check and writes nothing. `BRAINSTEM_NO_RIPGREP_FETCH=1`
+switches it off.
+
 ## The index cache
 
 Both servers keep a cache of the frontmatter index outside the vault
