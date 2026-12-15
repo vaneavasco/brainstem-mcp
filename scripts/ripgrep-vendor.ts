@@ -17,7 +17,7 @@
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { gunzipSync, unzipSync } from 'fflate';
+import { gunzipSync } from 'node:zlib';
 import { isMainModule } from '../src/is-main.ts';
 
 export const RIPGREP_VERSION = '16.0.0';
@@ -141,11 +141,14 @@ function readTar(tar: Uint8Array): Map<string, Uint8Array> {
   return files;
 }
 
-function unpack(asset: RipgrepAsset, data: Uint8Array): Map<string, Uint8Array> {
+async function unpack(asset: RipgrepAsset, data: Uint8Array): Promise<Map<string, Uint8Array>> {
   const top = asset.archive.replace(/\.(zip|tar\.gz)$/, '');
   const wanted = new Set([asset.binary, ...RIPGREP_LICENSE_FILES].map((f) => `${top}/${f}`));
   const found = new Map<string, Uint8Array>();
   if (asset.archive.endsWith('.zip')) {
+    // Loaded only here: a .tar.gz needs nothing but node:zlib, and fflate stays out of a run
+    // that never meets a zip.
+    const { unzipSync } = await import('fflate');
     const entries = unzipSync(data, { filter: (f) => wanted.has(f.name) });
     for (const [name, bytes] of Object.entries(entries)) found.set(name, bytes);
   } else {
@@ -209,7 +212,7 @@ export async function vendorRipgrep(opts: VendorRipgrepOptions): Promise<Vendore
         `sha256 mismatch for ${asset.archive}: expected ${asset.sha256}, got ${actual}`,
       );
     }
-    const unpacked = unpack(asset, data);
+    const unpacked = await unpack(asset, data);
 
     await fs.mkdir(targetDir, { recursive: true });
     await writeAtomic(file, unpacked.get(asset.binary) as Uint8Array, 0o755);
