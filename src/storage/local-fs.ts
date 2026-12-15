@@ -26,6 +26,7 @@ import {
   BINARY_MIME_ALLOWLIST,
   clampMatchText,
   extensionAllowedFor,
+  LIST_STAT_CONCURRENCY,
   MAX_BINARY_BYTES,
   MAX_SEARCH_PATHS,
   MAX_SEARCH_PATTERN_CHARS,
@@ -689,17 +690,23 @@ export class LocalFSAdapter implements StorageAdapter {
   async batchRead(paths: string[]): Promise<BatchReadResult> {
     assertBatchSize(paths.length);
     const result: BatchReadResult = { notes: [], missing: [], failed: [] };
-    for (const raw of paths) {
-      try {
-        result.notes.push(await this.read(raw));
-      } catch (error) {
-        if (error instanceof VaultError && error.code === 'NOT_FOUND') {
-          result.missing.push(normalizeVaultPath(raw));
-        } else if (error instanceof VaultError) {
-          result.failed.push({ path: normalizedOrRaw(raw), error: error.message });
-        } else {
-          throw error;
-        }
+    // Every read of the batch (at most MAX_BATCH) is started together and all are awaited, so an
+    // error that is thrown leaves no read still running; the outcomes are then classified in
+    // input order, which is what the one-at-a-time loop produced.
+    const settled = await Promise.allSettled(paths.map((raw) => this.read(raw)));
+    for (const [i, outcome] of settled.entries()) {
+      if (outcome.status === 'fulfilled') {
+        result.notes.push(outcome.value);
+        continue;
+      }
+      const error: unknown = outcome.reason;
+      const raw = paths[i] as string;
+      if (error instanceof VaultError && error.code === 'NOT_FOUND') {
+        result.missing.push(normalizeVaultPath(raw));
+      } else if (error instanceof VaultError) {
+        result.failed.push({ path: normalizedOrRaw(raw), error: error.message });
+      } else {
+        throw error;
       }
     }
     return result;
@@ -952,6 +959,30 @@ export class LocalFSAdapter implements StorageAdapter {
         throw new VaultError('IO', `Could not read folder ${dir || '/'}.`);
       }
       dirents.sort((a, b) => a.name.localeCompare(b.name, 'en'));
+      // The files of this folder that will be listed, found by the filters alone; their stats are
+      // then taken LIST_STAT_CONCURRENCY at a time. Sub-folders are still walked one after another.
+      const wanted: Dirent[] = [];
+      for (const dirent of dirents) {
+        if (dirent.name.startsWith('.')) continue;
+        if (dir === '' && isReservedName(dirent.name)) continue;
+        if (dirent.isDirectory() || !dirent.isFile() || !includeFiles) continue;
+        const rel = dir === '' ? dirent.name : `${dir}/${dirent.name}`;
+        const relToBase = base === '' ? rel : rel.slice(base.length + 1);
+        if (matcher === null || matcher(relToBase)) wanted.push(dirent);
+      }
+      const stats: (Stats | null)[] = [];
+      for (let i = 0; i < wanted.length; i += LIST_STAT_CONCURRENCY) {
+        const group = wanted.slice(i, i + LIST_STAT_CONCURRENCY);
+        const settled = await Promise.allSettled(
+          group.map((d) => this.statOrNull(this.abs(dir === '' ? d.name : `${dir}/${d.name}`))),
+        );
+        // The earliest failure in listing order, once the whole group has settled.
+        for (const outcome of settled) if (outcome.status === 'rejected') throw outcome.reason;
+        for (const outcome of settled) {
+          stats.push((outcome as PromiseFulfilledResult<Stats | null>).value);
+        }
+      }
+      let next = 0;
       for (const dirent of dirents) {
         if (dirent.name.startsWith('.')) continue;
         if (dir === '' && isReservedName(dirent.name)) continue;
@@ -962,7 +993,7 @@ export class LocalFSAdapter implements StorageAdapter {
           if (includeDirs && matches) out.push({ path: rel, kind: 'dir' });
           if (level < depth) await walk(rel, level + 1);
         } else if (dirent.isFile() && includeFiles && matches) {
-          const stat = await this.statOrNull(this.abs(rel));
+          const stat = stats[next++];
           if (!stat) continue;
           out.push({
             path: rel,
