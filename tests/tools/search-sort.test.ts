@@ -230,7 +230,8 @@ describe.each(engines)('vault_search sort ($name)', ({ ripgrepPath }) => {
     // path: what the previous release returned — on the builtin engine the first three by path;
     // ripgrep's parallel walk cuts in the order it finds files (see the test above)
     const byPath = await search({ query: 'needle', sort: 'path', limit: 3 });
-    expect(byPath.files).toHaveLength(3);
+    // three lines, but not always three files with ripgrep: found first, notes/13.md gives all three
+    expect(byPath.total).toBe(3);
     if (ripgrepPath === null) {
       expect(byPath.files.map((f) => f.path)).toEqual([
         'notes/01.md',
@@ -353,6 +354,33 @@ describe.each(engines)('vault_search sort ($name)', ({ ripgrepPath }) => {
     expect(r.files.every((f) => f.path.startsWith('big/'))).toBe(true);
     expect(r).toMatchObject({ matchedFiles: 520, matchedLines: 523, truncated: true });
   }, 60_000);
+
+  it('a file that gains matching lines between the passes returns at most its counted lines', async () => {
+    await seed([
+      { path: 'a.md', content: lines('needle', 1), minutes: 1 },
+      { path: 'b.md', content: lines('needle', 2), minutes: 2 },
+    ]);
+    const adapter = h.runtime.adapter;
+    const real = adapter.searchCounts.bind(adapter);
+    adapter.searchCounts = async (...args: Parameters<typeof real>) => {
+      const counts = await real(...args);
+      // counted with one line; by the line pass it has four
+      await fs.writeFile(path.join(h.root, 'a.md'), lines('needle', 4));
+      return counts;
+    };
+    try {
+      const r = await search({ query: 'needle' });
+      expect(r.files.map((f) => [f.path, f.count, f.matches.map((m) => m.line)])).toEqual([
+        ['b.md', 2, [1, 2]],
+        ['a.md', 1, [1]],
+      ]);
+      expect(r).toMatchObject({ total: 3, matchedFiles: 2, matchedLines: 3, truncated: false });
+      expect(r.total).toBeLessThanOrEqual(r.matchedLines as number);
+      expect(r.hint).toBeUndefined();
+    } finally {
+      adapter.searchCounts = real;
+    }
+  });
 
   it('a file deleted between the passes is left out', async () => {
     await seed([

@@ -347,8 +347,8 @@ async function rankFiles(
 /**
  * Second pass of a ranked search: the lines of only as many top files as `max` lines can show,
  * at most MAX_SEARCH_LINES_PER_FILE of each (its first ones), in rank order and line order
- * within a file. A file that changed since it was counted may give fewer lines, or none; one
- * that gives none is left out.
+ * within a file. A file that changed since it was counted may give fewer lines, or none (one
+ * that gives none is left out); it never gives more than its count.
  */
 async function fetchRankedLines(
   adapter: StorageAdapter,
@@ -380,7 +380,9 @@ async function fetchRankedLines(
   }
   const matches: Match[] = [];
   for (const file of top) {
-    const room = Math.min(MAX_SEARCH_LINES_PER_FILE, max - matches.length);
+    // Never more than the file's own count, even if it gained lines since it was counted: so
+    // `total` never exceeds `matchedLines`, and `truncated` stays true to what was counted.
+    const room = Math.min(file.count, MAX_SEARCH_LINES_PER_FILE, max - matches.length);
     matches.push(...(linesOf.get(file.path) ?? []).slice(0, room));
     if (matches.length >= max) break;
   }
