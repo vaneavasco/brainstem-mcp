@@ -115,7 +115,7 @@ async function main(): Promise<void> {
     vaultPath: config.storage.vaultPath,
     serverVersion: SERVER_INFO.version,
     logger,
-    deps: realIndexCacheDeps(process.env),
+    deps: realIndexCacheDeps(env),
   });
 
   const runtime = await createLocalRuntime({
