@@ -41,7 +41,8 @@ function wrap(
 }
 
 beforeEach(async () => {
-  root = await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-conc-'));
+  // The adapter resolves its root with realpath; compare against the same spelling (macOS /var, Windows 8.3).
+  root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-conc-')));
   vault = await LocalFSAdapter.create(root, { ripgrepPath: null });
   inFlight = 0;
   maxInFlight = 0;

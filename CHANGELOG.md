@@ -9,9 +9,8 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 ### Changed
 
 - A batch read starts all its reads together and a folder listing takes its file stats 32 at a time
-  (they ran one after another): on a 40,000-note vault a cold index build went from about 20 s to
-  13.5 s, a warm start from 3.7 s to 1.5 s, and one idle reconcile pass from 2 to 5 s to 0.3 s.
-  Results and their order are unchanged.
+  (they ran one after another). On the 40,000-note scale run a cold index build takes 13.5 s, a
+  warm start 1.5 s and one idle reconcile pass 0.3 s. Results and their order are unchanged.
 
 ## [0.10.0] — 2026-12-11
 
