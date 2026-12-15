@@ -1,5 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import {
+  HTTP_SHUTDOWN_TIMEOUT_MS,
+  INDEX_CACHE_SHUTDOWN_SAVE_BUDGET_MS,
+} from '../src/storage/limits.ts';
 
 /**
  * compose.yaml whitelists the environment of the app container: a setting documented in
@@ -16,8 +20,6 @@ const NOT_FOR_THE_APP = new Set([
   'BRAINSTEM_TUNNEL_IMAGE',
   'BRAINSTEM_STATE_HOME', // stdio only — the HTTP server (this container) always keeps its
   // state inside the bind-mounted vault, never in a machine-local folder
-  'BRAINSTEM_INDEX_CACHE', // stdio only — the HTTP server never builds an index cache
-  'BRAINSTEM_CACHE_HOME', // stdio only — same reasoning as BRAINSTEM_STATE_HOME above
 ]);
 
 describe('compose.yaml passes every documented setting to the app', () => {
@@ -59,5 +61,42 @@ describe('the published port', () => {
     expect(example).toMatch(/^#\s*BIND_ADDRESS=/m);
     expect(example).toMatch(/0\.0\.0\.0/);
     expect(example).toMatch(/brackets/);
+  });
+});
+
+/** The app service's block of compose.yaml, LF line ends. */
+function appBlock(): string {
+  const compose = readFileSync('compose.yaml', 'utf8').replace(/\r\n/g, '\n');
+  return compose.slice(compose.indexOf('  app:'), compose.indexOf('  tunnel:'));
+}
+
+describe('the index cache under Docker', () => {
+  it('lives in the named volume brainstem-cache at /cache, never a bind mount', () => {
+    const compose = readFileSync('compose.yaml', 'utf8').replace(/\r\n/g, '\n');
+    const app = appBlock();
+    expect(app).toMatch(/^\s+BRAINSTEM_CACHE_HOME: \/cache$/m);
+    expect(app).toMatch(/^\s+BRAINSTEM_INDEX_CACHE: \$\{BRAINSTEM_INDEX_CACHE:-\}$/m);
+    expect(app).toMatch(/^\s+- "brainstem-cache:\/cache"$/m);
+    // declared at the top level, so compose makes (and `down` keeps) a named volume
+    expect(compose).toMatch(/^volumes:\n {2}brainstem-cache:/m);
+  });
+
+  it("mixes the host's vault path into the cache key: /vault is the same path for every vault", () => {
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: the literal Compose interpolation text
+    expect(appBlock()).toContain('BRAINSTEM_CACHE_VAULT_ID: "${VAULT_PATH}"');
+  });
+
+  it('the image makes /cache writable for any user id before USER node', () => {
+    const dockerfile = readFileSync('Dockerfile', 'utf8');
+    const chmod = dockerfile.search(/chmod 1777 \/cache/);
+    expect(chmod).toBeGreaterThan(-1);
+    expect(chmod).toBeLessThan(dockerfile.indexOf('USER node'));
+  });
+
+  it('the save on close fits inside the hard exit and inside Docker stop grace', () => {
+    const grace = appBlock().match(/^\s+stop_grace_period: (\d+)s$/m)?.[1];
+    const graceMs = grace === undefined ? 10_000 : Number(grace) * 1000; // Docker default: 10 s
+    expect(INDEX_CACHE_SHUTDOWN_SAVE_BUDGET_MS).toBeLessThan(HTTP_SHUTDOWN_TIMEOUT_MS);
+    expect(INDEX_CACHE_SHUTDOWN_SAVE_BUDGET_MS).toBeLessThan(graceMs);
   });
 });
