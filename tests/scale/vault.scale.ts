@@ -18,14 +18,18 @@ import { type Harness, startHarness } from '../tools/harness.ts';
  * a dozen frontmatter fields, 3,000 tags, six links each and one hub that every note links to.
  *
  * It asserts what this seed measures. Memory bounds sit about 1.4x above it (the graph's 1.25x).
- * A time bound is at least three times the slowest of three runs on one development machine
- * (2026-12-15), since a shared CI runner is two to three times slower; more where the runner is
- * known to differ further (it has fewer cores, so fewer index workers):
+ * A time bound is at least three times the slowest of six runs of this code on one development
+ * machine (2026-12-15). CI's Linux runner measured the scale run of 0.10.0 1.05x to 1.8x slower
+ * than this machine measured the same commit (the stat-heavy figures at the top of that range:
+ * build 23.8 s against 19.6–21.0, idle reconcile 1,043 ms against 925–996, vault_list 1,327 ms
+ * against 759–780, the first polling pass 457 ms against 252–272; regex literal 4.5 s against
+ * 4.2–4.3), so three times leaves room over that. The runner may also have fewer cores, so fewer
+ * index workers:
  *   index    ~2.0 KB serialized per note                          → under 2.8 KB
  *   memory   ~3.4 KB of heap per note, ~4.8 KB with the graph     → under 4.8 KB and 5.95 KB
  *   the graph alone ~1.45 KB per note                             → under 1.82 KB
  *   heap / serialized ~1.7                                        → under 2.5
- *   build    3.8–4.1 s on four worker threads, 11.4–11.7 s on one → under 30 s and 60 s
+ *   build    3.6–4.1 s on four worker threads, 10.7–12.2 s on one → under 30 s and 60 s
  *   idle reconcile pass 0.25–0.29 s, re-reads nothing             → under 2 s, 0 changes
  *   one vault walk 0.23–0.27 s                                    → under 1.5 s
  *   every list-shaped tool result fits the strictest client (CLIENT_SAFE_RESULT_CHARS), each call
@@ -42,19 +46,25 @@ const BODY_CHARS = 3_000;
 
 /** Warm-boot ceiling for the machine-local index cache (src/storage/local-cache.ts): a client
  *  that starts the stdio server per session must be ready in a few seconds even on this vault.
- *  Three runs on the development machine (2026-12-15): a warm deferred boot 1.31–1.50 s, a warm
- *  blocking boot (the HTTP server's restart) 0.98–1.30 s; a cold one 4.4–4.8 s on four worker
- *  threads and 11.7–13.1 s on one (each including a 0.36–0.39 s cache save). The ceiling is four
- *  times the slowest warm boot. */
+ *  Six runs on the development machine (2026-12-15): a warm deferred boot 1.28–1.50 s, a warm
+ *  blocking boot (the HTTP server's restart) to a ready index 0.92–1.30 s; a cold one 4.3–4.8 s
+ *  on four worker threads and 11.4–13.1 s on one (each including a 0.36–0.39 s cache save). The
+ *  ceiling is four times the slowest warm boot. */
 const WARM_BOOT_MAX_MS = 6_000;
 /** Warm must be meaningfully faster than cold, not merely "not slower": against a cold boot on one
- *  thread, which does all the work the cache saves, the warm boot measured 8.7x to 8.9x faster,
- *  so a third of cold leaves 2.9x of room (a little under the three times the time bounds keep;
- *  this bound was not loosened). */
-const WARM_VS_COLD_DIVISOR = 3;
+ *  thread, which does all the work the cache saves, the warm boot measured 8.4x to 9.0x faster
+ *  (seven runs), so the bound is a third of the smallest ratio: 2.8 (it was 3, which kept only
+ *  2.8x to 2.9x of room). */
+const WARM_VS_COLD_DIVISOR = 2.8;
+/** The HTTP server's start from the cache: the blocking boot until the link graph it builds right
+ *  after the index is ready is done, which is when main.ts can listen. 1,695–1,739 ms in three
+ *  runs (2026-12-15; 1,790 and 1,855 ms in one more run of this test alone), against 0.92–0.99 s
+ *  to a ready index in the same runs: the graph's build is about 0.75 s of it. The ceiling is
+ *  over three times the slowest. */
+const BLOCKING_LISTEN_MAX_MS = 6_000;
 /** Against a cold boot on worker threads, itself about three times faster, the warm deferred
- *  boot measured 3.2x to 3.3x faster and the warm blocking boot 4.1x to 4.4x: warm must be at
- *  least 5% faster than that, a third of the smallest measured ratio. */
+ *  boot measured 3.2x to 3.4x faster and the warm blocking boot 4.1x to 4.7x: warm must be at
+ *  least 5% faster than that, a third of the smallest measured ratio (3.19x). */
 const WARM_VS_POOLED_COLD_DIVISOR = 1.05;
 /** The warm boot loads entries from the cache instead of reading and parsing every note, so its
  *  heap should be no worse than the cold boot's; 10% covers run-to-run GC/measurement noise. */
@@ -64,20 +74,21 @@ const WARM_HEAP_OVER_COLD_TOLERANCE = 0.1;
  *  runs, once the fill shares strings as an in-thread entry does (13% above before). 5% leaves
  *  room without letting that come back. */
 const POOLED_HEAP_OVER_IN_THREAD = 1.05;
-/** The build on worker threads (3.8–4.1 s, three runs) and on the main thread alone (11.4–11.7 s).
- *  A CI runner is two to three times slower and has four cores, so three workers instead of four:
- *  about 12 s pooled is expected there. */
+/** The build on worker threads (3.6–4.1 s, six runs) and on the main thread alone (10.7–12.2 s).
+ *  CI's runner measured 0.10.0's build 1.13x to 1.21x slower than this machine; with fewer cores
+ *  it starts fewer workers (one on a two-core runner, where the build is about the in-thread one's,
+ *  about 15 s there). */
 const POOLED_BUILD_MAX_MS = 30_000;
 const IN_THREAD_BUILD_MAX_MS = 60_000;
-/** One idle reconcile pass, 245–292 ms, and the walk it starts with, 226–270 ms (three runs;
+/** One idle reconcile pass, 245–292 ms, and the walk it starts with, 225–270 ms (six runs;
  *  0.10.0's pass, with one stat at a time, took 925–996 ms on the same machine). */
 const RECONCILE_PASS_MAX_MS = 2_000;
 const WALK_MAX_MS = 1_500;
 /** Each list-shaped call: the slowest is vault_search's ranked default on the builtin engine
- *  (it counts every note first), 1,209–1,368 ms in three runs; the next, vault_list at depth 3,
- *  436–486 ms. */
+ *  (it counts every note first), 1,190–1,368 ms in six runs; the next, vault_list at depth 3,
+ *  426–486 ms. */
 const LIST_CALL_MAX_MS = 8_000;
-/** The first analytics call of a session: 346–387 ms in three runs (it lists the vault and reads
+/** The first analytics call of a session: 346–387 ms in six runs (it lists the vault and reads
  *  nothing). 0.10.0 read every note for it: 1,754–1,840 ms on the same machine, which this bound
  *  fails. */
 const ANALYTICS_FIRST_CALL_MAX_MS = 1_500;
@@ -374,21 +385,23 @@ const warmTotals = QUERIES.map((q) => evaluateQuery(warm.index.all(), warm.graph
 const warmCacheStats = warm.indexCacheStats();
 await warm.close();
 
-// The HTTP server's restart: the blocking boot, from the same cache, until it returns (when the
-// server would start listening). It warms the link graph, as both servers do: the warm is one
-// build scheduled after the boot returns, so it is not part of blockingWarmMs.
+// The HTTP server's restart: the blocking boot, from the same cache. blockingWarmMs runs until
+// createLocalRuntime returns, when the index is ready. The runtime then builds the link graph
+// once, synchronously, in a setImmediate it scheduled before returning; main.ts awaits I/O
+// (the token store) after the runtime returns and starts listening only later, so that build
+// comes first. blockingListenMs runs until it is done: one setImmediate queued now resolves
+// after the warm's, which was queued first.
 const t2 = performance.now();
 const blocking = await createLocalRuntime({
   vaultPath: root, ripgrepPath: null, reconcileMs: 0, indexWorkers,
   indexCache: createIndexCacheHandle(resolved.dir, resolved.key, 'scale-test'),
 });
 const blockingWarmMs = performance.now() - t2;
+await new Promise((r) => setImmediate(r));
+const blockingListenMs = performance.now() - t2;
+const rebuildsAfterBoot = blocking.graph.stats().rebuilds;
 const blockingTotals = QUERIES.map((q) => evaluateQuery(blocking.index.all(), blocking.graph, q).total);
 const blockingCacheStats = blocking.indexCacheStats();
-// Let the scheduled warm run; the first call below then waits for nothing.
-await new Promise((r) => setImmediate(r));
-await new Promise((r) => setImmediate(r));
-const rebuildsAfterBoot = blocking.graph.stats().rebuilds;
 const tg = performance.now();
 blocking.graph.backlinks('hub.md');
 const firstCallMs = performance.now() - tg;
@@ -400,7 +413,7 @@ await fs.rm(cacheHome, { recursive: true, force: true }).catch(() => {});
 console.log(JSON.stringify({
   coldMs, warmMs, coldHeap, warmHeap, cacheFileBytes, coldRssKB, coldWorkers,
   saveDurationMs: savedInfo ? savedInfo.durationMs : null,
-  coldTotals, warmTotals, warmCacheStats, blockingWarmMs, blockingTotals, blockingCacheStats,
+  coldTotals, warmTotals, warmCacheStats, blockingWarmMs, blockingListenMs, blockingTotals, blockingCacheStats,
   blockingGraph,
 }));
 `;
@@ -514,31 +527,34 @@ describe(`a vault of ${NOTES} notes`, () => {
     expect(m.resolveAfterWriteMs).toBeLessThan(50);
     expect(m.backlinksAfterAddMs).toBeLessThan(200);
     // One full rebuild (what vault_move pays when its scan finds a link the graph missed) plus
-    // the query after it: 795 to 856 ms in three runs on the development machine (2026-12-15).
-    // The CI runner measured this run's timings about 2.3x slower in 0.10.0 (idle reconcile
-    // 1,801 ms there against 782 ms here), so about 2 s is expected there. The bound is meant to
-    // catch a rebuild that stopped being linear, not noise.
+    // the query after it: 734 to 856 ms in six runs on the development machine (2026-12-15). CI's
+    // runner measured 0.10.0's rebuild at 851 ms against 766–979 ms here (and the whole run 1.05x
+    // to 1.8x slower), so about 1.5 s at most is expected there. The bound is meant to catch a
+    // rebuild that stopped being linear, not noise.
     expect(m.fullRebuildMs).toBeLessThan(4_000);
     // Every note links to hub.md, and every one is in the plan (zz-new-note.md, added after the
     // first plan chose the lock set, is refused, not planned).
     expect(m.planSources).toBe(NOTES);
     // The plans of a move, from the incremental graph plus one scan of the index for backlinks
-    // the graph did not list (the scan alone is 35 to 60 ms; ADR 0010). Three runs on the
+    // the graph did not list (the scan alone is 35 to 60 ms; ADR 0010). Six runs on the
     // development machine (2026-12-15), before the lock / under it after one write: hub.md
-    // (40,000 linking notes, four links each; its backlinks are listed twice per plan) 229 to
-    // 249 / 230 to 261 ms, an ordinary note 71 to 81 / 33 to 37 ms, a 200-note folder 84 to 93 /
-    // 42 to 48 ms. These bounds date from 0.10.0 (plans then: 195 to 226 / 223 to 237, 69 to 71 /
-    // 33 to 35, 72 to 75 / 41 to 42) and were not loosened, so five of them now keep less than
-    // three times the slowest run: hub.md before the lock 2.4x, an ordinary note 2.7x and 3.0x,
-    // a folder 2.5x and 2.9x. They catch a plan that started paying a rebuild again (about
-    // 0.8 s). A move of hub.md then rewrites 40,000 notes under the same lock, so the plan is not
-    // what it waits for.
-    expect(m.hubFirstMs).toBeLessThan(600);
+    // (40,000 linking notes, four links each; its backlinks are listed twice per plan) 210 to
+    // 255 / 227 to 261 ms, an ordinary note 71 to 81 / 32 to 37 ms, a 200-note folder 81 to 93 /
+    // 42 to 48 ms. Planning a move got slower in this release: the compact link tables (ADR 0010's
+    // amendment) list a note's backlinks afresh on every call instead of keeping them. 0.10.0's
+    // three runs on the same machine: 195 to 226 / 223 to 237, 69 to 71 / 33 to 35, 72 to 75 /
+    // 41 to 42 ms (and backlinks after an added note, above, 16 to 18 ms against 33 to 43 now).
+    // So five bounds moved up to three times the slowest run: hub.md before the lock 600 → 770
+    // (255 ms), an ordinary note 220 → 245 (81) and 110 → 115 (37), a folder 230 → 280 (93) and
+    // 140 → 145 (48). CI's runner measured 0.10.0's plans at 246 / 262, 84 / 40, 82 / 52 ms. The
+    // bounds catch a plan that started paying a rebuild again (about 0.8 s). A move of hub.md
+    // then rewrites 40,000 notes under the same lock, so the plan is not what it waits for.
+    expect(m.hubFirstMs).toBeLessThan(770);
     expect(m.planAfterWriteMs).toBeLessThan(800);
-    expect(m.noteFirstMs).toBeLessThan(220);
-    expect(m.notePlanMs).toBeLessThan(110);
-    expect(m.folderFirstMs).toBeLessThan(230);
-    expect(m.folderPlanMs).toBeLessThan(140);
+    expect(m.noteFirstMs).toBeLessThan(245);
+    expect(m.notePlanMs).toBeLessThan(115);
+    expect(m.folderFirstMs).toBeLessThan(280);
+    expect(m.folderPlanMs).toBeLessThan(145);
     // The folder's plan has sources (other notes link into it), so its scan had links to skip.
     expect(m.folderSources).toBeGreaterThan(0);
     // The scan stayed silent at 40,000 notes (it found nothing the graph had not listed) and no
@@ -616,6 +632,7 @@ describe(`a vault of ${NOTES} notes`, () => {
         warmTotals: number[];
         warmCacheStats: { used: boolean; entriesFromCache: number; entriesRead: number };
         blockingWarmMs: number;
+        blockingListenMs: number;
         blockingTotals: number[];
         blockingCacheStats: { used: boolean; entriesFromCache: number; entriesRead: number };
         coldRssKB: number;
@@ -631,7 +648,8 @@ describe(`a vault of ${NOTES} notes`, () => {
           `warm ${Math.round(m.warmMs)} ms (${(m.coldMs / m.warmMs).toFixed(1)}x) · ` +
           `heap cold ${Math.round(m.coldHeap / 1024)} KiB, warm ${Math.round(m.warmHeap / 1024)} KiB · ` +
           `cache file ${Math.round(m.cacheFileBytes / 1024)} KiB · ` +
-          `warm blocking boot (the HTTP server's restart) ${Math.round(m.blockingWarmMs)} ms, ` +
+          `warm blocking boot (the HTTP server's restart) ${Math.round(m.blockingWarmMs)} ms to the index, ` +
+          `${Math.round(m.blockingListenMs)} ms with the link graph built (when the HTTP server would listen), ` +
           `then the first backlinks('hub.md') after its graph warm ${m.blockingGraph.firstCallMs.toFixed(1)} ms`,
       );
       expect(m.warmCacheStats).toEqual({
@@ -661,6 +679,10 @@ describe(`a vault of ${NOTES} notes`, () => {
       // it makes one), so the first call that needs the graph adds no rebuild of its own.
       expect(m.blockingGraph.rebuildsAfterBoot).toBe(1);
       expect(m.blockingGraph.rebuildsAfterCall).toBe(1);
+      // The HTTP server listens only after that build (main.ts awaits I/O after the runtime
+      // returns, and the warm runs first): the boot until the graph is built is its start.
+      expect(m.blockingListenMs).toBeGreaterThan(m.blockingWarmMs);
+      expect(m.blockingListenMs).toBeLessThan(BLOCKING_LISTEN_MAX_MS);
     },
   );
 
