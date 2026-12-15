@@ -243,8 +243,9 @@ await runtime.close();
 console.log(JSON.stringify(out));
 `;
 
-/** Cold vs warm deferred boot, through the same machine-local index cache the stdio entrypoint
- *  uses (src/storage/local-cache.ts) — its own temp cache home, never the developer's real one. */
+/** Cold vs warm deferred boot (the stdio server), then a warm blocking boot (the HTTP server's
+ *  restart), through the machine-local index cache both entry points use
+ *  (src/storage/local-cache.ts) — its own temp cache home, never the developer's real one. */
 const MEASURE_CACHE = `
 import { performance } from 'node:perf_hooks';
 import { promises as fs } from 'node:fs';
@@ -302,12 +303,24 @@ const warmTotals = QUERIES.map((q) => evaluateQuery(warm.index.all(), warm.graph
 const warmCacheStats = warm.indexCacheStats();
 await warm.close();
 
+// The HTTP server's restart: the blocking boot, from the same cache, until it returns (when the
+// server would start listening).
+const t2 = performance.now();
+const blocking = await createLocalRuntime({
+  vaultPath: root, ripgrepPath: null, reconcileMs: 0,
+  indexCache: createIndexCacheHandle(resolved.dir, resolved.key, 'scale-test'),
+});
+const blockingWarmMs = performance.now() - t2;
+const blockingTotals = QUERIES.map((q) => evaluateQuery(blocking.index.all(), blocking.graph, q).total);
+const blockingCacheStats = blocking.indexCacheStats();
+await blocking.close();
+
 await fs.rm(cacheHome, { recursive: true, force: true }).catch(() => {});
 
 console.log(JSON.stringify({
   coldMs, warmMs, coldHeap, warmHeap, cacheFileBytes,
   saveDurationMs: savedInfo ? savedInfo.durationMs : null,
-  coldTotals, warmTotals, warmCacheStats,
+  coldTotals, warmTotals, warmCacheStats, blockingWarmMs, blockingTotals, blockingCacheStats,
 }));
 `;
 
@@ -459,12 +472,16 @@ describe(`a vault of ${NOTES} notes`, () => {
       coldTotals: number[];
       warmTotals: number[];
       warmCacheStats: { used: boolean; entriesFromCache: number; entriesRead: number };
+      blockingWarmMs: number;
+      blockingTotals: number[];
+      blockingCacheStats: { used: boolean; entriesFromCache: number; entriesRead: number };
     };
     console.log(
       `[scale] index cache: cold ${Math.round(m.coldMs)} ms (incl. a ${Math.round(m.saveDurationMs ?? -1)} ms save) → ` +
         `warm ${Math.round(m.warmMs)} ms (${(m.coldMs / m.warmMs).toFixed(1)}x) · ` +
         `heap cold ${Math.round(m.coldHeap / 1024)} KiB, warm ${Math.round(m.warmHeap / 1024)} KiB · ` +
-        `cache file ${Math.round(m.cacheFileBytes / 1024)} KiB`,
+        `cache file ${Math.round(m.cacheFileBytes / 1024)} KiB · ` +
+        `warm blocking boot (the HTTP server's restart) ${Math.round(m.blockingWarmMs)} ms`,
     );
     expect(m.warmCacheStats).toEqual({
       used: true,
@@ -476,6 +493,17 @@ describe(`a vault of ${NOTES} notes`, () => {
     expect(m.warmMs).toBeLessThan(WARM_BOOT_MAX_MS);
     expect(m.warmMs).toBeLessThan(m.coldMs / WARM_VS_COLD_DIVISOR);
     expect(m.warmHeap).toBeLessThan(m.coldHeap * (1 + WARM_HEAP_OVER_COLD_TOLERANCE));
+    // The HTTP server's blocking boot takes the same cache: every note from it, the same answers,
+    // and the same bounds as the warm deferred boot.
+    expect(m.blockingCacheStats).toEqual({
+      used: true,
+      entriesFromCache: NOTES + 1,
+      entriesRead: 0,
+      skipped: 0,
+    });
+    expect(m.blockingTotals).toEqual(m.coldTotals);
+    expect(m.blockingWarmMs).toBeLessThan(WARM_BOOT_MAX_MS);
+    expect(m.blockingWarmMs).toBeLessThan(m.coldMs / WARM_VS_COLD_DIVISOR);
   });
 
   it('answers every list-shaped call within what the strictest client accepts', async () => {
