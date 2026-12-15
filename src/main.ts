@@ -8,7 +8,7 @@ import { StoreCorruptError } from './auth/store/types.ts';
 import { ConfigError, loadConfig } from './config.ts';
 import { createLogger } from './logger.ts';
 import { startServer } from './server.ts';
-import { HTTP_SHUTDOWN_TIMEOUT_MS } from './storage/limits.ts';
+import { HTTP_INDEX_CACHE_SAVE_BUDGET_MS, HTTP_SHUTDOWN_TIMEOUT_MS } from './storage/limits.ts';
 import { realIndexCacheDeps, wireIndexCache } from './storage/local-cache-wiring.ts';
 import { locateRipgrep, pathRipgrepWarning } from './storage/ripgrep-locate.ts';
 import { scanLeftoverJournals } from './storage/transaction.ts';
@@ -127,6 +127,10 @@ async function main(): Promise<void> {
     maxBinaryBytes: config.maxBinaryBytes,
     reconcileMs: config.reconcileMs,
     indexCache: indexCacheWiring.indexCache,
+    // Both saves something waits for are short here: the boot's (the server does not listen
+    // yet) and close()'s, which follows the HTTP drain inside the hard exit below.
+    indexCacheBootSaveBudgetMs: HTTP_INDEX_CACHE_SAVE_BUDGET_MS,
+    indexCacheShutdownBudgetMs: HTTP_INDEX_CACHE_SAVE_BUDGET_MS,
     onIndexCacheSaved: indexCacheWiring.onIndexCacheSaved,
     onIndexCacheSaveError: indexCacheWiring.onIndexCacheSaveError,
     onIndexOverBudget: (state) =>
@@ -314,8 +318,9 @@ async function main(): Promise<void> {
     clearInterval(sweepTimer);
     if (heartbeatTimer) clearInterval(heartbeatTimer);
     stopWatch?.();
-    // runtime.close() saves the index cache within its own, shorter budget
-    // (INDEX_CACHE_SHUTDOWN_SAVE_BUDGET_MS); a save cut by this exit leaves the previous file.
+    // The drain (HTTP_DRAIN_MS) and then runtime.close()'s cache save
+    // (HTTP_INDEX_CACHE_SAVE_BUDGET_MS) fit inside this; a save that does not is dropped and the
+    // previous cache file stays.
     const timer = setTimeout(() => process.exit(1), HTTP_SHUTDOWN_TIMEOUT_MS);
     running
       .close()

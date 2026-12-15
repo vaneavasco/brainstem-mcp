@@ -5,6 +5,7 @@ import {
   DEFAULT_RECONCILE_MIN_GAP_MS,
   DEFAULT_RECONCILE_MS,
   DEFAULT_SETTLE_RETRY_MS,
+  HTTP_INDEX_CACHE_SAVE_BUDGET_MS,
   INDEX_CACHE_DEAD_CLIENT_SKIP_NOTES,
   INDEX_CACHE_HOURLY_SAVE_MS,
   INDEX_CACHE_RACY_RESAVE_MS,
@@ -219,8 +220,14 @@ export interface LocalRuntimeOptions {
    *  one follow-up save runs; tests shorten it. */
   indexCacheRacyResaveMs?: number;
   /** Overrides INDEX_CACHE_SHUTDOWN_SAVE_BUDGET_MS for the save `close()` attempts; tests
-   *  shorten it to exercise abandonment without a real 5 s wait. */
+   *  shorten it to exercise abandonment without a real 5 s wait. `close()` waits no longer than
+   *  this even for a save that never settles. */
   indexCacheShutdownBudgetMs?: number;
+  /** Budget of the save the blocking boot waits for before it returns (the HTTP server does not
+   *  listen meanwhile); defaults to HTTP_INDEX_CACHE_SAVE_BUDGET_MS. The boot goes on after it
+   *  even when the save has not settled; the timed save and the save on close write the cache
+   *  then. The deferred boot's own save runs in the background and keeps the default budget. */
+  indexCacheBootSaveBudgetMs?: number;
   /** Overrides INDEX_CACHE_DEAD_CLIENT_SKIP_NOTES; tests shrink it. */
   indexCacheDeadClientSkipNotes?: number;
 }
@@ -331,6 +338,19 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
       }
     }
     return result;
+  };
+
+  /** A save that something waits for (the blocking boot, close()): given `budgetMs`, and waited
+   *  for no longer than that, so a save that never settles (a stuck disk) cannot hold either up.
+   *  One that is still running afterwards is left to finish or fail on its own. */
+  const saveWithin = async (budgetMs: number): Promise<void> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const outOfTime = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, budgetMs);
+      timer.unref();
+    });
+    await Promise.race([runIndexCacheSave(budgetMs).then(() => {}), outOfTime]);
+    clearTimeout(timer);
   };
 
   // INVARIANT: one reconcile at a time, for every caller of `startPass` (the timer, watcher
@@ -540,7 +560,8 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
       const staleFraction = total > 0 ? filled.fromDisk / total : 0;
       const staleLimit = opts.indexCacheStaleFraction ?? INDEX_CACHE_STALE_FRACTION;
       if (!cacheUsed || staleFraction > staleLimit) {
-        await runIndexCacheSave();
+        if (deferIndex) await runIndexCacheSave();
+        else await saveWithin(opts.indexCacheBootSaveBudgetMs ?? HTTP_INDEX_CACHE_SAVE_BUDGET_MS);
       } else {
         // The cache was already accurate enough that rewriting it now would buy nothing —
         // but it still reflects the disk as of this boot, so later saves compare against it.
@@ -640,8 +661,7 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
           opts.indexCacheDeadClientSkipNotes ?? INDEX_CACHE_DEAD_CLIENT_SKIP_NOTES;
         const skip = deadClient && index.size() > skipThreshold;
         if (!skip) {
-          const budgetMs = opts.indexCacheShutdownBudgetMs ?? INDEX_CACHE_SHUTDOWN_SAVE_BUDGET_MS;
-          await runIndexCacheSave(budgetMs);
+          await saveWithin(opts.indexCacheShutdownBudgetMs ?? INDEX_CACHE_SHUTDOWN_SAVE_BUDGET_MS);
         }
       }
     },

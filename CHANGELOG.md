@@ -19,8 +19,10 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 
 - The HTTP server starts from the index cache the stdio server already used, instead of reading
   every note at each restart and each `./brainstem update`: on the 40,000-note scale run, about
-  1.1 s from the cache against 12.6 s without it. A stop saves the cache when the index changed;
-  a save cut short leaves the previous cache file. For both servers, the warning logged when the
+  1.1 s from the cache against 12.6 s without it. A stop saves the cache when the index changed,
+  within 2 s (after up to 7 s for open requests, inside the 10 s shutdown); the save a start waits
+  for before listening has the same 2 s. A save that does not fit is dropped and the previous
+  cache file stays. For both servers, the warning logged when the
   cache folder cannot be used is now decided at start (a write probe), names an error code instead
   of a path, and a save that fails is logged once instead of at every save.
 - A batch read starts all its reads together and a folder listing takes its file stats 32 at a time

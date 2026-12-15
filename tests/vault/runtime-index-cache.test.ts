@@ -7,6 +7,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { HTTP_INDEX_CACHE_SAVE_BUDGET_MS } from '../../src/storage/limits.ts';
 import { createIndexCacheHandle } from '../../src/storage/local-cache.ts';
 import { INDEX_CACHE_SCHEMA, type IndexEntry } from '../../src/vault/frontmatter-index.ts';
 import {
@@ -522,7 +523,8 @@ describe('createLocalRuntime({ deferIndex: false, indexCache }): the blocking bo
       indexCacheSaveIntervalMs: 0,
     });
     try {
-      expect(fake.saveCalls).toEqual([{ count: NOTES, budgetMs: undefined }]);
+      // the boot waits on it, so it keeps to the HTTP server's short budget
+      expect(fake.saveCalls).toEqual([{ count: NOTES, budgetMs: HTTP_INDEX_CACHE_SAVE_BUDGET_MS }]);
       expect(runtime.indexCacheStats()).toEqual({
         used: false,
         entriesFromCache: 0,
@@ -594,6 +596,36 @@ describe('createLocalRuntime({ deferIndex: false, indexCache }): the blocking bo
     } finally {
       await runtime.close();
     }
+  });
+
+  it('a save that never settles holds the boot only for its budget, and close() too', async () => {
+    const budgets: (number | undefined)[] = [];
+    const stuck: IndexCacheOption = {
+      async load() {
+        return { entries: null, skipped: 0 };
+      },
+      save(_entries, _count, opts) {
+        budgets.push(opts?.budgetMs);
+        return new Promise(() => {}); // a stuck cache volume
+      },
+    };
+    const started = performance.now();
+    const runtime = await createLocalRuntime({
+      vaultPath: root,
+      ripgrepPath: null,
+      reconcileMs: 0,
+      indexCache: stuck,
+      indexCacheSaveIntervalMs: 0,
+      indexCacheBootSaveBudgetMs: 50,
+      indexCacheShutdownBudgetMs: 50,
+    });
+    expect(performance.now() - started).toBeLessThan(1_500);
+    expect(runtime.indexState().ready).toBe(true);
+    expect(budgets).toEqual([50]); // the save was asked to keep to the same budget
+    const closing = performance.now();
+    await runtime.close(); // nothing saved yet: close() tries again, also bounded
+    expect(performance.now() - closing).toBeLessThan(1_500);
+    expect(budgets).toEqual([50, 50]);
   });
 
   it('ignores a cache file written under another schema number: fills from disk, reports "built"', async () => {

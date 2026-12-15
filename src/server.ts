@@ -3,6 +3,7 @@ import { type AppExtras, createApp } from './app.ts';
 import type { AuthDeps } from './auth/mount.ts';
 import type { Config } from './config.ts';
 import type { Logger } from './logger.ts';
+import { HTTP_DRAIN_MS } from './storage/limits.ts';
 import type { RuntimeResolver } from './vault/runtime.ts';
 
 export interface RunningServer {
@@ -25,7 +26,7 @@ export async function startServer(
     connectionsCheckingIntervalMs?: number;
   } = {},
 ): Promise<RunningServer> {
-  const drainMs = opts.drainMs ?? 7_000;
+  const drainMs = opts.drainMs ?? HTTP_DRAIN_MS;
   const { app, handler } = createApp(config, logger, resolveRuntime, auth, opts.extras);
   const httpServer = http.createServer(
     opts.connectionsCheckingIntervalMs === undefined

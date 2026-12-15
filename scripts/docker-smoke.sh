@@ -49,12 +49,20 @@ test -f "$VAULT/_brainstem/connection.md"
 test -f "$VAULT/_brainstem/instructions.md"
 
 echo "[9/9] restart: the index comes from the cache"
+# Prints /health's vault.indexCache, or nothing when /health does not answer (no silent exit).
 index_cache() {
-  curl -fsS "$BASE/health" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).vault.indexCache))'
+  curl -fsS "$BASE/health" 2>/dev/null \
+    | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).vault.indexCache)}catch{}})' \
+    || true
 }
+# A first start says built; a stack this script already restarted once says used. Both are fine
+# here (that a first start says built is pinned by tests/storage/local-cache-wiring.test.ts).
 STATE=$(index_cache)
-[ "$STATE" = "built" ] || { echo "expected indexCache built before the restart, got $STATE"; exit 1; }
-# The first save runs before /health answers; wait for its file rather than assume it.
+case "$STATE" in
+  built | used) ;;
+  *) echo "expected indexCache built or used before the restart, got '${STATE}'"; exit 1 ;;
+esac
+# The first save normally finishes before /health answers; wait for its file rather than assume it.
 for _ in $(seq 1 60); do
   docker compose exec -T app sh -c 'ls /cache/*/index-v*.ndjson' >/dev/null 2>&1 && break
   sleep 0.5
@@ -69,11 +77,13 @@ for _ in $(seq 1 30); do
   sleep 0.5
 done
 docker compose restart app >/dev/null
+HEALTHY=no
 for _ in $(seq 1 60); do
-  curl -fsS "$BASE/health" 2>/dev/null | grep -q '"status":"ok"' && break
+  if curl -fsS "$BASE/health" 2>/dev/null | grep -q '"status":"ok"'; then HEALTHY=yes; break; fi
   sleep 1
 done
+[ "$HEALTHY" = "yes" ] || { echo "the app did not answer /health within 60 s of the restart"; exit 1; }
 STATE=$(index_cache)
-[ "$STATE" = "used" ] || { echo "expected indexCache used after the restart, got $STATE"; exit 1; }
+[ "$STATE" = "used" ] || { echo "expected indexCache used after the restart, got '${STATE}'"; exit 1; }
 
 echo "docker smoke OK"

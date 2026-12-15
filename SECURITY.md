@@ -81,10 +81,13 @@ after `./brainstem down`, `docker volume rm <project>_brainstem-cache`
 restart; the server then reads every note at each start, and the volume can be
 removed as above.
 
-A stop saves the cache when the index changed, within a 5 s budget inside the
-server's 10 s shutdown and Docker's 10 s stop grace. A save is written to a
-temporary file and renamed over the cache only when complete, so a save cut
-short (a killed container, a full disk) leaves the previous cache file as it was.
+A stop saves the cache when the index changed. The HTTP server gives that save
+2 s, after up to 7 s spent letting open requests finish, all inside its own 10 s
+hard exit and Docker's 10 s stop grace; a save that does not finish in its 2 s is
+dropped. A save is written to a temporary file and renamed over the cache only
+when complete, so a dropped save, or one cut short (a killed container, a full
+disk), leaves the previous cache file as it was; the next start then reads more
+notes from disk.
 The warning logged when the cache cannot be used, and a failed save, name a
 file-system error code, never a path.
 

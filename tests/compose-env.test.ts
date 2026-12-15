@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
+  HTTP_DRAIN_MS,
+  HTTP_INDEX_CACHE_SAVE_BUDGET_MS,
   HTTP_SHUTDOWN_TIMEOUT_MS,
-  INDEX_CACHE_SHUTDOWN_SAVE_BUDGET_MS,
 } from '../src/storage/limits.ts';
 
 /**
@@ -93,10 +94,13 @@ describe('the index cache under Docker', () => {
     expect(chmod).toBeLessThan(dockerfile.indexOf('USER node'));
   });
 
-  it('the save on close fits inside the hard exit and inside Docker stop grace', () => {
+  it('the save on close fits: drain + save budget < hard exit <= Docker stop grace', () => {
+    // A stop runs, under one HTTP_SHUTDOWN_TIMEOUT_MS timer (src/main.ts): the HTTP drain (up to
+    // HTTP_DRAIN_MS for an open stream, src/server.ts), then runtime.close() and its save, bounded
+    // by HTTP_INDEX_CACHE_SAVE_BUDGET_MS. Docker kills the container at its stop grace.
     const grace = appBlock().match(/^\s+stop_grace_period: (\d+)s$/m)?.[1];
     const graceMs = grace === undefined ? 10_000 : Number(grace) * 1000; // Docker default: 10 s
-    expect(INDEX_CACHE_SHUTDOWN_SAVE_BUDGET_MS).toBeLessThan(HTTP_SHUTDOWN_TIMEOUT_MS);
-    expect(INDEX_CACHE_SHUTDOWN_SAVE_BUDGET_MS).toBeLessThan(graceMs);
+    expect(HTTP_DRAIN_MS + HTTP_INDEX_CACHE_SAVE_BUDGET_MS).toBeLessThan(HTTP_SHUTDOWN_TIMEOUT_MS);
+    expect(HTTP_SHUTDOWN_TIMEOUT_MS).toBeLessThanOrEqual(graceMs);
   });
 });

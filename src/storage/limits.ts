@@ -103,19 +103,32 @@ export const INDEX_CACHE_HOURLY_SAVE_MS = 60 * 60 * 1000;
 export const INDEX_CACHE_RACY_RESAVE_MS = 4_000;
 /** Time budget for the index-cache save attempted during shutdown (`VaultRuntime.close()`):
  *  shorter than the background default (`DEFAULT_SAVE_BUDGET_MS` in local-cache.ts, 30 s) because
- *  `src/stdio-main.ts` gives the whole shutdown sequence only SHUTDOWN_TIMEOUT_MS (10 s), and the
- *  HTTP server `HTTP_SHUTDOWN_TIMEOUT_MS` (10 s, below), inside Docker's own stop grace (10 s by
- *  default) — this leaves headroom for draining calls and closing the transport around it. A save
- *  cut short anyway leaves the previous cache file as it was: the new one replaces it by rename
- *  only (`tests/compose-env.test.ts` keeps these numbers in that order). Measured
+ *  `src/stdio-main.ts` gives the whole shutdown sequence only SHUTDOWN_TIMEOUT_MS (10 s) — this
+ *  leaves headroom for draining calls and closing the transport around it. (The HTTP server passes
+ *  its own, shorter `HTTP_INDEX_CACHE_SAVE_BUDGET_MS`, below.) A save that does not fit is
+ *  dropped and the previous cache file stays as it was: the new one replaces it by rename only.
+ *  Measured
  *  (`tests/scale/vault.scale.ts`): saving the 40,000-note scale vault's cache (~75 MiB, 40,001
  *  entries) took ~386 ms on the machine this was developed on; 5 s is generous margin for a
  *  slower disk, not a number this vault needs.
  */
 export const INDEX_CACHE_SHUTDOWN_SAVE_BUDGET_MS = 5_000;
-/** The HTTP server's hard exit once a stop began (`src/main.ts`): the server stops listening,
- *  then the runtime closes (with its index-cache save) inside this. */
+/** The HTTP server's hard exit once a stop began (`src/main.ts`): the server stops listening
+ *  (waiting up to `HTTP_DRAIN_MS` for open exchanges), then the runtime closes (with its
+ *  index-cache save, bounded by `HTTP_INDEX_CACHE_SAVE_BUDGET_MS`) inside this. Docker's stop
+ *  grace (10 s unless compose.yaml sets `stop_grace_period`) must not be shorter. */
 export const HTTP_SHUTDOWN_TIMEOUT_MS = 10_000;
+/** How long a stopping HTTP server lets in-flight exchanges (an open SSE stream) finish before it
+ *  aborts them (`src/server.ts`). */
+export const HTTP_DRAIN_MS = 7_000;
+/**
+ * The HTTP server's budget for the two index-cache saves something waits on: the one its
+ * blocking boot makes before listening, and the one on close, which comes after the drain. So
+ * `HTTP_DRAIN_MS` + this stays below `HTTP_SHUTDOWN_TIMEOUT_MS` (`tests/compose-env.test.ts`).
+ * A 40,000-note save measured about 0.4 s. A save that does not finish in time is dropped (and
+ * not waited for): the previous cache file stays, and a later save writes the new one.
+ */
+export const HTTP_INDEX_CACHE_SAVE_BUDGET_MS = 2_000;
 /**
  * A shutdown save is skipped outright (not even attempted) when the shutdown reason is a dead
  * client (the other end of the pipe is already gone — nobody is waiting on this session again
