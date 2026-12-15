@@ -171,7 +171,7 @@ describe.skipIf(process.platform === 'win32')(
         // `--vault` wins over any `.env` next to the launcher, so this never starts a server on
         // the developer's own vault (the command reads the install's `.env` for vault settings).
         const missing = path.join(dir, 'no-such-vault');
-        const { code, stderr } = await run(
+        const { code, stdout, stderr } = await run(
           resolveBash(),
           ['./brainstem', 'stdio', '--vault', missing],
           {
@@ -179,12 +179,16 @@ describe.skipIf(process.platform === 'win32')(
               ...process.env,
               PATH: dir,
               BRAINSTEM_SKIP_INSTALL: '1',
+              // No network from a test: the ripgrep fetch of a source checkout is off here.
+              BRAINSTEM_NO_RIPGREP_FETCH: '1',
               BRAINSTEM_STATE_HOME: testStateHome(),
               BRAINSTEM_CACHE_HOME: testCacheHome(),
             },
           },
         );
         expect(code).toBe(1);
+        // stdout carries the MCP protocol: nothing of the launcher or the fetch may land there.
+        expect(stdout).toBe('');
         expect(stderr).not.toContain('Docker is required');
         expect(stderr).toContain('no-such-vault');
       } finally {
