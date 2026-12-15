@@ -118,13 +118,16 @@ function readSpecOf(adapter: StorageAdapter): ReadSpec | null {
  * `tags` (one string in an in-thread entry): 359 B/note more heap at 40,000 notes, measured. The
  * values do not change; the entry is the fill's own, so it is changed in place.
  */
-function sharedAsInThread(entry: IndexEntry): IndexEntry {
+export function sharedAsInThread(entry: IndexEntry): IndexEntry {
   for (const link of entry.links) link.kind = link.kind === 'wiki' ? 'wiki' : 'md';
   const listed = entry.frontmatter.tags;
   if (Array.isArray(listed)) {
+    // One map per call (bounded by one entry, gone with it): linear, as the in-thread derivation is.
+    const own = new Map<string, string>();
+    for (const item of listed) if (typeof item === 'string' && !own.has(item)) own.set(item, item);
     for (let i = 0; i < entry.tags.length; i += 1) {
-      const at = listed.indexOf(entry.tags[i]);
-      if (at >= 0) entry.tags[i] = listed[at] as string;
+      const shared = own.get(entry.tags[i] as string);
+      if (shared !== undefined) entry.tags[i] = shared;
     }
   }
   return entry;

@@ -10,6 +10,7 @@ import {
   FrontmatterIndex,
   INDEX_CACHE_SCHEMA,
   type IndexEntry,
+  sharedAsInThread,
 } from '../../src/vault/frontmatter-index.ts';
 import type { IndexWorkerPlan } from '../../src/vault/index-pool.ts';
 import { proveWatching, skipWithoutFreeWatches } from '../helpers/watch-ready.ts';
@@ -1050,5 +1051,41 @@ describe('a folder swapped for a link into the reserved folder', () => {
     expect([...index.assets()].filter((p) => p.startsWith('notes/sub/'))).toEqual([]);
     expect(index.unreadableCount()).toBe(0);
     expect(result.removed).toBe(2);
+  });
+});
+
+describe('sharedAsInThread', () => {
+  it('shares a very large tag list in linear time and changes no value', () => {
+    const N = 120_000;
+    const listed = Array.from({ length: N }, (_, i) => `tag-${i}`);
+    const entry = {
+      path: 'notes/a.md',
+      frontmatter: { tags: listed },
+      hasFrontmatter: true,
+      size: 1,
+      modifiedAt: '2026-01-01T00:00:00.000Z',
+      hash: 'h',
+      links: [{ target: 'b', kind: 'wiki' }],
+      // distinct copies, in reverse order: each one has to be found in the listed tags
+      tags: listed.map((t) => `${t}x`.slice(0, -1)).reverse(),
+      headings: [],
+      blockIds: [],
+      wordCount: 0,
+    } as unknown as IndexEntry;
+    const before = structuredClone(entry);
+    const started = performance.now();
+    const out = sharedAsInThread(entry);
+    const elapsed = performance.now() - started;
+    expect(out).toEqual(before);
+    expect(elapsed).toBeLessThan(1000);
+  });
+
+  it('leaves an entry without a list of tags as it is', () => {
+    const entry = {
+      frontmatter: { tags: 'solo' },
+      links: [],
+      tags: ['solo'],
+    } as unknown as IndexEntry;
+    expect(sharedAsInThread(structuredClone(entry))).toEqual(entry);
   });
 });

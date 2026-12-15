@@ -122,7 +122,10 @@ async function main(): Promise<void> {
   // Lenient, as the stdio server reads it: a value it cannot read is the default, and a warning.
   const indexWorkers = indexWorkersFromEnv(env.VAULT_INDEX_WORKERS);
   if (indexWorkers.warning) {
-    logger.warn({ setting: 'VAULT_INDEX_WORKERS' }, `setting ignored: ${indexWorkers.warning}`);
+    logger.warn(
+      { setting: 'VAULT_INDEX_WORKERS' },
+      `setting ${indexWorkers.kind ?? 'ignored'}: ${indexWorkers.warning}`,
+    );
   }
 
   const runtime = await createLocalRuntime({

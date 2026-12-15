@@ -205,12 +205,16 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
   // Read here, not in loadVaultConfig: only the runtime of a local vault has workers to start.
   const indexWorkers = indexWorkersFromEnv(env.VAULT_INDEX_WORKERS);
   if (indexWorkers.warning) vaultConfig.warnings.push(indexWorkers.warning);
+  const loweredWarning = indexWorkers.kind === 'lowered' ? indexWorkers.warning : undefined;
 
   const logger: Logger = createLogger(vaultConfig.logLevel, stderr);
   // An install form is free text: a wrong optional value fell back to its default (config.ts),
   // and is said here and in brainstem_ping rather than stopping the server before its first byte.
   for (const warning of vaultConfig.warnings) {
-    logger.warn({ setting: warning.split(' ')[0] }, `install setting ignored: ${warning}`);
+    logger.warn(
+      { setting: warning.split(' ')[0] },
+      `install setting ${warning === loweredWarning ? 'lowered' : 'ignored'}: ${warning}`,
+    );
   }
 
   // Resolved once, real I/O, and reused everywhere below that needs to compare a machine-local

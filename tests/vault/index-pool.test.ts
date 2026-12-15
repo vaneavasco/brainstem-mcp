@@ -642,6 +642,8 @@ describe('VAULT_INDEX_WORKERS', () => {
     expect(read.warning).toMatch(/^VAULT_INDEX_WORKERS /);
     expect(read.warning).toContain('40');
     expect(read.warning).toContain('16');
+    expect(read.warning).toContain('lowered');
+    expect(read.kind).toBe('lowered');
   });
 
   it('the runtime option is clamped the same way', () => {
@@ -657,6 +659,7 @@ describe('VAULT_INDEX_WORKERS', () => {
       expect(read.option).toBeUndefined();
       expect(read.warning).toContain(`"${raw}"`);
       expect(read.warning).toMatch(/^VAULT_INDEX_WORKERS /);
+      expect(read.kind).toBe('ignored');
     }
   });
 

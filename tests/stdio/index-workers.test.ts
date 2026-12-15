@@ -100,4 +100,15 @@ describe('the index fill on worker threads, over a real stdio child', () => {
     expect(ping.index.workers).toBeUndefined();
     expect(ping.configWarnings?.some((w) => w.startsWith('VAULT_INDEX_WORKERS '))).toBe(true);
   }, 30_000);
+
+  it('a count above the ceiling is lowered, said in configWarnings and not as ignored', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-index-workers-high-'));
+    cleanupRoots.push(root);
+    await seed(root);
+
+    const { ping } = await boot(root, '40');
+    const warning = ping.configWarnings?.find((w) => w.startsWith('VAULT_INDEX_WORKERS '));
+    expect(warning).toContain('lowered to 16');
+    expect(warning).not.toContain('ignored');
+  }, 30_000);
 });

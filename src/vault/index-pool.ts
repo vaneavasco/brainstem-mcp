@@ -1,9 +1,9 @@
 /**
  * Worker threads for the CPU work of a cold index fill: YAML, links, headings.
  * `FrontmatterIndex.fill` hands the pool chunks of note paths, in listing order, and applies what
- * comes back in that same order, so the index it builds is the one an in-thread fill builds. Each worker reads its notes
- * through its own `LocalFSAdapter.forReading` (`src/vault/index-worker.ts`), which applies every
- * path check the main thread's adapter does.
+ * comes back in that same order, so the index it builds is the one an in-thread fill builds. Each
+ * worker reads its notes through its own `LocalFSAdapter.forReading`
+ * (`src/vault/index-worker.ts`), which applies every path check the main thread's adapter does.
  *
  * Any problem with a worker (its file is not there, it cannot start, is not ready in time, dies,
  * or answers a chunk with `error`) fails the whole pool at once: every worker is terminated and
@@ -125,6 +125,8 @@ export function workerPlanFor(option: IndexWorkersOption | undefined): IndexWork
 export function indexWorkersFromEnv(raw: string | undefined): {
   option: IndexWorkersOption | undefined;
   warning?: string;
+  /** With a warning: `lowered` (a count above the ceiling was used as the ceiling) or `ignored`. */
+  kind?: 'lowered' | 'ignored';
 } {
   const value = raw?.trim() ?? '';
   if (value === '' || value.toLowerCase() === 'auto') return { option: undefined };
@@ -134,6 +136,7 @@ export function indexWorkersFromEnv(raw: string | undefined): {
     if (size > INDEX_POOL_FORCED_MAX_WORKERS) {
       return {
         option: { size: INDEX_POOL_FORCED_MAX_WORKERS, minNotes: 0 },
+        kind: 'lowered',
         warning: `VAULT_INDEX_WORKERS is at most ${INDEX_POOL_FORCED_MAX_WORKERS}; ${value} was lowered to ${INDEX_POOL_FORCED_MAX_WORKERS}`,
       };
     }
@@ -141,6 +144,7 @@ export function indexWorkersFromEnv(raw: string | undefined): {
   }
   return {
     option: undefined,
+    kind: 'ignored',
     warning: `VAULT_INDEX_WORKERS must be auto, 0 (off) or a whole number of workers; "${raw}" is not, so the default is used`,
   };
 }
