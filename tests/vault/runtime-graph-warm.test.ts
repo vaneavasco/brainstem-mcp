@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { LocalFSAdapter } from '../../src/storage/local-fs.ts';
+import { VaultGraph } from '../../src/vault/graph.ts';
 import {
   createLocalRuntime,
   type IndexCacheOption,
@@ -212,5 +213,167 @@ describe('the link graph is warmed when the index is ready', () => {
       fill.release();
       await h.close();
     }
+  });
+
+  describe('with a cache whose cold fill makes the boot save', () => {
+    /** A cold cache (nothing to load) whose save yields to the event loop a few times, and
+     *  records the graph's rebuild count when it starts and just before it resolves. */
+    function savingCache(
+      graphOf: () => { stats(): { rebuilds: number } },
+      hold?: { entered: () => void; gate: Promise<void> },
+    ): { cache: IndexCacheOption; seen: number[] } {
+      const seen: number[] = [];
+      return {
+        seen,
+        cache: {
+          async load() {
+            return { entries: null, skipped: 0 };
+          },
+          async save() {
+            seen.push(graphOf().stats().rebuilds);
+            hold?.entered();
+            await hold?.gate;
+            await turns(3);
+            seen.push(graphOf().stats().rebuilds);
+            return { ok: true, durationMs: 1 };
+          },
+        },
+      };
+    }
+
+    it('blocking boot: the warm waits for the save, then builds once', async () => {
+      // The save runs inside createLocalRuntime, before the runtime exists to be asked: the
+      // graph's warm is observed on its prototype instead (restored in the finally).
+      let warmCalls = 0;
+      const realWarm = VaultGraph.prototype.warm;
+      VaultGraph.prototype.warm = function (this: VaultGraph) {
+        warmCalls += 1;
+        realWarm.call(this);
+      };
+      const seen: number[] = [];
+      const cache: IndexCacheOption = {
+        async load() {
+          return { entries: null, skipped: 0 };
+        },
+        async save() {
+          seen.push(warmCalls);
+          await turns(3);
+          seen.push(warmCalls);
+          return { ok: true, durationMs: 1 };
+        },
+      };
+      try {
+        const rt = await createLocalRuntime({
+          ...base(),
+          indexCache: cache,
+          indexCacheSaveIntervalMs: 0,
+        });
+        try {
+          expect(seen).toEqual([0, 0]);
+          await turns();
+          expect(warmCalls).toBe(1);
+          expect(rt.graph.stats().rebuilds).toBe(1);
+        } finally {
+          await rt.close();
+        }
+      } finally {
+        VaultGraph.prototype.warm = realWarm;
+      }
+    });
+
+    it('deferred boot: the warm waits for the save, then builds once', async () => {
+      const holder: { rt?: Awaited<ReturnType<typeof createLocalRuntime>> } = {};
+      const { cache, seen } = savingCache(
+        () => holder.rt?.graph ?? { stats: () => ({ rebuilds: 0 }) },
+      );
+      const rt = await createLocalRuntime({
+        ...base(),
+        deferIndex: true,
+        indexCache: cache,
+        indexCacheSaveIntervalMs: 0,
+      });
+      holder.rt = rt;
+      try {
+        await rt.indexReady;
+        expect(seen).toEqual([0, 0]);
+        await turns();
+        expect(rt.graph.stats().rebuilds).toBe(1);
+      } finally {
+        await rt.close();
+      }
+    });
+
+    it('a gated call that waited builds the graph before the warm runs: one build', async () => {
+      const fill = heldAdapter();
+      const holder: { rt?: Awaited<ReturnType<typeof createLocalRuntime>> } = {};
+      const { cache } = savingCache(() => holder.rt?.graph ?? { stats: () => ({ rebuilds: 0 }) });
+      const h = await startHarness(undefined, null, root, {
+        deferIndex: true,
+        createAdapter: fill.create,
+        indexCache: cache,
+        indexCacheSaveIntervalMs: 0,
+      });
+      holder.rt = h.runtime;
+      try {
+        const tracker = h.runtime.calls;
+        const run = tracker.run.bind(tracker);
+        let entered: () => void = () => {};
+        const parked = new Promise<void>((resolve) => {
+          entered = resolve;
+        });
+        tracker.run = ((fn: Parameters<typeof run>[0]) => {
+          entered();
+          return run(fn);
+        }) as typeof tracker.run;
+        // The order, observed: the call has already built the graph when the warm gets to run
+        // (a warm that ran first would see 0 here).
+        const warmSaw: number[] = [];
+        const warm = h.runtime.graph.warm.bind(h.runtime.graph);
+        h.runtime.graph.warm = () => {
+          warmSaw.push(h.runtime.graph.stats().rebuilds);
+          warm();
+        };
+        const pending = h.call('vault_links', { path: 'hub.md' });
+        await parked;
+        fill.release();
+        const r = await pending;
+        expect(r.isError).toBeFalsy();
+        await turns();
+        expect(warmSaw).toEqual([1]);
+        expect(h.runtime.graph.stats().rebuilds).toBe(1);
+      } finally {
+        fill.release();
+        await h.close();
+      }
+    });
+
+    it('close() during the boot save: no rebuild, nothing scheduled afterwards', async () => {
+      let open: () => void = () => {};
+      const gate = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      let inSave: () => void = () => {};
+      const saving = new Promise<void>((resolve) => {
+        inSave = resolve;
+      });
+      const holder: { rt?: Awaited<ReturnType<typeof createLocalRuntime>> } = {};
+      const { cache } = savingCache(() => holder.rt?.graph ?? { stats: () => ({ rebuilds: 0 }) }, {
+        entered: inSave,
+        gate,
+      });
+      const rt = await createLocalRuntime({
+        ...base(),
+        deferIndex: true,
+        indexCache: cache,
+        indexCacheSaveIntervalMs: 0,
+      });
+      holder.rt = rt;
+      await saving;
+      const closing = rt.close();
+      open();
+      await closing;
+      await turns(3);
+      expect(rt.graph.stats().rebuilds).toBe(0);
+    });
   });
 });
