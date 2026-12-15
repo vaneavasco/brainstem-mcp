@@ -1,18 +1,17 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { CondSchema, SearchCondSchema } from '../../src/tools/args.ts';
 import { type Harness, startHarness } from '../tools/harness.ts';
 
 // What the tool list puts in front of the model in every conversation: each tool's name, its
 // description and its input schema (output schemas are not part of the tool definition the model
-// gets, so they are not counted). Measured 2026-12-10 through this harness: 37,053 characters
-// over 32 tools, the largest being vault_transaction (5,504), then vault_query (2,916),
-// vault_search (2,445), vault_canvas_add_node (2,341) and vault_append (1,810). Raising a limit
+// gets, so they are not counted). Measured 2026-12-15 through this harness: 34,467 characters
+// over 32 tools; the whole tools/list JSON, output schemas included, is 61,538. Raising a limit
 // is a deliberate act: this text is sent to the model in every conversation.
-// v0.11.0: measured 34,467 (37,292 before the repeated expectedHash and op descriptions were
-// shortened) plus 3 percent.
+// Measured 34,467 plus 3 percent.
 const MAX_TOTAL_CHARS = 35_502;
 const MAX_TOOL_CHARS = 6_000;
 // JSON.stringify of the whole tools/list `tools` array, output schemas included. Measured
-// 61,538 (64,363 before the shortening) plus 3 percent.
+// 61,538 plus 3 percent.
 const MAX_LIST_JSON_CHARS = 63_385;
 
 let h: Harness;
@@ -73,5 +72,27 @@ describe('tool surface budget', () => {
     const { tools } = await h.client.listTools();
     const chars = JSON.stringify(tools).length;
     expect(chars).toBeLessThanOrEqual(MAX_LIST_JSON_CHARS);
+  });
+
+  it('validates a where condition the same way on vault_query and vault_search', () => {
+    const inputs: unknown[] = [
+      { field: 'status', op: 'eq', value: 'open' },
+      { field: 'status', op: 'exists' },
+      { field: 'status', op: 'like', value: 'open' },
+      { field: 'status', op: 'eq', extra: true },
+      { field: '', op: 'eq' },
+      { field: 5, op: 'eq' },
+      { op: 'eq' },
+      'status',
+    ];
+    for (const input of inputs) {
+      expect(SearchCondSchema.safeParse(input).success, JSON.stringify(input)).toBe(
+        CondSchema.safeParse(input).success,
+      );
+    }
+    expect(CondSchema.safeParse(inputs[0]).success).toBe(true);
+    expect(CondSchema.safeParse(inputs[2]).success).toBe(false);
+    expect(CondSchema.safeParse(inputs[3]).success).toBe(false);
+    expect(CondSchema.safeParse(inputs[5]).success).toBe(false);
   });
 });
