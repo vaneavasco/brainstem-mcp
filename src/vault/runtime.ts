@@ -202,6 +202,10 @@ export interface LocalRuntimeOptions {
   /** Overrides `INDEX_WAIT_MS` for this runtime (see `VaultRuntime.indexWaitMs`); tests shorten it
    *  to see the "still building" error without a real 45 s wait. */
   indexWaitMs?: number;
+  /** Build the link graph in the background as soon as the index is ready (default true), so the
+   *  first `vault_outline`/`vault_links` after a start does not pay for it. Runtime option only;
+   *  tests and the scale run turn it off where laziness or the index alone is the point. */
+  warmGraph?: boolean;
   /** Machine-local cache of the frontmatter index (`src/storage/local-cache.ts`, wired by
    *  `src/storage/local-cache-wiring.ts`); undefined disables it. Both boots load, fill from,
    *  save and save-on-close it the same way (`buildIndex` below); only the deferred one does
@@ -290,6 +294,9 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
 
   const deferIndex = opts.deferIndex ?? false;
   const index = FrontmatterIndex.empty();
+  // Created before the fill: until it is first built it only counts changes to the index.
+  const graph = new VaultGraph(index);
+  let graphWarm: NodeJS.Immediate | undefined;
 
   // Only meaningful while deferIndex is filling; indexState() ignores them once built (it reports
   // index.size() live instead, so it stays right even as the watcher adds notes afterward).
@@ -478,6 +485,25 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
     built = true;
   };
 
+  /** One warm, once the fill function has finished: after the boot's cache save, which a
+   *  synchronous graph build would otherwise eat into the budget of (the blocking boot's is
+   *  2 s). A call that waited for the index resumes through microtasks, before this runs, and
+   *  builds the graph itself; the warm then finds nothing to do. Never after close() began; an
+   *  error here is left for the next query, which builds the graph and reports its own. */
+  const scheduleGraphWarm = (): void => {
+    if (opts.warmGraph === false || closed) return;
+    graphWarm = setImmediate(() => {
+      graphWarm = undefined;
+      if (closed) return;
+      try {
+        graph.warm();
+      } catch {
+        /* the next query rebuilds and reports */
+      }
+    });
+    graphWarm.unref();
+  };
+
   const retryMs = opts.settleRetryMs ?? DEFAULT_SETTLE_RETRY_MS;
   /** Interruptible: `close()` must not wait out a backoff. */
   const pause = (ms: number): Promise<void> =>
@@ -591,6 +617,7 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
         }
       }
     }
+    scheduleGraphWarm();
   };
 
   let fillPromise: Promise<void>;
@@ -614,7 +641,7 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
   return {
     adapter,
     index,
-    graph: new VaultGraph(index),
+    graph,
     settings: mergeSettings(opts.settings),
     now: opts.now ?? (() => new Date()),
     caches: {},
@@ -658,6 +685,8 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
     },
     async close(closeOpts) {
       closed = true;
+      if (graphWarm) clearImmediate(graphWarm);
+      graphWarm = undefined;
       signalClosed();
       await fillPromise; // a fill in flight finishes (and, per its own check above, never starts
       // the watcher afterwards) before tearing anything down
