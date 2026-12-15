@@ -162,6 +162,18 @@ export const MAX_SEARCH_PATHS = 200;
  *  the whole vault is scanned up to this many raw text matches, then filtered by re-testing each
  *  matched file's index entry against the same where/tags/pathPrefix query. */
 export const MAX_SEARCH_SCAN = 2000;
+/** A ranked vault_search (`sort` "relevance" or "recent") shows at most this many lines of each
+ *  file, its first ones, so fifty lines show at least ten notes; `count` says how many it has. */
+export const MAX_SEARCH_LINES_PER_FILE = 5;
+/** A ranked vault_search takes a note's modification time from its index entry; a matching file
+ *  the index does not hold (a .canvas, a .txt) is statted, at most this many per search, taken
+ *  in path order. Past that, and when a stat fails, the file ranks as the oldest. */
+export const MAX_SEARCH_RANK_STATS = 200;
+/** Most files the builtin engine (no ripgrep) reads at once while it counts matching lines for a
+ *  ranked vault_search; the line search itself still reads one file at a time. Measured on the
+ *  40,000-note scale vault (a ranked search, three runs each): one at a time 3.8–4.3 s; 8, 16 and
+ *  32 at once all 1.1–1.5 s, so the smallest of them. */
+export const SEARCH_COUNT_READ_CONCURRENCY = 8;
 
 /** How often a running stdio process re-writes (touches) its own `instances/<pid>.json` (F5,
  *  `src/storage/local-peers.ts`) — an unref'd timer, so it never keeps the process alive on its

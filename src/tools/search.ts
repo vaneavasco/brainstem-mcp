@@ -1,5 +1,4 @@
 import type { McpServer } from '@modelcontextprotocol/server';
-import picomatch from 'picomatch';
 import { z } from 'zod';
 import {
   CLIENT_SAFE_RESULT_CHARS,
@@ -7,7 +6,7 @@ import {
   MAX_GLOB_CHARS,
   MAX_PATH_ARG_CHARS,
   MAX_QUERY_FIELD_CHARS,
-  MAX_QUERY_ROWS,
+  MAX_SEARCH_LINES_PER_FILE,
   MAX_SEARCH_PATHS,
   MAX_SEARCH_PATTERN_CHARS,
   MAX_SEARCH_QUERY_CHARS,
@@ -20,27 +19,19 @@ import { VaultError } from '../storage/types.ts';
 import { fitWithinBudget, roomBeside } from '../vault/budget.ts';
 import type { FrontmatterIndex, IndexEntry } from '../vault/frontmatter-index.ts';
 import type { VaultGraph } from '../vault/graph.ts';
-import type { Cond, Query } from '../vault/query.ts';
-import { matchEntries } from '../vault/query.ts';
 import { READ_ONLY } from './annotations.ts';
-import { CondSchema, TagsFilterSchema } from './args.ts';
+import { SearchCondSchema, TagsFilterSchema } from './args.ts';
 import type { ToolContext } from './register.ts';
 import { GUIDE_POINTER, guarded, okJson } from './results.ts';
-
-/** Attached only when a search found nothing, and only with advice that is true for that call:
- *  which of the caller's own choices could explain the empty result, never a generic tip. */
-function zeroHitsHint(why: { regex: boolean; noCandidates: boolean; truncated: boolean }): string {
-  if (why.noCandidates) {
-    return 'No note passed the tags/where/glob filter, so no text was searched: check the filter with vault_query (countOnly) before changing the words.';
-  }
-  if (why.truncated) {
-    return 'No matches in the part of the vault that was scanned before the scan limit: narrow the search with pathPrefix, tags or where.';
-  }
-  if (why.regex) {
-    return 'No matches for this regular expression: it is matched per line; try a simpler pattern or a literal search.';
-  }
-  return 'No matches: this is a literal substring search. Try a spelling variant or a shorter word.';
-}
+import {
+  type CandidateOpts,
+  computeCandidates,
+  filterPassingPaths,
+  groupByFile,
+  matchesGlob,
+  zeroHitsHint,
+} from './search-candidates.ts';
+import { searchRanked } from './search-ranked.ts';
 
 /** What ended a search that found something. */
 type CutBy = 'limit' | 'budget' | 'scan';
@@ -60,72 +51,6 @@ export function truncatedHint(shown: number, cutBy: CutBy, limit: number): strin
   return limit < MAX_SEARCH_RESULTS
     ? `${shown} matching lines are shown, your limit of ${limit}; more may exist: raise limit (up to ${MAX_SEARCH_RESULTS}) or ${narrow}.`
     : `${shown} matching lines are shown, the most a search returns (limit ${limit}); more may exist: ${narrow}.`;
-}
-
-interface CandidateOpts {
-  tags?: Query['tags'];
-  where?: Cond[];
-  pathPrefix?: string;
-  glob?: string;
-}
-
-/** The `where`/`tags`/`pathPrefix` portion of `CandidateOpts` as a `Query` for `matchEntries`
- *  (glob is applied separately — the query engine doesn't know about it). Shared by candidate-list
- *  computation and by the single-entry re-check used when the candidate list itself was
- *  truncated (see `filterPassingPaths` below). */
-function filterQuery(opts: CandidateOpts, limit: number): Query {
-  return {
-    ...(opts.where ? { where: opts.where } : {}),
-    ...(opts.tags ? { tags: opts.tags } : {}),
-    ...(opts.pathPrefix !== undefined ? { pathPrefix: opts.pathPrefix } : {}),
-    limit,
-  };
-}
-
-function matchesGlob(p: string, glob: string, pathPrefix?: string): boolean {
-  const base = normalizeVaultPath(pathPrefix ?? '');
-  const matcher = picomatch(glob, { dot: false });
-  return matcher(base === '' ? p : p.slice(base.length + 1));
-}
-
-interface Candidates {
-  /** The first MAX_QUERY_ROWS candidate paths from matchEntries, already glob-filtered. */
-  paths: string[];
-  /** True when more than MAX_QUERY_ROWS notes matched: `paths` is then only a slice of the
-   *  candidate set and cannot be trusted as exhaustive, neither for the path-list strategies nor
-   *  for the "total" reported to the caller. */
-  incomplete: boolean;
-}
-
-/**
- * Resolves `tags`/`where`/`glob` into a concrete list of candidate paths to search, by filtering
- * the in-memory index the same way `vault_query` does (§4.7) rather than re-implementing
- * filtering here. Glob matches candidate paths the same way `vault_list` does: relative to
- * `pathPrefix` when given, else relative to the vault root.
- */
-function computeCandidates(
-  index: FrontmatterIndex,
-  graph: VaultGraph,
-  opts: CandidateOpts,
-): Candidates {
-  // matchEntries, not evaluateQuery: a presented query result is cut by a row limit AND by a
-  // character budget, and a candidate list cut by either silently loses matches.
-  const matched = matchEntries(index.all(), graph, filterQuery(opts, MAX_QUERY_ROWS));
-  let paths = matched.slice(0, MAX_QUERY_ROWS).map((entry) => entry.path);
-  const glob = opts.glob;
-  if (glob) paths = paths.filter((p) => matchesGlob(p, glob, opts.pathPrefix));
-  return { paths, incomplete: matched.length > MAX_QUERY_ROWS };
-}
-
-/** Which of `entries` pass the `where`/`tags`/`pathPrefix` filter: every one of them. */
-function filterPassingPaths(
-  entries: IndexEntry[],
-  graph: VaultGraph,
-  opts: CandidateOpts,
-): Set<string> {
-  return new Set(
-    matchEntries(entries, graph, filterQuery(opts, MAX_QUERY_ROWS)).map((entry) => entry.path),
-  );
 }
 
 /**
@@ -202,18 +127,6 @@ async function searchScanAndFilter(
   return { matches: filtered.slice(0, max), truncated: limitCut || scanCut, scanCut };
 }
 
-function groupByFile(
-  matches: Match[],
-): { path: string; matches: { line: number; text: string }[] }[] {
-  const byPath = new Map<string, { line: number; text: string }[]>();
-  for (const m of matches) {
-    const forPath = byPath.get(m.path);
-    if (forPath) forPath.push({ line: m.line, text: m.text });
-    else byPath.set(m.path, [{ line: m.line, text: m.text }]);
-  }
-  return [...byPath.entries()].map(([p, ms]) => ({ path: p, matches: ms }));
-}
-
 export function registerSearchTools(server: McpServer, tc: ToolContext): void {
   const { adapter, index, graph } = tc.runtime;
 
@@ -228,7 +141,8 @@ export function registerSearchTools(server: McpServer, tc: ToolContext): void {
         '[...]/[^...], quantifiers * + ? {m,n}, alternation | and grouping are supported (an ' +
         'unsupported construct is INVALID_INPUT). Narrow first with tags (any/all/none), where ' +
         '(vault_query conditions) and/or glob. ' +
-        `Returns up to ${MAX_SEARCH_RESULTS} matching lines grouped per file in "files". ` +
+        `Returns up to ${MAX_SEARCH_RESULTS} matching lines grouped per file in "files", most ` +
+        `matching lines first (see sort), at most ${MAX_SEARCH_LINES_PER_FILE} per note. ` +
         GUIDE_POINTER,
       inputSchema: z.strictObject({
         query: z.string().min(1).max(MAX_SEARCH_QUERY_CHARS),
@@ -243,7 +157,7 @@ export function registerSearchTools(server: McpServer, tc: ToolContext): void {
           'Restrict to notes carrying these tags before searching text (nested-aware).',
         ),
         where: z
-          .array(CondSchema)
+          .array(SearchCondSchema)
           .optional()
           .describe('Restrict to notes matching these conditions before searching text.'),
         glob: z
@@ -251,6 +165,12 @@ export function registerSearchTools(server: McpServer, tc: ToolContext): void {
           .max(MAX_GLOB_CHARS)
           .optional()
           .describe('Restrict candidate files to this glob, e.g. "**/*.md".'),
+        sort: z
+          .enum(['relevance', 'recent', 'path'])
+          .optional()
+          .describe(
+            '"relevance" (default: most matching lines, then newest), "recent" (newest first) or "path".',
+          ),
       }),
       outputSchema: z.looseObject({
         query: z.string(),
@@ -258,16 +178,22 @@ export function registerSearchTools(server: McpServer, tc: ToolContext): void {
         files: z.array(
           z.looseObject({
             path: z.string(),
+            /** Matching lines in the file (ranked sorts only). */
+            count: z.number().optional(),
             matches: z.array(z.looseObject({ line: z.number(), text: z.string() })),
           }),
         ),
+        /** Lines returned. */
         total: z.number(),
+        /** Files and lines that match, before any cut (ranked sorts only). */
+        matchedFiles: z.number().optional(),
+        matchedLines: z.number().optional(),
         truncated: z.boolean(),
         hint: z.string().optional(),
       }),
       annotations: READ_ONLY,
     },
-    ({ query, regex, limit, caseSensitive, pathPrefix, tags, where, glob }) =>
+    ({ query, regex, limit, caseSensitive, pathPrefix, tags, where, glob, sort }) =>
       guarded(tc.log, async () => {
         const max = limit ?? MAX_SEARCH_RESULTS;
         const baseOpts: SearchOpts = {
@@ -278,6 +204,20 @@ export function registerSearchTools(server: McpServer, tc: ToolContext): void {
         };
 
         const hasFilter = tags !== undefined || where !== undefined || glob !== undefined;
+        const order = sort ?? 'relevance';
+        if (order !== 'path') {
+          return okJson(
+            await searchRanked(adapter, index, graph, {
+              query,
+              regex,
+              max,
+              sort: order,
+              baseOpts,
+              candidateOpts: hasFilter ? { tags, where, pathPrefix, glob } : null,
+            }),
+          );
+        }
+        // sort "path": the order before 0.11.0, by this code path unchanged.
         let matches: Match[];
         let truncated: boolean;
         let noCandidates = false;
