@@ -179,6 +179,7 @@ function compare(inc: VaultGraph, label: string): void {
   const say = (what: string) => `${label}: ${what}`;
   for (const p of [...paths].sort()) {
     same(inc.outgoing(p), ref.outgoing(p), say(`outgoing ${p}`));
+    same(inc.resolutionsOf(p), ref.resolutionsOf(p), say(`resolutionsOf ${p}`));
     same(inc.backlinks(p), ref.backlinks(p), say(`backlinks ${p}`));
     same(inc.embedsOf(p), ref.embedsOf(p), say(`embedsOf ${p}`));
     // backlinkCount and backlinkSources agree with backlinks(), for both implementations

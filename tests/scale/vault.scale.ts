@@ -434,7 +434,7 @@ describe(`a vault of ${NOTES} notes`, () => {
     expect(m.buildMs).toBeLessThan(240_000);
     // Bounds sit about 1.4x above what this seed measures (2.0 KB serialized, 3.4 KB of heap),
     // except the graph's, 1.25x: 4,753 B/note with the incremental graph and 1,449 B/note for
-    // the graph alone, in two runs each (6,733 and 3,426 before the link tables kept
+    // the graph alone, in three runs each (6,733 and 3,426 before the link tables kept
     // resolutions and sources instead of a record per link, ADR 0010's amendment).
     // With the copy in FrontmatterIndex.fromNote disabled the same seed measured 11.4 KB and
     // 13.9 KB, so the retention bug fails all three heap assertions.

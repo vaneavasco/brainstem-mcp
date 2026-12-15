@@ -170,13 +170,17 @@ export function registerGraphTools(server: McpServer, tc: ToolContext): void {
             ? outgoingAll.slice(0, MAX_GRAPH_ITEMS)
             : outgoingAll;
 
-        const backlinksAll = want.has('backlinks') ? graph.backlinks(p).filter(bySource) : [];
+        // One walk of the backlinks serves both lists: a hub's list is built on each call.
+        const listed = want.has('backlinks') || want.has('embeds') ? graph.backlinks(p) : [];
+        const backlinksAll = want.has('backlinks') ? listed.filter(bySource) : [];
         const backlinksTruncated = backlinksAll.length > MAX_GRAPH_ITEMS;
         const backlinksCapped = backlinksTruncated
           ? backlinksAll.slice(0, MAX_GRAPH_ITEMS)
           : backlinksAll;
 
-        const embedsAll = want.has('embeds') ? graph.embedsOf(p).filter(bySource) : [];
+        const embedsAll = want.has('embeds')
+          ? listed.filter((b) => b.link.embed).filter(bySource)
+          : [];
         const embedsTruncated = embedsAll.length > MAX_GRAPH_ITEMS;
         const embedsCapped = embedsTruncated ? embedsAll.slice(0, MAX_GRAPH_ITEMS) : embedsAll;
 

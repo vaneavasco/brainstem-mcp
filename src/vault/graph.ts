@@ -87,6 +87,13 @@ export class VaultGraph {
     return this.links.outgoing(path) ?? [];
   }
 
+  /** What each of the note's links resolved to, in link order: `outgoing(path)`'s resolutions
+   *  without building its records; empty for a path that is not a note. */
+  resolutionsOf(path: string): readonly Resolution[] {
+    this.ensureFresh();
+    return this.links.resolutionsOf(path) ?? [];
+  }
+
   /** Ordered by source path (code units), then link position. */
   backlinks(path: string): Backlink[] {
     this.ensureFresh();
