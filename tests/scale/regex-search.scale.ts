@@ -4,6 +4,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { LocalFSAdapter } from '../../src/storage/local-fs.ts';
+import { TEST_RIPGREP } from '../helpers/ripgrep.ts';
 
 /**
  * Regex search without ripgrep (`src/vault/safe-regex.ts`'s `compileSafeSearch`) at the scale the
@@ -160,5 +161,46 @@ describe(`regex search (builtin engine, no ripgrep) over ${NOTES} notes`, () => 
         expect(matches.length, patternName).toBeGreaterThanOrEqual(minHits);
     }
     console.log(`[regex-scale]\n${results.join('\n')}`);
+  }, 300_000);
+});
+
+/**
+ * The count pass a ranked vault_search (`sort` "relevance" or "recent") runs first, over the whole
+ * vault, with no limit: a rare word and a word on two lines of every note (the title and the
+ * heading). Measured on the development machine, three runs each while other test runs shared it
+ * (2026-12-15): ripgrep 47–50 ms for the rare word and 156–173 ms for the word in every note; the
+ * builtin engine 3.5–3.9 s for either (it reads every file, one after another, like a search that
+ * finds fewer lines than its limit). The ceilings are over three times the slowest of those (about
+ * eleven times for ripgrep, five for builtin), for a shared CI runner.
+ */
+const COUNT_CEILING_MS = { ripgrep: 2_000, builtin: 20_000 };
+
+const countEngines: { name: 'ripgrep' | 'builtin'; ripgrepPath: string | null }[] = [
+  { name: 'builtin', ripgrepPath: null },
+  ...(TEST_RIPGREP !== null ? [{ name: 'ripgrep' as const, ripgrepPath: TEST_RIPGREP }] : []),
+];
+
+describe.each(countEngines)(`counting matching lines over ${NOTES} notes ($name)`, (engine) => {
+  it('counts every file and line, a rare word and a word in every note, within its ceiling', async () => {
+    const adapter = await LocalFSAdapter.create(root, { ripgrepPath: engine.ripgrepPath });
+    const results: string[] = [];
+    for (const word of ['invoice', 'working-note']) {
+      const started = performance.now();
+      const counts = await adapter.searchCounts(word, {});
+      const elapsedMs = performance.now() - started;
+      let lines = 0;
+      for (const n of counts.values()) lines += n;
+      results.push(
+        `${word.padEnd(14)} ${Math.round(elapsedMs).toString().padStart(6)} ms  files=${counts.size} lines=${lines}`,
+      );
+      if (word === 'working-note') {
+        expect(counts.size).toBe(NOTES);
+        expect(lines).toBe(NOTES * 2);
+      } else {
+        expect(counts.size).toBeGreaterThan(0);
+      }
+      expect(elapsedMs, word).toBeLessThan(COUNT_CEILING_MS[engine.name]);
+    }
+    console.log(`[count-scale ${engine.name}]\n${results.join('\n')}`);
   }, 300_000);
 });

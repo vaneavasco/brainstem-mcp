@@ -49,7 +49,8 @@ describe('vault_search', () => {
     const r = await h.call('vault_search', { query: 'milk' });
     expect(r.structuredContent).toMatchObject({ query: 'milk', truncated: false });
     const matches = flatHits(r);
-    expect(matches.map((m) => m.path)).toEqual(['00-inbox/todo.md', '02-areas/health.md']);
+    // one line each: ranked by modification time, which two quick writes may share
+    expect(matches.map((m) => m.path).sort()).toEqual(['00-inbox/todo.md', '02-areas/health.md']);
     const limited = await h.call('vault_search', { query: 'milk', limit: 1 });
     expect(limited.structuredContent).toMatchObject({ truncated: true });
     const scoped = await h.call('vault_search', { query: 'milk', pathPrefix: '02-areas' });
@@ -79,7 +80,9 @@ describe('vault_search', () => {
     expect(limitHint).toContain('pathPrefix');
     expect(limitHint).toContain('raise limit'); // the caller's own small limit: raising it helps
     // cut by the result budget: the adapter answers fifty hits too big to send together (a real
-    // vault needs paths past what Windows allows to get there, so the answer is injected)
+    // vault needs paths past what Windows allows to get there, so the answer is injected). The
+    // injected answer replaces the one pass a path-ordered search makes; the ranked budget cut is
+    // covered in search-sort.test.ts.
     const adapter = h.runtime.adapter;
     const real = adapter.search.bind(adapter);
     adapter.search = async () =>
@@ -89,7 +92,7 @@ describe('vault_search', () => {
         text: 'budgetcut '.repeat(40),
       }));
     try {
-      const cut = (await h.call('vault_search', { query: 'budgetcut', limit: 50 }))
+      const cut = (await h.call('vault_search', { query: 'budgetcut', limit: 50, sort: 'path' }))
         .structuredContent as Sc;
       expect(cut.truncated).toBe(true);
       expect(cut.total).toBeGreaterThan(0);
@@ -125,7 +128,10 @@ describe('vault_search', () => {
     const multi = sc.files.find((f) => f.path === 'multi.md');
     expect(multi?.matches.map((m) => m.line)).toEqual([1, 2]);
     expect(multi?.matches.map((m) => m.text)).toEqual(['milk one', 'milk two']);
-    expect(sc.files.map((f) => f.path)).toEqual([
+    // the file with the most matching lines first; the one-line files after it in either order
+    // (ranked by modification time, which two quick writes may share)
+    expect(sc.files[0]?.path).toBe('multi.md');
+    expect(sc.files.map((f) => f.path).sort()).toEqual([
       '00-inbox/todo.md',
       '02-areas/health.md',
       'multi.md',
