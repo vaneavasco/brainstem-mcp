@@ -32,6 +32,7 @@ import {
   MAX_SEARCH_PATTERN_CHARS,
   MAX_SEARCH_RESULTS,
   MAX_SEARCH_SCAN,
+  SEARCH_COUNT_READ_CONCURRENCY,
 } from './limits.ts';
 import {
   baseName,
@@ -1356,12 +1357,29 @@ export class LocalFSAdapter implements StorageAdapter {
   ): Promise<Map<string, number>> {
     const candidates = await this.jsCandidates(prefix, paths);
     const hit = LocalFSAdapter.jsLineTest(query, caseSensitive, regexMatcher);
+    // Every candidate is read once, as the one-at-a-time loop would (a count has no limit to stop
+    // at), by at most SEARCH_COUNT_READ_CONCURRENCY workers taking the next one in turn; each
+    // count lands at its candidate's own place, so the map is filled in candidate order after.
+    const perCandidate = new Array<number>(candidates.length).fill(0);
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      while (next < candidates.length) {
+        const i = next;
+        next += 1;
+        const lines = await this.jsLines(candidates[i] as string, regexMatcher);
+        if (lines === null) continue;
+        let count = 0;
+        for (const line of lines) if (hit(line)) count += 1;
+        perCandidate[i] = count;
+      }
+    };
+    const workers = Math.min(SEARCH_COUNT_READ_CONCURRENCY, candidates.length);
+    // All settled before anything is thrown, so no read is left running behind an error.
+    const settled = await Promise.allSettled(Array.from({ length: workers }, worker));
+    for (const outcome of settled) if (outcome.status === 'rejected') throw outcome.reason;
     const counts = new Map<string, number>();
-    for (const candidate of candidates) {
-      const lines = await this.jsLines(candidate, regexMatcher);
-      if (lines === null) continue;
-      let count = 0;
-      for (const line of lines) if (hit(line)) count += 1;
+    for (const [i, candidate] of candidates.entries()) {
+      const count = perCandidate[i] as number;
       if (count > 0) counts.set(candidate, count);
     }
     return counts;
@@ -1646,6 +1664,13 @@ export class LocalFSAdapter implements StorageAdapter {
         finish(() => {
           // exit 1 == no matches. Exit 2 with nothing on stderr: `--no-messages` silenced a file
           // it could not read, which the builtin engine skips too; the counts found stand.
+          // ASSUMPTION: `--count` writes no summary record, so unlike the line search (which
+          // trusts exit 2 only after its JSON summary) this cannot tell that case from a fatal
+          // failure that prints nothing; such a failure would give partial counts, not IO.
+          // Checked against ripgrep 16: a bad pattern and a bad argument still print under
+          // `--no-messages`; a target that is gone prints nothing, and there the line search too
+          // ends with a summary and no matches (the folder was probed in prepareSearch, so only
+          // a folder removed in between gets here).
           if (exitCode === 0 || exitCode === 1 || (exitCode === 2 && stderrText.trim() === '')) {
             resolve(counts);
           } else if (LocalFSAdapter.rgRefusedCrlf(exitCode, crlf, stderrText)) {

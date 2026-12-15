@@ -168,12 +168,12 @@ describe(`regex search (builtin engine, no ripgrep) over ${NOTES} notes`, () => 
  * The count pass a ranked vault_search (`sort` "relevance" or "recent") runs first, over the whole
  * vault, with no limit: a rare word and a word on two lines of every note (the title and the
  * heading). Measured on the development machine, three runs each while other test runs shared it
- * (2026-12-15): ripgrep 47–50 ms for the rare word and 156–173 ms for the word in every note; the
- * builtin engine 3.5–3.9 s for either (it reads every file, one after another, like a search that
- * finds fewer lines than its limit). The ceilings are over three times the slowest of those (about
- * eleven times for ripgrep, five for builtin), for a shared CI runner.
+ * (2026-12-15): ripgrep 44–50 ms for the rare word and 156–173 ms for the word in every note; the
+ * builtin engine 1.09–1.16 s for either (it reads every file, SEARCH_COUNT_READ_CONCURRENCY at a
+ * time; one at a time it took 3.5–3.9 s). The ceilings are over three times the slowest of those
+ * (about eleven times for ripgrep, five for builtin), for a shared CI runner.
  */
-const COUNT_CEILING_MS = { ripgrep: 2_000, builtin: 20_000 };
+const COUNT_CEILING_MS = { ripgrep: 2_000, builtin: 6_000 };
 
 const countEngines: { name: 'ripgrep' | 'builtin'; ripgrepPath: string | null }[] = [
   { name: 'builtin', ripgrepPath: null },

@@ -1,8 +1,8 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { MAX_SEARCH_PATHS } from '../../src/storage/limits.ts';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { MAX_SEARCH_PATHS, SEARCH_COUNT_READ_CONCURRENCY } from '../../src/storage/limits.ts';
 import { LocalFSAdapter } from '../../src/storage/local-fs.ts';
 import type { Match, SearchOpts } from '../../src/storage/types.ts';
 import { VaultError } from '../../src/storage/types.ts';
@@ -224,6 +224,115 @@ describe.each(engines)('searchCounts ($name)', ({ ripgrepPath }) => {
     await fs.mkdir(path.join(root, '_brainstem'), { recursive: true });
     await fs.writeFile(path.join(root, '_brainstem', 'x.json'), '{}');
     await expect(vault.modifiedAt('_brainstem/x.json')).rejects.toBeInstanceOf(VaultError);
+  });
+});
+
+describe('searchCounts: the builtin engine reads with bounded concurrency', () => {
+  /** Wraps `fs.promises.readFile` for files under the vault: records each read, how many are in
+   *  flight at once, and fails the reads of `failing` the way an unreadable file fails. */
+  function watchReads(failing: Set<string> = new Set()) {
+    const real = fs.readFile.bind(fs);
+    const seen = { reads: [] as string[], inFlight: 0, maxInFlight: 0 };
+    const spy = vi.spyOn(fs, 'readFile').mockImplementation((async (
+      file: Parameters<typeof fs.readFile>[0],
+      ...rest: unknown[]
+    ) => {
+      const abs = String(file);
+      if (!abs.startsWith(root)) return await real(file, ...(rest as []));
+      const rel = path.relative(root, abs).split(path.sep).join('/');
+      seen.reads.push(rel);
+      seen.inFlight += 1;
+      seen.maxInFlight = Math.max(seen.maxInFlight, seen.inFlight);
+      try {
+        // long enough for the other reads of a pool to start
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        if (failing.has(rel)) {
+          throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+        }
+        return await real(file, ...(rest as []));
+      } finally {
+        seen.inFlight -= 1;
+      }
+    }) as typeof fs.readFile);
+    return { seen, restore: () => spy.mockRestore() };
+  }
+
+  /** Files whose names sort the same way however they are compared, with a varying number of
+   *  matching lines, some with none, and one that is not a text file. */
+  async function seedMany(n: number): Promise<string[]> {
+    const names: string[] = [];
+    await fs.mkdir(path.join(root, 'f'), { recursive: true });
+    for (let i = 0; i < n; i += 1) {
+      const name = `f/${String(i).padStart(3, '0')}.md`;
+      names.push(name);
+      const body = Array.from({ length: i % 4 }, () => 'needle').join('\n');
+      await fs.writeFile(path.join(root, ...name.split('/')), `plain\n${body}\n`);
+    }
+    await fs.writeFile(path.join(root, 'f', 'picture.png'), 'needle\n');
+    return names;
+  }
+
+  /** The answer of the one-at-a-time engine: the listing order, one count per file. */
+  async function sequentialAnswer(vault: LocalFSAdapter, skip: Set<string>) {
+    const lines = perFile(await vault.search('needle', { limit: 2000 }));
+    const listed = (
+      await vault.list('', { depth: Number.POSITIVE_INFINITY, includeDirs: false })
+    ).map((e) => e.path);
+    return listed
+      .filter((p) => lines.has(p) && !skip.has(p))
+      .map((p) => [p, lines.get(p)] as [string, number]);
+  }
+
+  it('reads more than one file at a time, never more than the limit', async () => {
+    await seedMany(SEARCH_COUNT_READ_CONCURRENCY * 3);
+    const vault = await LocalFSAdapter.create(root, { ripgrepPath: null });
+    const { seen, restore } = watchReads();
+    try {
+      await vault.searchCounts('needle', {});
+    } finally {
+      restore();
+    }
+    expect(seen.maxInFlight).toBeGreaterThan(1);
+    expect(seen.maxInFlight).toBeLessThanOrEqual(SEARCH_COUNT_READ_CONCURRENCY);
+  });
+
+  it('gives the sequential answer, in the same order, with an unreadable file in the middle', async () => {
+    const names = await seedMany(SEARCH_COUNT_READ_CONCURRENCY * 2 + 3);
+    const vault = await LocalFSAdapter.create(root, { ripgrepPath: null });
+    // a file with matching lines (index ≡ 1, 2 or 3 mod 4), in the middle of the listing
+    const unreadable = names.find((_, i) => i > names.length / 2 && i % 4 === 2) as string;
+    const expected = await sequentialAnswer(vault, new Set([unreadable]));
+    const { seen, restore } = watchReads(new Set([unreadable]));
+    let counts: Map<string, number>;
+    try {
+      counts = await vault.searchCounts('needle', {});
+    } finally {
+      restore();
+    }
+    expect(expected.length).toBeGreaterThan(SEARCH_COUNT_READ_CONCURRENCY);
+    expect([...counts.entries()]).toEqual(expected);
+    // every text file read once, and nothing else: not the picture
+    expect([...seen.reads].sort()).toEqual([...names].sort());
+  });
+
+  it('gives the sequential answer for named paths, a regex and a missing file', async () => {
+    const names = await seedMany(SEARCH_COUNT_READ_CONCURRENCY + 5);
+    const vault = await LocalFSAdapter.create(root, { ripgrepPath: null });
+    const named = [...names].reverse().concat(['f/missing.md', 'f/picture.png']);
+    const expected = perFile(
+      await vault.search('ne+dle', { regex: true, paths: named, limit: 2000 }),
+    );
+    const { seen, restore } = watchReads();
+    let counts: Map<string, number>;
+    try {
+      counts = await vault.searchCounts('ne+dle', { regex: true, paths: named });
+    } finally {
+      restore();
+    }
+    // in the order the paths were named, as the one-at-a-time loop inserted them
+    expect([...counts.keys()]).toEqual(named.filter((p) => expected.has(p)));
+    expect(sorted(counts)).toEqual(sorted(expected));
+    expect(seen.reads).not.toContain('f/picture.png');
   });
 });
 

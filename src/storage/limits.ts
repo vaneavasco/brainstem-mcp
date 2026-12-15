@@ -140,6 +140,11 @@ export const MAX_SEARCH_LINES_PER_FILE = 5;
  *  the index does not hold (a .canvas, a .txt) is statted, at most this many per search, taken
  *  in path order. Past that, and when a stat fails, the file ranks as the oldest. */
 export const MAX_SEARCH_RANK_STATS = 200;
+/** Most files the builtin engine (no ripgrep) reads at once while it counts matching lines for a
+ *  ranked vault_search; the line search itself still reads one file at a time. Measured on the
+ *  40,000-note scale vault (a ranked search, three runs each): one at a time 3.8–4.3 s; 8, 16 and
+ *  32 at once all 1.1–1.5 s, so the smallest of them. */
+export const SEARCH_COUNT_READ_CONCURRENCY = 8;
 
 /** How often a running stdio process re-writes (touches) its own `instances/<pid>.json` (F5,
  *  `src/storage/local-peers.ts`) — an unref'd timer, so it never keeps the process alive on its
