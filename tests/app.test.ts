@@ -104,7 +104,13 @@ describe('GET /health', () => {
       publicUrl: 'https://brainstem.example.com/',
       mcpUrl: 'https://brainstem.example.com/mcp',
       tunnelMode: 'none',
-      vault: { notes: 0, reconciledAt: null, indexOverBudget: false, readOnly: false },
+      vault: {
+        notes: 0,
+        reconciledAt: null,
+        indexOverBudget: false,
+        readOnly: false,
+        indexCache: 'off', // no index cache wired: the public answer says only that
+      },
     });
     expect(typeof body.version).toBe('string');
   });

@@ -8,12 +8,7 @@ import { ConfigError, loadVaultConfig } from './config.ts';
 import { isMainModule } from './is-main.ts';
 import { createLogger, type Logger } from './logger.ts';
 import { createVaultServer } from './mcp/factory.ts';
-import {
-  createIndexCacheHandle,
-  type LocalCacheEnvDeps,
-  type LocalCacheFsDeps,
-  resolveLocalCacheDir,
-} from './storage/local-cache.ts';
+import { realIndexCacheDeps, wireIndexCache } from './storage/local-cache-wiring.ts';
 import { listOtherLivePeers, registerInstance, unregisterInstance } from './storage/local-peers.ts';
 import {
   type LocalStateDeps,
@@ -58,20 +53,6 @@ function localStateDeps(
       rename: (a, b) => fs.rename(a, b),
     },
     onVaultMismatch,
-  };
-}
-
-/** `LocalCacheEnvDeps & { fs }` built from the real filesystem and OS, mirroring
- *  `localStateDeps` above — the only place `src/storage/local-cache.ts`'s pure logic is wired to
- *  real I/O, so tests can inject their own instead. */
-function localCacheDeps(
-  env: Record<string, string | undefined>,
-): LocalCacheEnvDeps & { fs: LocalCacheFsDeps } {
-  return {
-    env,
-    platform: process.platform,
-    homedir: () => os.homedir(),
-    fs: { mkdir: (p, opts) => fs.mkdir(p, opts), realpath: (p) => fs.realpath(p) },
   };
 }
 
@@ -288,30 +269,20 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
     stateDir = resolved.dir;
   }
 
-  // The machine-local index cache (ADR 0008 amendment, phase 4): read-only mode may use and
-  // write it too — it lives outside the vault, so it writes nothing a read-only boot must avoid.
-  // Disabled outright by BRAINSTEM_INDEX_CACHE=off; otherwise a folder that cannot be created or
-  // written just means running without one, logged as a single warning line — unlike stateDir
-  // above, this is never a reason to exit (the cache is a hint, never a source). F1's containment
-  // check (never inside the vault, and never the vault inside the cache base — no exception here)
-  // lives inside resolveLocalCacheDir itself; a refusal there is just another `ok:false`.
-  let indexCacheHandle: ReturnType<typeof createIndexCacheHandle> | undefined;
-  if (env.BRAINSTEM_INDEX_CACHE !== 'off') {
-    try {
-      const resolvedCache = await resolveLocalCacheDir(vaultRealPath, localCacheDeps(env));
-      if (resolvedCache.ok) {
-        indexCacheHandle = createIndexCacheHandle(
-          resolvedCache.dir,
-          resolvedCache.key,
-          SERVER_INFO.version,
-        );
-      } else {
-        logger.warn({ reason: resolvedCache.error }, 'running without an index cache');
-      }
-    } catch (error) {
-      logger.warn({ err: error }, 'running without an index cache');
-    }
-  }
+  // The machine-local index cache (ADR 0008 amendment, phase 4), wired the same way the HTTP
+  // server wires it (src/storage/local-cache-wiring.ts): read-only mode may use and write it too
+  // — it lives outside the vault, so it writes nothing a read-only boot must avoid. Disabled
+  // outright by BRAINSTEM_INDEX_CACHE=off; otherwise a folder that cannot be created or written
+  // just means running without one, logged as a single warning line — unlike stateDir above,
+  // this is never a reason to exit (the cache is a hint, never a source). F1's containment check
+  // (never inside the vault, and never the vault inside the cache base — no exception here)
+  // lives inside resolveLocalCacheDir itself.
+  const indexCacheWiring = await wireIndexCache({
+    vaultPath: vaultRealPath,
+    serverVersion: SERVER_INFO.version,
+    logger,
+    deps: realIndexCacheDeps(env),
+  });
 
   // Once, at boot: a ripgrep shipped next to this entry (the Claude Desktop bundle) first, then
   // PATH.
@@ -332,15 +303,9 @@ export async function runStdioServer(opts: StdioMainOptions = {}): Promise<void>
       maxBinaryBytes: vaultConfig.maxBinaryBytes,
       reconcileMs: vaultConfig.reconcileMs,
       deferIndex: true,
-      indexCache: indexCacheHandle,
-      onIndexCacheSaved: (info) => {
-        logger.info(info, 'index cache saved');
-        // F3: a debug-level line, not a warning — those paths just get read from disk next boot.
-        if (info.racySkipped > 0) {
-          logger.debug({ racySkipped: info.racySkipped }, 'index cache save: skipped racy entries');
-        }
-      },
-      onIndexCacheSaveError: (reason) => logger.warn({ reason }, 'index cache save failed'),
+      indexCache: indexCacheWiring.indexCache,
+      onIndexCacheSaved: indexCacheWiring.onIndexCacheSaved,
+      onIndexCacheSaveError: indexCacheWiring.onIndexCacheSaveError,
       onIndexError: (error) => logger.error({ err: error }, 'background index build failed'),
       onReconcileError: () => logger.warn('index reconcile failed; the next pass will retry'),
       onWatchError: (error) => {

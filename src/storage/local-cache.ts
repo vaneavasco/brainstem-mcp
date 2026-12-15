@@ -8,8 +8,8 @@ import { pathsAreRelated, realpathOrClosestAncestor, vaultKey } from './local-st
 
 /**
  * A machine-local, per-vault cache of the frontmatter index (`src/vault/frontmatter-index.ts`),
- * used only by the stdio entrypoint (`src/stdio-main.ts`) to skip most of a large vault's read
- * cost on the second boot. **The cache is a hint, never a source**: `FrontmatterIndex.fill`
+ * used by both entry points (wired by `src/storage/local-cache-wiring.ts`) to skip most of a
+ * large vault's read cost on the next boot. **The cache is a hint, never a source**: `FrontmatterIndex.fill`
  * upserts a cached entry only when the file's current `size`/`modifiedAt` in this boot's own
  * listing match the cached entry exactly; every other path is read from disk as it would be
  * without a cache. The known blind spot — a file rewritten with the same size and the same
@@ -21,8 +21,8 @@ import { pathsAreRelated, realpathOrClosestAncestor, vaultKey } from './local-st
  * `~/Library/Caches/brainstem` on macOS, `%LOCALAPPDATA%\brainstem\Cache` on Windows), then the
  * same 16-hex `vaultKey` (`src/storage/local-state.ts`) the machine-local state folder uses, so
  * the two never drift apart on how a vault is identified. Unlike the state folder, a cache that
- * cannot be created or written is never fatal: the caller (`src/stdio-main.ts`) runs without one
- * and logs a single warning line instead of exiting.
+ * cannot be created or written is never fatal: the caller (`src/storage/local-cache-wiring.ts`)
+ * runs without one and logs a single warning line instead of exiting.
  */
 
 export interface LocalCacheEnvDeps {
@@ -39,10 +39,14 @@ export interface LocalCacheFsDeps {
   realpath(p: string): Promise<string>;
 }
 
-export type LocalCacheBaseDirResult = { ok: true; dir: string } | { ok: false; error: string };
+/** A refusal carries `error` (the full sentence, paths included) and `reason` (the same with no
+ *  path in it, for a log line: see `src/storage/local-cache-wiring.ts`). */
+export type LocalCacheBaseDirResult =
+  | { ok: true; dir: string }
+  | { ok: false; error: string; reason: string };
 export type LocalCacheDirResult =
   | { ok: true; dir: string; key: string }
-  | { ok: false; error: string };
+  | { ok: false; error: string; reason: string };
 
 function pathModule(platform: NodeJS.Platform): typeof pathPosix | typeof pathWin32 {
   return platform === 'win32' ? pathWin32 : pathPosix;
@@ -78,6 +82,7 @@ export function resolveBaseCacheDir(deps: LocalCacheEnvDeps): LocalCacheBaseDirR
       return {
         ok: false,
         error: `BRAINSTEM_CACHE_HOME must be an absolute path, got "${override}"`,
+        reason: 'BRAINSTEM_CACHE_HOME must be an absolute path',
       };
     }
     return { ok: true, dir: override };
@@ -86,8 +91,21 @@ export function resolveBaseCacheDir(deps: LocalCacheEnvDeps): LocalCacheBaseDirR
 }
 
 /**
+ * The cache's key for a vault: `vaultKey(vaultRealPath)`, or, when `BRAINSTEM_CACHE_VAULT_ID` is
+ * set, that id mixed in. In the Docker container the vault is always mounted at `/vault`, so the
+ * real path alone would give every vault the same key; `compose.yaml` passes the host's vault
+ * path as the id, and switching the instance to another vault starts a new cache. Unset (the
+ * stdio server, `npm run dev`), the key is exactly the state folder's.
+ */
+function cacheKey(vaultRealPath: string, env: Record<string, string | undefined>): string {
+  const id = env.BRAINSTEM_CACHE_VAULT_ID;
+  // NUL cannot occur in a path, so no (path, id) pair spells another one.
+  return id ? vaultKey(`${vaultRealPath}\0${id}`) : vaultKey(vaultRealPath);
+}
+
+/**
  * Resolves (and creates, mode 0700) the machine-local index-cache folder for the vault whose
- * *real* path is `vaultRealPath`: `<base>/<vaultKey(vaultRealPath)>/`. Never falls back to the
+ * *real* path is `vaultRealPath`: `<base>/<key>/`, the key from `cacheKey` above. Never falls back to the
  * vault itself or to the OS temp dir. Unlike `resolveLocalStateDir`, a failure here is never
  * fatal for the caller — the cache is optional; `ok: false` just means "run without one".
  *
@@ -104,7 +122,7 @@ export async function resolveLocalCacheDir(
   const base = resolveBaseCacheDir(deps);
   if (!base.ok) return base;
   const mod = pathModule(deps.platform);
-  const key = vaultKey(vaultRealPath);
+  const key = cacheKey(vaultRealPath, deps.env);
   const dir = mod.join(base.dir, key);
 
   // See resolveLocalStateDir's identical check: comparing the BASE (not the per-vault `dir`)
@@ -118,6 +136,9 @@ export async function resolveLocalCacheDir(
         `the machine-local index-cache folder "${dir}" is inside (or equal to) the vault ` +
         `"${vaultRealPath}" — tools would list, read and search the server’s own cache; set ` +
         'BRAINSTEM_CACHE_HOME to a folder outside the vault',
+      reason:
+        'the index-cache folder would be inside the vault, or the vault inside it; set ' +
+        'BRAINSTEM_CACHE_HOME to a folder outside the vault',
     };
   }
 
@@ -129,9 +150,17 @@ export async function resolveLocalCacheDir(
       error: `could not create the local index-cache folder "${dir}": ${
         error instanceof Error ? error.message : String(error)
       }`,
+      reason: `the index-cache folder could not be created (${errorCodeOf(error)})`,
     };
   }
   return { ok: true, dir, key };
+}
+
+/** A file-system error's `code`, the only part of it that is safe to log (its message carries
+ *  the path); `unknown` when it has none. */
+export function errorCodeOf(error: unknown): string {
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  return typeof code === 'string' ? code : 'unknown';
 }
 
 /** `index-v<SCHEMA>.ndjson` — the schema number is in the file name (not just the header) so two
@@ -439,7 +468,7 @@ export async function loadIndexCache(
   return { entries, validCount, skippedCount };
 }
 
-/** Default time budget for a save; the shutdown path (`src/stdio-main.ts`) passes a tighter one. */
+/** Default time budget for a save; the save on close (`VaultRuntime.close()`) passes a tighter one. */
 export const DEFAULT_SAVE_BUDGET_MS = 30_000;
 /** Bytes buffered before one `write()` call — keeps a 40,000-entry save to a handful of syscalls
  *  instead of one per line. */
@@ -472,6 +501,8 @@ export interface SaveResult {
   ok: boolean;
   /** Set when `ok` is false: why the save was abandoned or failed. Never thrown. */
   reason?: string;
+  /** Set when the save failed on a file-system error: that error's code (`errorCodeOf`). */
+  errorCode?: string;
   durationMs: number;
   /** Entries left out for looking "racily clean" (F3) — present only when `ok` is true (an
    *  abandoned/failed save writes nothing at all, racy or not). */
@@ -550,10 +581,15 @@ export async function saveIndexCache(
   const racyCutoffMs = writtenAt.getTime() - INDEX_CACHE_RACY_WINDOW_MS;
 
   let handle: FileHandle | undefined;
-  const abandon = async (reason: string): Promise<SaveResult> => {
+  const abandon = async (reason: string, errorCode?: string): Promise<SaveResult> => {
     if (handle) await handle.close().catch(() => {});
     await fsp.rm(tmp, { force: true }).catch(() => {});
-    return { ok: false, reason, durationMs: Date.now() - started };
+    return {
+      ok: false,
+      reason,
+      ...(errorCode !== undefined ? { errorCode } : {}),
+      durationMs: Date.now() - started,
+    };
   };
 
   let racySkipped = 0;
@@ -606,7 +642,10 @@ export async function saveIndexCache(
       unsafeNumberSkipped,
     };
   } catch (error) {
-    return await abandon(error instanceof Error ? error.message : String(error));
+    return await abandon(
+      error instanceof Error ? error.message : String(error),
+      errorCodeOf(error),
+    );
   }
 }
 
@@ -629,9 +668,10 @@ export interface IndexCacheHandle {
 }
 
 /** Binds a resolved cache folder + vault key to the two calls `createLocalRuntime` needs — the
- *  one place `src/stdio-main.ts` has to wire up, instead of repeating `loadIndexCache`/
- *  `saveIndexCache`'s argument lists at every call site (and in every test that wants a real
- *  cache instead of a hand-rolled fake). */
+ *  one place `src/storage/local-cache-wiring.ts` has to wire up, instead of repeating
+ *  `loadIndexCache`/`saveIndexCache`'s argument lists at every call site (and in every test that
+ *  wants a real cache instead of a hand-rolled fake). A failed write's `reason` names the error's
+ *  code, never the message (which carries the file's path): the reason is logged. */
 export function createIndexCacheHandle(
   dir: string,
   key: string,
@@ -642,7 +682,14 @@ export function createIndexCacheHandle(
       const result = await loadIndexCache(dir, key);
       return { entries: result.entries, rejected: result.rejected, skipped: result.skippedCount };
     },
-    save: (entries, count, opts) =>
-      saveIndexCache(dir, entries, count, key, { serverVersion, budgetMs: opts?.budgetMs }),
+    save: async (entries, count, opts) => {
+      const result = await saveIndexCache(dir, entries, count, key, {
+        serverVersion,
+        budgetMs: opts?.budgetMs,
+      });
+      return result.errorCode === undefined
+        ? result
+        : { ...result, reason: `the cache file could not be written (${result.errorCode})` };
+    },
   };
 }

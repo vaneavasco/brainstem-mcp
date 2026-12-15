@@ -95,7 +95,7 @@ export const MIN_RECONCILE_MS = 10_000;
  *  weren't refreshed. Below this, the existing cache is left as it is until something else
  *  triggers a save (an hourly tick, or a clean shutdown with a changed index). */
 export const INDEX_CACHE_STALE_FRACTION = 0.01;
-/** How often a warm, still-running stdio server rewrites its index cache if anything changed
+/** How often a warm, still-running server (either entry point) rewrites its index cache if anything changed
  *  since the last save — an unref'd timer, so it never keeps the process alive on its own. */
 export const INDEX_CACHE_HOURLY_SAVE_MS = 60 * 60 * 1000;
 /** A save that had to leave just-modified entries out (the 3 s racy window in local-cache.ts) is
@@ -103,13 +103,19 @@ export const INDEX_CACHE_HOURLY_SAVE_MS = 60 * 60 * 1000;
 export const INDEX_CACHE_RACY_RESAVE_MS = 4_000;
 /** Time budget for the index-cache save attempted during shutdown (`VaultRuntime.close()`):
  *  shorter than the background default (`DEFAULT_SAVE_BUDGET_MS` in local-cache.ts, 30 s) because
- *  `src/stdio-main.ts` gives the whole shutdown sequence only SHUTDOWN_TIMEOUT_MS (10 s) — this
- *  leaves headroom for draining calls and closing the transport around it. Measured
+ *  `src/stdio-main.ts` gives the whole shutdown sequence only SHUTDOWN_TIMEOUT_MS (10 s), and the
+ *  HTTP server `HTTP_SHUTDOWN_TIMEOUT_MS` (10 s, below), inside Docker's own stop grace (10 s by
+ *  default) — this leaves headroom for draining calls and closing the transport around it. A save
+ *  cut short anyway leaves the previous cache file as it was: the new one replaces it by rename
+ *  only (`tests/compose-env.test.ts` keeps these numbers in that order). Measured
  *  (`tests/scale/vault.scale.ts`): saving the 40,000-note scale vault's cache (~75 MiB, 40,001
  *  entries) took ~386 ms on the machine this was developed on; 5 s is generous margin for a
  *  slower disk, not a number this vault needs.
  */
 export const INDEX_CACHE_SHUTDOWN_SAVE_BUDGET_MS = 5_000;
+/** The HTTP server's hard exit once a stop began (`src/main.ts`): the server stops listening,
+ *  then the runtime closes (with its index-cache save) inside this. */
+export const HTTP_SHUTDOWN_TIMEOUT_MS = 10_000;
 /**
  * A shutdown save is skipped outright (not even attempted) when the shutdown reason is a dead
  * client (the other end of the pipe is already gone — nobody is waiting on this session again

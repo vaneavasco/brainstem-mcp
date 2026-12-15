@@ -8,6 +8,8 @@ import { StoreCorruptError } from './auth/store/types.ts';
 import { ConfigError, loadConfig } from './config.ts';
 import { createLogger } from './logger.ts';
 import { startServer } from './server.ts';
+import { HTTP_SHUTDOWN_TIMEOUT_MS } from './storage/limits.ts';
+import { realIndexCacheDeps, wireIndexCache } from './storage/local-cache-wiring.ts';
 import { locateRipgrep, pathRipgrepWarning } from './storage/ripgrep-locate.ts';
 import { scanLeftoverJournals } from './storage/transaction.ts';
 import { waitForPublicUrl, watchPublicUrl } from './tunnel/public-url-file.ts';
@@ -17,7 +19,8 @@ import {
   ripgrepAbsentInstructionsNote,
   writeInstructionsTemplateIfMissing,
 } from './vault/instructions.ts';
-import { createLocalRuntime, watchReportOf } from './vault/runtime.ts';
+import { createLocalRuntime, indexCacheHealth, watchReportOf } from './vault/runtime.ts';
+import { SERVER_INFO } from './version.ts';
 
 const PUBLIC_URL_WAIT_TIMEOUT_MS = 120_000;
 const PUBLIC_URL_WAIT_POLL_MS = 1_000;
@@ -104,6 +107,17 @@ async function main(): Promise<void> {
   const ripgrep = await locateRipgrep();
   const ripgrepMs = Date.now() - probeStarted;
 
+  // The machine-local index cache, wired as the stdio server wires it: a restart (and every
+  // `./brainstem update`) starts from it instead of reading every note. Under Docker its folder is
+  // the `brainstem-cache` volume (compose.yaml), never the vault. Off with BRAINSTEM_INDEX_CACHE=off;
+  // a folder that cannot be used means one warning and a start without it.
+  const indexCacheWiring = await wireIndexCache({
+    vaultPath: config.storage.vaultPath,
+    serverVersion: SERVER_INFO.version,
+    logger,
+    deps: realIndexCacheDeps(process.env),
+  });
+
   const runtime = await createLocalRuntime({
     vaultPath: config.storage.vaultPath,
     ripgrepPath: ripgrep.location?.path ?? null,
@@ -112,6 +126,9 @@ async function main(): Promise<void> {
     stateDir,
     maxBinaryBytes: config.maxBinaryBytes,
     reconcileMs: config.reconcileMs,
+    indexCache: indexCacheWiring.indexCache,
+    onIndexCacheSaved: indexCacheWiring.onIndexCacheSaved,
+    onIndexCacheSaveError: indexCacheWiring.onIndexCacheSaveError,
     onIndexOverBudget: (state) =>
       logger.warn(
         state,
@@ -132,7 +149,11 @@ async function main(): Promise<void> {
     },
   });
   logger.info(
-    { vaultPath: config.storage.vaultPath, indexed: runtime.index.size() },
+    {
+      vaultPath: config.storage.vaultPath,
+      indexed: runtime.index.size(),
+      indexCache: indexCacheHealth(runtime.indexCacheStats()),
+    },
     'vault runtime ready',
   );
 
@@ -238,6 +259,7 @@ async function main(): Promise<void> {
         notes: () => runtime.index.size(),
         reconciledAt: () => runtime.index.reconciledAt,
         indexOverBudget: () => runtime.index.byteSize() > runtime.index.budgetBytes,
+        indexCache: () => indexCacheHealth(runtime.indexCacheStats()),
         instructions: () => instructions.get().then((text) => `${text}${regexNote}`),
         ripgrep,
       },
@@ -292,7 +314,9 @@ async function main(): Promise<void> {
     clearInterval(sweepTimer);
     if (heartbeatTimer) clearInterval(heartbeatTimer);
     stopWatch?.();
-    const timer = setTimeout(() => process.exit(1), 10_000);
+    // runtime.close() saves the index cache within its own, shorter budget
+    // (INDEX_CACHE_SHUTDOWN_SAVE_BUDGET_MS); a save cut by this exit leaves the previous file.
+    const timer = setTimeout(() => process.exit(1), HTTP_SHUTDOWN_TIMEOUT_MS);
     running
       .close()
       .then(() => runtime.close())

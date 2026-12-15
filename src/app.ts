@@ -8,7 +8,7 @@ import type { Config } from './config.ts';
 import type { Logger } from './logger.ts';
 import { createVaultServer } from './mcp/factory.ts';
 import type { RipgrepProbe } from './storage/ripgrep-locate.ts';
-import type { RuntimeResolver } from './vault/runtime.ts';
+import type { IndexCacheHealth, RuntimeResolver } from './vault/runtime.ts';
 import { SERVER_INFO } from './version.ts';
 
 export interface AppBundle {
@@ -53,6 +53,9 @@ export interface AppExtras {
   /** Whether the index is over its size budget. /health is public, so it says only that: the
    *  sizes themselves are in brainstem_ping, behind the bearer gate. */
   indexOverBudget?: () => boolean;
+  /** Whether this start used the index cache (`indexCacheHealth`). /health is public, so it
+   *  says only that; the counts are in brainstem_ping. Absent: `off`. */
+  indexCache?: () => IndexCacheHealth;
   /** Per-connection MCP `instructions`; see `FactoryDeps.instructions`. */
   instructions?: () => Promise<string>;
   /** The entry point's ripgrep probe; see `FactoryDeps.ripgrep`. */
@@ -107,6 +110,7 @@ export function createApp(
         reconciledAt: extras.reconciledAt?.()?.toISOString() ?? null,
         indexOverBudget: extras.indexOverBudget?.() ?? false,
         readOnly: config.readOnly,
+        indexCache: extras.indexCache?.() ?? 'off',
       },
     });
   });
