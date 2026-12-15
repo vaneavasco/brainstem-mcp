@@ -6,7 +6,7 @@ import {
   MAX_SEARCH_LINES_PER_FILE,
   MAX_SEARCH_RANK_STATS,
 } from '../../src/storage/limits.ts';
-import { rankedHint } from '../../src/tools/search.ts';
+import { rankedHint } from '../../src/tools/search-ranked.ts';
 import { TEST_RIPGREP } from '../helpers/ripgrep.ts';
 import { type Harness, startHarness, text } from './harness.ts';
 
