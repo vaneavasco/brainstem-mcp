@@ -27,6 +27,10 @@ import { TEST_RIPGREP } from '../helpers/ripgrep.ts';
  * filesystem can be meaningfully slower than a workstation's local disk at that specific thing.
  * `vault_search`'s own advice (tags/where/glob to narrow candidates first) is the real answer to
  * a slow full-vault scan; this test measures the unscoped worst case on purpose.
+ *
+ * Three runs on the development machine (2026-12-15): the four patterns that read every file
+ * 3.43–3.57 s each, the dates 0.46–0.49 s (they reach the 2,000-hit limit early), `(a+)+b`
+ * 8.2–9.2 s. Each ceiling is over three times the slowest of those: 15 s, 5 s and 30 s.
  */
 const NOTES = 40_000;
 const FOLDERS = 200;
@@ -103,18 +107,18 @@ interface PatternCase {
 }
 
 const PATTERNS: PatternCase[] = [
-  { name: 'literal ("invoice")', pattern: 'invoice', maxMs: 20_000, minHits: 1 },
-  { name: 'colou?r (optional char)', pattern: 'colou?r', maxMs: 20_000 },
+  { name: 'literal ("invoice")', pattern: 'invoice', maxMs: 15_000, minHits: 1 },
+  { name: 'colou?r (optional char)', pattern: 'colou?r', maxMs: 15_000 },
   {
     name: 'dates (\\d{4}-\\d{2}-\\d{2})',
     pattern: '\\d{4}-\\d{2}-\\d{2}',
-    maxMs: 20_000,
+    maxMs: 5_000,
     minHits: 1,
   },
   {
     name: 'email-like',
     pattern: '[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}',
-    maxMs: 20_000,
+    maxMs: 15_000,
     minHits: 1,
   },
   // No derivable required literal ('a' alone is far too common to filter anything): this is the
@@ -123,7 +127,7 @@ const PATTERNS: PatternCase[] = [
   {
     name: 'invoice-or-receipt (real example)',
     pattern: '(invoice|receipt)[- ]?(number|no\\.?)\\s*[0-9]{3,}',
-    maxMs: 20_000,
+    maxMs: 15_000,
     minHits: 1,
   },
 ];
@@ -167,11 +171,12 @@ describe(`regex search (builtin engine, no ripgrep) over ${NOTES} notes`, () => 
 /**
  * The count pass a ranked vault_search (`sort` "relevance" or "recent") runs first, over the whole
  * vault, with no limit: a rare word and a word on two lines of every note (the title and the
- * heading). Measured on the development machine, three runs each while other test runs shared it
- * (2026-12-15): ripgrep 44–50 ms for the rare word and 156–173 ms for the word in every note; the
- * builtin engine 1.09–1.16 s for either (it reads every file, SEARCH_COUNT_READ_CONCURRENCY at a
- * time; one at a time it took 3.5–3.9 s). The ceilings are over three times the slowest of those
- * (about eleven times for ripgrep, five for builtin), for a shared CI runner.
+ * heading). Measured on the development machine, three runs each (2026-12-15, the full scale run
+ * alone on the machine): ripgrep 47–49 ms for the rare word and 153–168 ms for the word in every
+ * note; the builtin engine 1.05–1.13 s for either (it reads every file,
+ * SEARCH_COUNT_READ_CONCURRENCY at a time; one at a time it took 3.5–3.9 s). The ceilings are over
+ * three times the slowest of those (about twelve times for ripgrep, five for builtin), for a
+ * shared CI runner.
  */
 const COUNT_CEILING_MS = { ripgrep: 2_000, builtin: 6_000 };
 

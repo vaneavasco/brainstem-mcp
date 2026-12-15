@@ -4,15 +4,16 @@ import { type Harness, startHarness } from '../tools/harness.ts';
 
 // What the tool list puts in front of the model in every conversation: each tool's name, its
 // description and its input schema (output schemas are not part of the tool definition the model
-// gets, so they are not counted). Measured 2026-12-15 through this harness: 34,467 characters
-// over 32 tools; the whole tools/list JSON, output schemas included, is 61,538. Raising a limit
-// is a deliberate act: this text is sent to the model in every conversation.
-// Measured 34,467 plus 3 percent.
+// gets, so they are not counted). Measured 2026-12-15 through this harness, on the merged v0.11.0
+// code: 34,467 characters over 32 tools; the whole tools/list JSON, output schemas included, is
+// 61,693 (61,538 before brainstem_ping's output schema gained index.workers). Raising a limit is a
+// deliberate act: this text is sent to the model in every conversation.
+// Measured 34,467 plus 3 percent, rounded up.
 const MAX_TOTAL_CHARS = 35_502;
 const MAX_TOOL_CHARS = 6_000;
 // JSON.stringify of the whole tools/list `tools` array, output schemas included. Measured
-// 61,538 plus 3 percent.
-const MAX_LIST_JSON_CHARS = 63_385;
+// 61,693 plus 3 percent, rounded up.
+const MAX_LIST_JSON_CHARS = 63_544;
 
 let h: Harness;
 beforeAll(async () => {
