@@ -104,8 +104,12 @@ jobs:
             echo "VAULT_PATH=$GITHUB_WORKSPACE/vault-dev"
             echo "HOST_UID=$(id -u)"
             echo "HOST_GID=$(id -g)"
+            echo "VAULT_INDEX_WORKERS=2"
           } > .env
-          mkdir -p vault-dev
+          # a few notes before the first start, so its index fill has something to read on the
+          # two workers the smoke then expects
+          mkdir -p vault-dev/seed
+          for i in 1 2 3; do printf -- '---\ntype: seed\n---\n# Seed %s\n' "$i" > "vault-dev/seed/n$i.md"; done
       - run: docker compose up -d --build
       # `up -d` returns as soon as the container starts, not when the server listens.
       - name: Wait for /health
@@ -116,6 +120,8 @@ jobs:
           done
           echo "app never answered /health"; exit 1
       - run: bash scripts/docker-smoke.sh
+        env:
+          SMOKE_EXPECT_INDEX_WORKERS: 2
       - if: failure()
         run: docker compose logs app
       - if: always()
