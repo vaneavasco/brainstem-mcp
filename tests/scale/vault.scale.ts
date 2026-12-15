@@ -19,7 +19,8 @@ import { type Harness, startHarness } from '../tools/harness.ts';
  * It asserts what this seed measures, with about 1.4x of headroom on memory (time bounds are loose:
  * a CI runner is several times slower than a workstation):
  *   index    ~2.0 KB serialized per note                          → under 2.8 KB
- *   memory   ~3.4 KB of heap per note, ~6.7 KB with the graph     → under 4.8 KB and 8 KB
+ *   memory   ~3.4 KB of heap per note, ~4.8 KB with the graph     → under 4.8 KB and 5.95 KB
+ *   the graph alone ~1.45 KB per note                             → under 1.82 KB
  *   heap / serialized ~1.7                                        → under 2.5
  *   build    17–28 s                                              → under 240 s
  *   idle reconcile pass 2–5 s, re-reads nothing                   → under 30 s, 0 changes
@@ -445,12 +446,15 @@ describe(`a vault of ${NOTES} notes`, () => {
     expect(m.notes).toBe(NOTES + 1);
     expect(m.buildMs).toBeLessThan(240_000);
     // Bounds sit about 1.4x above what this seed measures (2.0 KB serialized, 3.4 KB of heap),
-    // except the graph's: 6.7 KB with the incremental graph, so 8 KB leaves only about 1.19x.
-    // With the copy in FrontmatterIndex.fromNote disabled the same seed measures 11.4 KB and
+    // except the graph's, 1.25x: 4,753 B/note with the incremental graph and 1,449 B/note for
+    // the graph alone, in three runs each (6,733 and 3,426 before the link tables kept
+    // resolutions and sources instead of a record per link, ADR 0010's amendment).
+    // With the copy in FrontmatterIndex.fromNote disabled the same seed measured 11.4 KB and
     // 13.9 KB, so the retention bug fails all three heap assertions.
     expect(perNote(m.indexBytes)).toBeLessThan(2_800);
     expect(perNote(m.indexHeap)).toBeLessThan(4_800);
-    expect(perNote(m.withGraphHeap)).toBeLessThan(8_000);
+    expect(perNote(m.withGraphHeap)).toBeLessThan(5_950);
+    expect(perNote(m.withGraphHeap - m.indexHeap)).toBeLessThan(1_820);
     expect(m.indexHeap / m.indexBytes).toBeLessThan(2.5);
     expect(m.pass).toMatchObject({ refreshed: 0, removed: 0, added: 0 });
     expect(m.pass.durationMs).toBeLessThan(30_000);

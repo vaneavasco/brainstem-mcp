@@ -119,16 +119,18 @@ function isIsoDateString(v: unknown): v is string {
   return typeof v === 'string' && ISO_DATE_RE.test(v);
 }
 
+/** How many of this entry's links resolve (embeds and repeats counted). */
+function resolvedOutgoingCount(entry: IndexEntry, graph: VaultGraph): number {
+  let count = 0;
+  for (const r of graph.resolutionsOf(entry.path)) if (r.status === 'resolved') count += 1;
+  return count;
+}
+
 /** Unique, sorted target paths this entry resolves to (embeds and repeats collapsed). */
 function resolvedOutgoingPaths(entry: IndexEntry, graph: VaultGraph): string[] {
-  return [
-    ...new Set(
-      graph
-        .outgoing(entry.path)
-        .filter((rl) => rl.resolution.status === 'resolved')
-        .map((rl) => (rl.resolution as { status: 'resolved'; path: string }).path),
-    ),
-  ].sort();
+  const targets = new Set<string>();
+  for (const r of graph.resolutionsOf(entry.path)) if (r.status === 'resolved') targets.add(r.path);
+  return [...targets].sort();
 }
 
 /**
@@ -162,11 +164,11 @@ export function fieldValue(entry: IndexEntry, graph: VaultGraph, field: string):
     case 'tags':
       return entry.tags;
     case 'backlinks':
-      return graph.backlinks(entry.path).length;
+      return graph.backlinkCount(entry.path);
     case 'outgoing':
-      return graph.outgoing(entry.path).filter((rl) => rl.resolution.status === 'resolved').length;
+      return resolvedOutgoingCount(entry, graph);
     case 'backlinkPaths':
-      return [...new Set(graph.backlinks(entry.path).map((b) => b.source))].sort();
+      return graph.backlinkSources(entry.path);
     case 'outgoingPaths':
       return resolvedOutgoingPaths(entry, graph);
     default:

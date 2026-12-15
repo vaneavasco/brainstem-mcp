@@ -156,6 +156,31 @@ describe('vault_links', () => {
     expect(body.embeds[0]?.context).toContain('![[c]]');
   });
 
+  it('lists embeds in backlink order, across sources that mix embeds and plain links', async () => {
+    await h.call('vault_write', { path: 't.md', content: 'target' });
+    await h.call('vault_write', { path: 'z.md', content: '![[t]]\n[[t]]\n![[t]]' });
+    await h.call('vault_write', { path: 'k.md', content: '[[t]]\n![[t]]' });
+    await h.call('vault_write', { path: 'p.md', content: '[[t]]' });
+    const r = await h.call('vault_links', { path: 't.md', include: ['backlinks', 'embeds'] });
+    expect(r.isError).toBeFalsy();
+    const body = r.structuredContent as LinksResult;
+    const at = (hits: ContextHit[]) => hits.map((x) => [x.path, x.line]);
+    expect(at(body.backlinks)).toEqual([
+      ['k.md', 1],
+      ['k.md', 2],
+      ['p.md', 1],
+      ['z.md', 1],
+      ['z.md', 2],
+      ['z.md', 3],
+    ]);
+    expect(at(body.embeds)).toEqual([
+      ['k.md', 2],
+      ['z.md', 1],
+      ['z.md', 3],
+    ]);
+    expect(body.total).toMatchObject({ backlinks: 6, embeds: 3 });
+  });
+
   it('finds unlinked mentions by basename and alias, excluding notes that already link', async () => {
     const r = await h.call('vault_links', { path: 'b.md', include: ['unlinkedMentions'] });
     expect(r.isError).toBeFalsy();
