@@ -443,8 +443,8 @@ export function buildProgram(
       // A source checkout without ripgrep fetches the pinned release once, before the server
       // starts (stderr only; a failure never stops the server). A dynamic import: the Docker image
       // and the bundle never reach it.
-      const { ensureHostRipgrep } = await import('./ripgrep-fetch.ts');
-      await ensureHostRipgrep({
+      const { tryEnsureHostRipgrep } = await import('./ripgrep-fetch.ts');
+      await tryEnsureHostRipgrep({
         vendorDir: checkoutVendorDir,
         env: process.env,
         now: Date.now,

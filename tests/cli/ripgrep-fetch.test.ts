@@ -10,6 +10,7 @@ import {
   type EnsureRipgrepDeps,
   ensureHostRipgrep,
   readFetchFailure,
+  tryEnsureHostRipgrep,
 } from '../../src/cli/ripgrep-fetch.ts';
 import type { RipgrepProbe } from '../../src/storage/ripgrep-locate.ts';
 
@@ -240,6 +241,54 @@ describe('ensureHostRipgrep', () => {
     );
     expect(out).toBe('skipped');
     expect(warnings).toEqual([]);
+  });
+
+  it('a marker that cannot be removed still answers fetched', async () => {
+    // A directory in the marker's place: rm without recursive fails on every platform.
+    await fs.mkdir(marker(), { recursive: true });
+    expect(await ensureHostRipgrep(deps())).toBe('fetched');
+    expect(await fs.readFile(binary(), 'utf8')).toBe('file rg');
+  });
+
+  it('a marker dated in the future does not block an attempt', async () => {
+    await fs.mkdir(vendorDir, { recursive: true });
+    await fs.writeFile(marker(), `${new Date(NOW + 24 * HOUR).toISOString()}\n`);
+    expect(await ensureHostRipgrep(deps())).toBe('fetched');
+  });
+
+  it('a bundled binary that is there but cannot run is skipped, with one line and no fetch', async () => {
+    let called = false;
+    const out = await ensureHostRipgrep(
+      deps({
+        locate: async () => ({ location: null, bundledError: 'EACCES' }),
+        fetchArchive: async () => {
+          called = true;
+          return new Uint8Array();
+        },
+      }),
+    );
+    expect(out).toBe('skipped');
+    expect(called).toBe(false);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('EACCES');
+    expect(warnings[0]).not.toMatch(/fetching|ready/);
+    expect(warnings[0]).not.toContain(dir);
+  });
+
+  describe('tryEnsureHostRipgrep', () => {
+    it('hands back the answer of ensureHostRipgrep', async () => {
+      expect(await tryEnsureHostRipgrep(deps(), async () => 'present')).toBe('present');
+      expect(warnings).toEqual([]);
+    });
+
+    it('never throws: a throw becomes one stderr line and a failed answer', async () => {
+      const out = await tryEnsureHostRipgrep(deps(), async () => {
+        throw new Error('boom');
+      });
+      expect(out).toBe('failed');
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain('boom');
+    });
   });
 
   it('readFetchFailure reads the marker time, or null', async () => {

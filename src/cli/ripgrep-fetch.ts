@@ -84,15 +84,25 @@ function reasonOf(err: unknown): string {
 export async function ensureHostRipgrep(deps: EnsureRipgrepDeps): Promise<EnsureRipgrepResult> {
   const { vendorDir, warn } = deps;
   const locate = deps.locate ?? (() => locateRipgrep({ vendorDir, env: deps.env }));
-  if ((await locate()).location) return 'present';
+  const found = await locate();
+  if (found.location) return 'present';
   if (deps.env[FETCH_OPT_OUT_VAR] === '1') return 'skipped';
+  if (found.bundledError) {
+    // A binary is there but does not run: a download would change nothing (`doctor` says the same).
+    warn(
+      `brainstem: the ripgrep in vendor/ could not be run (${found.bundledError}); leaving it as it is`,
+    );
+    return 'skipped';
+  }
 
   const script =
     deps.vendorScript ?? path.join(import.meta.dirname, '..', '..', 'scripts', 'ripgrep-vendor.ts');
   if (!existsSync(script)) return 'skipped';
 
   const failedAt = await readFetchFailure(vendorDir);
-  if (failedAt && deps.now() - failedAt.getTime() < RETRY_AFTER_MS) return 'skipped';
+  // A marker dated in the future (clock skew, a hand edit) counts as expired.
+  const age = failedAt ? deps.now() - failedAt.getTime() : null;
+  if (age !== null && age >= 0 && age < RETRY_AFTER_MS) return 'skipped';
 
   const marker = path.join(vendorDir, FETCH_FAILED_MARKER);
   const fail = async (reason: string): Promise<'failed'> => {
@@ -152,7 +162,28 @@ export async function ensureHostRipgrep(deps: EnsureRipgrepDeps): Promise<Ensure
   } finally {
     clearTimeout(timer);
   }
-  await fs.rm(marker, { force: true });
+  try {
+    await fs.rm(marker, { force: true });
+  } catch {
+    // A marker that cannot be removed (antivirus, a lock) must not turn a fetched ripgrep into a
+    // failure; it only spares a retry, and the binary is found first on the next start.
+  }
   warn(`brainstem: ripgrep ${vendor.RIPGREP_VERSION} ready in vendor/ripgrep/${target}`);
   return 'fetched';
+}
+
+/**
+ * What the `stdio` action calls: `ensureHostRipgrep`, but whatever happens the server still
+ * starts. A throw becomes one stderr line (never stdout) and `'failed'`.
+ */
+export async function tryEnsureHostRipgrep(
+  deps: EnsureRipgrepDeps,
+  ensure: (d: EnsureRipgrepDeps) => Promise<EnsureRipgrepResult> = ensureHostRipgrep,
+): Promise<EnsureRipgrepResult> {
+  try {
+    return await ensure(deps);
+  } catch (err) {
+    deps.warn(`brainstem: the ripgrep fetch stopped (${reasonOf(err)}); starting anyway`);
+    return 'failed';
+  }
 }
