@@ -7,8 +7,13 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { IndexEntry } from '../../src/vault/frontmatter-index.ts';
-import { createLocalRuntime, type IndexCacheOption } from '../../src/vault/runtime.ts';
+import { createIndexCacheHandle } from '../../src/storage/local-cache.ts';
+import { INDEX_CACHE_SCHEMA, type IndexEntry } from '../../src/vault/frontmatter-index.ts';
+import {
+  createLocalRuntime,
+  type IndexCacheOption,
+  indexCacheHealth,
+} from '../../src/vault/runtime.ts';
 
 let root: string;
 const NOTES = 40;
@@ -65,7 +70,7 @@ async function waitFor(cond: () => boolean, timeoutMs = 3000): Promise<void> {
 }
 
 describe('createLocalRuntime without an indexCache option', () => {
-  it('indexCacheStats() is undefined — the HTTP server, and any boot that never wires one, is unaffected', async () => {
+  it('indexCacheStats() is undefined, and the cache reports "off": a boot that never wires one is unaffected', async () => {
     const runtime = await createLocalRuntime({
       vaultPath: root,
       ripgrepPath: null,
@@ -73,6 +78,7 @@ describe('createLocalRuntime without an indexCache option', () => {
     });
     try {
       expect(runtime.indexCacheStats()).toBeUndefined();
+      expect(indexCacheHealth(runtime.indexCacheStats())).toBe('off');
     } finally {
       await runtime.close();
     }
@@ -442,6 +448,198 @@ describe('createLocalRuntime({ deferIndex: true, indexCache })', () => {
       expect(errors).toEqual(['disk full (example)']);
     } finally {
       await runtime.close();
+    }
+  });
+});
+
+/** Wraps the real adapter so a test can count the notes the fill read from disk. */
+function countingAdapter(): {
+  createAdapter: NonNullable<Parameters<typeof createLocalRuntime>[0]['createAdapter']>;
+  readPaths: string[];
+} {
+  const readPaths: string[] = [];
+  return {
+    readPaths,
+    createAdapter: async (...args) => {
+      const { LocalFSAdapter } = await import('../../src/storage/local-fs.ts');
+      const adapter = await LocalFSAdapter.create(...args);
+      const batchRead = adapter.batchRead.bind(adapter);
+      adapter.batchRead = async (paths) => {
+        readPaths.push(...paths);
+        return batchRead(paths);
+      };
+      return adapter;
+    },
+  };
+}
+
+async function coldEntries(): Promise<Map<string, IndexEntry>> {
+  const cold = await createLocalRuntime({ vaultPath: root, ripgrepPath: null, reconcileMs: 0 });
+  try {
+    return new Map(cold.index.all().map((e) => [e.path, e]));
+  } finally {
+    await cold.close();
+  }
+}
+
+describe('createLocalRuntime({ deferIndex: false, indexCache }): the blocking boot', () => {
+  it('takes every note from an accurate cache and reads none from disk', async () => {
+    const fake = fakeIndexCache({ entries: await coldEntries() });
+    const counting = countingAdapter();
+    const runtime = await createLocalRuntime({
+      vaultPath: root,
+      ripgrepPath: null,
+      reconcileMs: 0,
+      indexCache: fake.cache,
+      indexCacheSaveIntervalMs: 0,
+      createAdapter: counting.createAdapter,
+    });
+    try {
+      expect(counting.readPaths).toEqual([]);
+      expect(fake.loadCalls).toBe(1);
+      expect(runtime.indexCacheStats()).toEqual({
+        used: true,
+        entriesFromCache: NOTES,
+        entriesRead: 0,
+        skipped: 0,
+      });
+      expect(indexCacheHealth(runtime.indexCacheStats())).toBe('used');
+      expect(runtime.index.size()).toBe(NOTES);
+      expect(runtime.indexState()).toEqual({ ready: true, done: NOTES, total: NOTES });
+      expect(fake.saveCalls).toHaveLength(0); // the cache was already accurate
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it('fills from disk when there is no cache, and saves once before it returns', async () => {
+    const fake = fakeIndexCache({ entries: null });
+    const runtime = await createLocalRuntime({
+      vaultPath: root,
+      ripgrepPath: null,
+      reconcileMs: 0,
+      indexCache: fake.cache,
+      indexCacheSaveIntervalMs: 0,
+    });
+    try {
+      expect(fake.saveCalls).toEqual([{ count: NOTES, budgetMs: undefined }]);
+      expect(runtime.indexCacheStats()).toEqual({
+        used: false,
+        entriesFromCache: 0,
+        entriesRead: NOTES,
+        skipped: 0,
+      });
+      expect(indexCacheHealth(runtime.indexCacheStats())).toBe('built');
+    } finally {
+      await runtime.close();
+    }
+    expect(fake.saveCalls).toHaveLength(1); // nothing changed since: close() writes nothing
+  });
+
+  it('reads a note from disk when its cached entry is stale (another size or time)', async () => {
+    const entries = await coldEntries();
+    await fs.writeFile(path.join(root, 'n0.md'), '---\nn: changed\n---\na longer body than before');
+    const fake = fakeIndexCache({ entries });
+    const counting = countingAdapter();
+    const runtime = await createLocalRuntime({
+      vaultPath: root,
+      ripgrepPath: null,
+      reconcileMs: 0,
+      indexCache: fake.cache,
+      indexCacheSaveIntervalMs: 0,
+      createAdapter: counting.createAdapter,
+    });
+    try {
+      expect(counting.readPaths).toEqual(['n0.md']);
+      expect(runtime.indexCacheStats()).toMatchObject({
+        entriesFromCache: NOTES - 1,
+        entriesRead: 1,
+      });
+      expect(runtime.index.get('n0.md')?.frontmatter).toEqual({ n: 'changed' });
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it('close() saves when the index changed since the last save, within the shutdown budget', async () => {
+    const fake = fakeIndexCache({ entries: null });
+    const runtime = await createLocalRuntime({
+      vaultPath: root,
+      ripgrepPath: null,
+      reconcileMs: 0,
+      indexCache: fake.cache,
+      indexCacheSaveIntervalMs: 0,
+      indexCacheShutdownBudgetMs: 1234,
+    });
+    expect(fake.saveCalls).toHaveLength(1); // the post-fill save
+    runtime.index.upsert({ ...(runtime.index.get('n0.md') as IndexEntry), wordCount: 4321 });
+    await runtime.close();
+    expect(fake.saveCalls).toHaveLength(2);
+    expect(fake.saveCalls[1]?.budgetMs).toBe(1234);
+  });
+
+  it('the hourly timer saves again once the index has changed', async () => {
+    const fake = fakeIndexCache({ entries: null });
+    const runtime = await createLocalRuntime({
+      vaultPath: root,
+      ripgrepPath: null,
+      reconcileMs: 0,
+      indexCache: fake.cache,
+      indexCacheSaveIntervalMs: 20,
+    });
+    try {
+      expect(fake.saveCalls).toHaveLength(1);
+      runtime.index.upsert({ ...(runtime.index.get('n0.md') as IndexEntry), wordCount: 777 });
+      await waitFor(() => fake.saveCalls.length >= 2);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it('ignores a cache file written under another schema number: fills from disk, reports "built"', async () => {
+    // The notes must be older than the cache's racy window, or the first save leaves them out.
+    const past = new Date(Date.now() - 60 * 60 * 1000);
+    for (let i = 0; i < NOTES; i += 1) await fs.utimes(path.join(root, `n${i}.md`), past, past);
+    const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'brainstem-runtime-cache-dir-'));
+    try {
+      const handle = (): IndexCacheOption => createIndexCacheHandle(cacheDir, 'k', 'test');
+      const first = await createLocalRuntime({
+        vaultPath: root,
+        ripgrepPath: null,
+        reconcileMs: 0,
+        indexCache: handle(),
+        indexCacheSaveIntervalMs: 0,
+      });
+      await first.close();
+      const file = path.join(cacheDir, `index-v${INDEX_CACHE_SCHEMA}.ndjson`);
+      const [header, ...lines] = (await fs.readFile(file, 'utf8')).split('\n');
+      expect(lines.filter((l) => l !== '')).toHaveLength(NOTES);
+      const other = { ...JSON.parse(header as string), schema: INDEX_CACHE_SCHEMA + 1 };
+      await fs.writeFile(file, [JSON.stringify(other), ...lines].join('\n'));
+
+      const counting = countingAdapter();
+      const second = await createLocalRuntime({
+        vaultPath: root,
+        ripgrepPath: null,
+        reconcileMs: 0,
+        indexCache: handle(),
+        indexCacheSaveIntervalMs: 0,
+        createAdapter: counting.createAdapter,
+      });
+      try {
+        expect(counting.readPaths).toHaveLength(NOTES);
+        expect(second.indexCacheStats()).toMatchObject({
+          used: false,
+          entriesFromCache: 0,
+          entriesRead: NOTES,
+        });
+        expect(second.indexCacheStats()?.rejected).toMatch(/schema/);
+        expect(indexCacheHealth(second.indexCacheStats())).toBe('built');
+      } finally {
+        await second.close();
+      }
+    } finally {
+      await fs.rm(cacheDir, { recursive: true, force: true });
     }
   });
 });
