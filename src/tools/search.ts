@@ -20,7 +20,7 @@ import { fitWithinBudget, roomBeside } from '../vault/budget.ts';
 import type { FrontmatterIndex, IndexEntry } from '../vault/frontmatter-index.ts';
 import type { VaultGraph } from '../vault/graph.ts';
 import { READ_ONLY } from './annotations.ts';
-import { CondSchema, TagsFilterSchema } from './args.ts';
+import { SearchCondSchema, TagsFilterSchema } from './args.ts';
 import type { ToolContext } from './register.ts';
 import { GUIDE_POINTER, guarded, okJson } from './results.ts';
 import {
@@ -157,7 +157,7 @@ export function registerSearchTools(server: McpServer, tc: ToolContext): void {
           'Restrict to notes carrying these tags before searching text (nested-aware).',
         ),
         where: z
-          .array(CondSchema)
+          .array(SearchCondSchema)
           .optional()
           .describe('Restrict to notes matching these conditions before searching text.'),
         glob: z
