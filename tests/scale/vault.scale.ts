@@ -128,7 +128,7 @@ const heap = () => { global.gc(); global.gc(); return process.memoryUsage().heap
 const before = heap();
 const t0 = performance.now();
 // The default: a vault this size parses on worker threads (src/vault/index-pool.ts).
-const runtime = await createLocalRuntime({ vaultPath: process.argv[1], ripgrepPath: null, reconcileMs: 0 });
+const runtime = await createLocalRuntime({ vaultPath: process.argv[1], ripgrepPath: null, reconcileMs: 0, warmGraph: false });
 const buildMs = performance.now() - t0;
 const buildRssKB = process.resourceUsage().maxRSS;
 const afterIndex = heap();
@@ -262,7 +262,7 @@ const heap = () => { global.gc(); global.gc(); return process.memoryUsage().heap
 const before = heap();
 const t0 = performance.now();
 const runtime = await createLocalRuntime({
-  vaultPath: process.argv[1], ripgrepPath: null, reconcileMs: 0, indexWorkers: false,
+  vaultPath: process.argv[1], ripgrepPath: null, reconcileMs: 0, indexWorkers: false, warmGraph: false,
 });
 const buildMs = performance.now() - t0;
 const buildRssKB = process.resourceUsage().maxRSS;
@@ -314,7 +314,7 @@ let savedInfo = null;
 const before1 = heap();
 const t0 = performance.now();
 const cold = await createLocalRuntime({
-  vaultPath: root, ripgrepPath: null, reconcileMs: 0, deferIndex: true, indexWorkers,
+  vaultPath: root, ripgrepPath: null, reconcileMs: 0, deferIndex: true, indexWorkers, warmGraph: false,
   indexCache: createIndexCacheHandle(resolved.dir, resolved.key, 'scale-test'),
   onIndexCacheSaved: (info) => { savedInfo = info; },
 });
@@ -332,7 +332,7 @@ const cacheFileBytes = (await fs.stat(path.join(resolved.dir, cacheFileName))).s
 const before2 = heap();
 const t1 = performance.now();
 const warm = await createLocalRuntime({
-  vaultPath: root, ripgrepPath: null, reconcileMs: 0, deferIndex: true, indexWorkers,
+  vaultPath: root, ripgrepPath: null, reconcileMs: 0, deferIndex: true, indexWorkers, warmGraph: false,
   indexCache: createIndexCacheHandle(resolved.dir, resolved.key, 'scale-test'),
 });
 await warm.indexReady;
@@ -346,7 +346,7 @@ await warm.close();
 // server would start listening).
 const t2 = performance.now();
 const blocking = await createLocalRuntime({
-  vaultPath: root, ripgrepPath: null, reconcileMs: 0, indexWorkers,
+  vaultPath: root, ripgrepPath: null, reconcileMs: 0, indexWorkers, warmGraph: false,
   indexCache: createIndexCacheHandle(resolved.dir, resolved.key, 'scale-test'),
 });
 const blockingWarmMs = performance.now() - t2;
@@ -361,6 +361,26 @@ console.log(JSON.stringify({
   saveDurationMs: savedInfo ? savedInfo.durationMs : null,
   coldTotals, warmTotals, warmCacheStats, blockingWarmMs, blockingTotals, blockingCacheStats,
 }));
+`;
+
+/** A default boot (the graph is warmed once the index is ready): the first graph call adds no rebuild. */
+const MEASURE_WARM_GRAPH = `
+import { performance } from 'node:perf_hooks';
+import { createLocalRuntime } from ${fileUrl('src/vault/runtime.ts')};
+const runtime = await createLocalRuntime({
+  vaultPath: process.argv[1], ripgrepPath: null, reconcileMs: 0, deferIndex: true,
+});
+await runtime.indexReady;
+// The warm is one scheduled build; the first call below waits for nothing but it.
+await new Promise((r) => setImmediate(r));
+await new Promise((r) => setImmediate(r));
+const rebuildsAfterBoot = runtime.graph.stats().rebuilds;
+const t0 = performance.now();
+runtime.graph.backlinks('hub.md');
+const firstCallMs = performance.now() - t0;
+const rebuildsAfterCall = runtime.graph.stats().rebuilds;
+await runtime.close();
+console.log(JSON.stringify({ rebuildsAfterBoot, rebuildsAfterCall, firstCallMs }));
 `;
 
 let root: string;
@@ -540,6 +560,24 @@ describe(`a vault of ${NOTES} notes`, () => {
     }
     expect(m.pass).toMatchObject({ refreshed: 0, removed: 0, added: 0 });
     expect(m.pass.durationMs).toBeLessThan(30_000);
+  });
+
+  it('after a warmed boot the first backlinks call adds no rebuild', async () => {
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      ['--input-type=module', '-e', MEASURE_WARM_GRAPH, root],
+      { maxBuffer: 1 << 20 },
+    );
+    const w = JSON.parse(stdout.trim().split('\n').at(-1) ?? '{}') as {
+      rebuildsAfterBoot: number;
+      rebuildsAfterCall: number;
+      firstCallMs: number;
+    };
+    console.log(
+      `[scale] first backlinks('hub.md') after a warmed boot: ${w.firstCallMs.toFixed(1)} ms`,
+    );
+    expect(w.rebuildsAfterBoot).toBe(1);
+    expect(w.rebuildsAfterCall).toBe(1);
   });
 
   it.each(['pooled', 'in-thread'])(
