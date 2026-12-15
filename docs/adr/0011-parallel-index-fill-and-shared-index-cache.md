@@ -33,7 +33,7 @@ ADR 0008's amendment of 2026-12-15 records the details; the decisions in short:
 
 ### 3. The link graph is built after the boot
 
-Once the index is ready — after the boot's own cache save, when it makes one — the runtime schedules one build of the link graph (`VaultGraph.warm()`), so the first `vault_links`, `vault_outline`, `vault_tags` or move after a start does not pay it. The build is the same work as before, done earlier; `close()` cancels it if it has not run.
+Once the index is ready — after the boot's own cache save, when it makes one — the runtime schedules one build of the link graph (`VaultGraph.warm()`, in a `setImmediate`), so the first `vault_links`, `vault_outline`, `vault_tags` or move after a start does not pay it. The build is the same work as before, done earlier, synchronously on the main thread: about 0.75 s at 40,000 notes. On the HTTP server it runs before the server listens (`main.ts` awaits the token store's I/O after the runtime returns, and the build comes first), so it is part of the start. On the stdio server, which answers while its index is built, a call that arrives during the build waits for it; a call that was already waiting for the index resumes before the scheduled build and builds the graph itself, and the scheduled build then finds nothing to do. `close()` cancels it if it has not run.
 
 ## Alternatives rejected
 
@@ -47,7 +47,7 @@ Once the index is ready — after the boot's own cache save, when it makes one �
 Measured on one development machine, on the scale test's 40,000-note vault (`npm run test:scale`, three runs; 0.10.0 measured on the same machine):
 
 - A cold build: 19.6 to 21.0 s in 0.10.0; 11.4 to 11.7 s on one thread now; 3.8 to 4.1 s with four workers, at a peak resident memory of 707 to 716 MiB against 369 to 373 MiB on one thread.
-- The HTTP server's restart with a cache: 0.98 to 1.30 s, where 0.10.0 always paid the cold build.
+- The HTTP server's restart with a cache, until it listens: 1.70 to 1.74 s (three runs; the index is ready after 0.92 to 0.99 s, and the link graph's build takes the rest), where 0.10.0 always paid the cold build, 19.6 to 21.0 s, before it listened.
 - A stdio start from the cache: 1.31 to 1.50 s (2.7 to 2.8 s in 0.10.0).
 - The bundle carries one more file; `tests/bundle/build.test.ts` and `tests/scripts/bundle-verify.test.ts` check it, and `test:bundle` runs the stdio suite, worker test included, against the bundled server.
 - Rollback is the previous release, or `VAULT_INDEX_WORKERS=0` for the pool alone, or `BRAINSTEM_INDEX_CACHE=off` for the cache.

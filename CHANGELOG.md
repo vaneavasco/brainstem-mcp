@@ -7,7 +7,8 @@ All notable changes to brainstem-mcp are recorded here. The format follows
 ## [Unreleased]
 
 Figures below were measured on one development machine, on the scale test's vault of 40,000
-notes (`npm run test:scale`, three runs each; 0.10.0's three runs on the same machine).
+notes (`npm run test:scale`, at least three runs of this release; 0.10.0's three runs on the same
+machine), unless an entry names another source.
 
 ### Added
 
@@ -59,7 +60,9 @@ notes (`npm run test:scale`, three runs each; 0.10.0's three runs on the same ma
 - **`vault_analytics_summary` and `vault_analytics_findings` check every note, so their counts
   differ from 0.10.0 on a vault of more than 2,000 files.** 0.10.0 looked only at the first 2,000
   files for `scannedFiles`, `frontmatter_missing`, `required_frontmatter_missing` and
-  `encoding_issues`; `truncated` is now always `false`. They read from the index instead of reading
+  `encoding_issues`; `vault_analytics_summary`'s `truncated` is now always `false`
+  (`vault_analytics_findings` still sets it when the result size cuts the findings). They read
+  from the index instead of reading
   the notes again, with the same finding texts: the first analytics call of a session took 1,754 to
   1,840 ms in 0.10.0 and takes 346 to 387 ms now.
 - The first index build reads and parses notes on worker threads: on 40,000 notes it took 19.6 to
@@ -74,34 +77,46 @@ notes (`npm run test:scale`, three runs each; 0.10.0's three runs on the same ma
   The Claude Desktop extension carries the workers' file, `dist/index-worker.js`, beside the
   server.
 - The HTTP server starts from the index cache the stdio server already used, instead of reading
-  every note at each restart and each `./brainstem update`: from the cache it is ready in 0.98 to
-  1.30 s, where 0.10.0 built the whole index at every start (19.6 to 21.0 s). A stop saves the
-  cache when the index changed, within 2 s (after up to 7 s for open requests, inside the 10 s
-  shutdown); the save a start waits for before listening has the same 2 s. A save that does not
-  fit is dropped and the previous cache file stays. For both servers, the warning logged when the
-  cache folder cannot be used is now decided at start (a write probe), names an error code instead
-  of a path, and a save that fails is logged once instead of at every save.
+  every note at each restart and each `./brainstem update`: from the cache it starts listening
+  after 1.70 to 1.74 s. Its index is ready after 0.92 to 0.99 s of that; it then builds the link
+  graph (about 0.75 s) before it listens. 0.10.0 built the whole index at every start before it
+  listened, 19.6 to 21.0 s, and built the graph later, in the first call that needed it. A stop
+  saves the cache when the index changed, within 2 s (after up to 7 s for open requests, inside
+  the 10 s shutdown); the save a start waits for before listening has the same 2 s. A save that
+  does not fit is dropped and the previous cache file stays. For both servers, the warning logged
+  when the cache folder cannot be used is now decided at start (a write probe), names an error
+  code instead of a path, and a save that fails is logged once instead of at every save.
 - A batch read starts all its reads together and a folder listing takes its file stats 32 at a
   time (they ran one after another). One idle reconcile pass took 925 to 996 ms and takes 245 to
   292 ms; a stdio start from the cache took 2.7 to 2.8 s and takes 1.31 to 1.50 s; `vault_list` at
   depth 3 took 759 to 780 ms and takes 436 to 486 ms. Results and their order are unchanged.
-- The link graph is built right after the index is ready (after the start's cache save, when it
-  makes one), not by the first call that needs it: the first `vault_tags` after a start took 853
-  to 967 ms in 0.10.0 and takes 25 to 32 ms. The work is not gone: the build (about 0.8 s at 40,000
-  notes) now runs once in the background after every start, whether a tool needs the graph or not.
+- The link graph is built as soon as the index is ready (after the start's cache save, when it
+  makes one), not inside the first call that needs it: the first `vault_tags` after a start took
+  853 to 967 ms in 0.10.0 and takes 25 to 32 ms. The work is not gone: the build (about 0.75 s at
+  40,000 notes) runs on the main thread right after the index is ready, at every start, whether a
+  tool needs the graph or not. The HTTP server builds it before it starts listening (see the
+  index cache entry above for the time). The stdio server answers while the index is built, so
+  there a call that arrives during the graph's build waits for it; a call that was already
+  waiting for the index builds the graph itself, as before.
 - The link graph holds much less memory, with the same answers in the same order: 1,449 to 1,450
   bytes of heap per note instead of 3,427 (about 58 MB instead of 137 MB at 40,000 notes); with the
   index, 4,754 to 4,832 bytes per note instead of 6,731. `vault_query`'s `backlinks` and
   `backlinkPaths` and `vault_outline`'s backlink count no longer list every backlink to count
   them. **The cost:** the backlinks of a heavily linked note are listed afresh on every call
-  instead of being kept after the first: for a note with 160,000 backlinks that is 19 to 32 ms per
-  call, where 0.10.0 answered a repeated call in under 1 ms. `vault_links` on such a note took 79
-  to 97 ms in 0.10.0's scale run and takes 91 to 105 ms.
+  instead of being kept after the first: for a note with 160,000 backlinks that is 30 to 38 ms per
+  call (once 97 ms) in six runs of this release, where 0.10.0 kept the list after its first call
+  (a probe on the commit before this change measured under 1 ms for a repeated call). `vault_links`
+  on such a note took 79 to 97 ms in 0.10.0's scale run and takes 90 to 105 ms. **Planning a move
+  is slower**, since a plan lists backlinks (six runs of this release against 0.10.0's three;
+  before the write lock / under it): for that note 210 to 255 / 227 to 261 ms (195 to 226 / 223
+  to 237 before), for an ordinary note 71 to 81 / 32 to 37 ms (69 to 71 / 33 to 35), for a
+  folder of 200 notes 81 to 93 / 42 to 48 ms (72 to 75 / 41 to 42). Listing that note's
+  backlinks right after a note was added takes about twice as long: 33 to 43 ms (16 to 18).
 - Tool definitions are shorter: the repeated `expectedHash` description and the where-operator text
   of `vault_search` are condensed, with no tool or argument changed by it. The text the model gets
-  for the tool list went from 37,292 to 34,467 characters, and the whole `tools/list` JSON (output
-  schemas included, `sort` and `index.workers` included) is 61,693 characters, against 64,363 with
-  `sort` before the change.
+  for the tool list went from 37,292 characters (with `sort`) to 34,467, and the whole
+  `tools/list` JSON (output schemas included, `sort` and `index.workers` included) is 61,693
+  characters, against 64,363 with `sort` before the change.
 
 ## [0.10.0] — 2026-12-11
 
