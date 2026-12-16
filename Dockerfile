@@ -20,7 +20,10 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY --from=build /app/dist ./dist
-RUN mkdir -p /vault && chown -R node:node /vault /app
+# /cache is where compose mounts the brainstem-cache volume (the index cache); a new volume
+# takes this folder's mode. 1777 because the app runs as the host's uid (compose `user:`), which
+# need not be 1000; the cache's own folder below it is created 0700 by the server.
+RUN mkdir -p /vault /cache && chown -R node:node /vault /app && chmod 1777 /cache
 # USER here just picks a default (node = uid/gid 1000); compose.yaml's
 # `user: "${HOST_UID}:${HOST_GID}"` is what actually runs the container, so
 # the bind-mounted vault is writable as the host user who owns it.

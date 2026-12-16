@@ -10,8 +10,17 @@ import {
   FrontmatterIndex,
   INDEX_CACHE_SCHEMA,
   type IndexEntry,
+  sharedAsInThread,
 } from '../../src/vault/frontmatter-index.ts';
+import type { IndexWorkerPlan } from '../../src/vault/index-pool.ts';
 import { proveWatching, skipWithoutFreeWatches } from '../helpers/watch-ready.ts';
+
+/** The fill, build and cache blocks run twice: in this thread, and on a forced pool of two real
+ *  worker threads (from the first note), which must give the same index. */
+const MODES: { name: string; plan: IndexWorkerPlan | undefined }[] = [
+  { name: 'in-thread', plan: undefined },
+  { name: 'a pool of 2 workers', plan: { size: 2, minNotes: 0 } },
+];
 
 const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -35,9 +44,9 @@ afterEach(async () => {
   await fs.rm(root, { recursive: true, force: true });
 });
 
-describe('FrontmatterIndex.build', () => {
+describe.each(MODES)('FrontmatterIndex.build ($name)', ({ plan }) => {
   it('indexes every markdown file (batching past 20) and ignores non-markdown', async () => {
-    const index = await FrontmatterIndex.build(vault);
+    const index = await FrontmatterIndex.build(vault, plan);
     expect(index.size()).toBe(28);
     expect(index.get('d.canvas')).toBeUndefined();
     expect(index.get('sub/c.md')).toMatchObject({ hasFrontmatter: false, frontmatter: {} });
@@ -47,12 +56,12 @@ describe('FrontmatterIndex.build', () => {
   });
 });
 
-describe('FrontmatterIndex.empty + fill', () => {
+describe.each(MODES)('FrontmatterIndex.empty + fill ($name)', ({ plan }) => {
   it('empty() starts with nothing; fill() populates it the same way build() does', async () => {
     const index = FrontmatterIndex.empty();
     expect(index.size()).toBe(0);
     expect(index.get('a.md')).toBeUndefined();
-    await index.fill(vault);
+    await index.fill(vault, undefined, undefined, undefined, plan);
     expect(index.size()).toBe(28);
     expect(index.get('d.canvas')).toBeUndefined();
     expect(index.assets()).toContain('d.canvas');
@@ -61,9 +70,9 @@ describe('FrontmatterIndex.empty + fill', () => {
   });
 
   it('build() is empty() + fill()', async () => {
-    const built = await FrontmatterIndex.build(vault);
+    const built = await FrontmatterIndex.build(vault, plan);
     const filled = FrontmatterIndex.empty();
-    await filled.fill(vault);
+    await filled.fill(vault, undefined, undefined, undefined, plan);
     expect(filled.size()).toBe(built.size());
     expect(filled.all().map((e) => e.path)).toEqual(built.all().map((e) => e.path));
   });
@@ -71,7 +80,7 @@ describe('FrontmatterIndex.empty + fill', () => {
   it('reports { done, total } progress as it goes, ending at done === total === note count', async () => {
     const index = FrontmatterIndex.empty();
     const snapshots: { done: number; total: number }[] = [];
-    await index.fill(vault, (p) => snapshots.push({ ...p }));
+    await index.fill(vault, (p) => snapshots.push({ ...p }), undefined, undefined, plan);
     expect(snapshots.length).toBeGreaterThan(1); // at least a start snapshot and a batch snapshot
     expect(snapshots[0]).toEqual({ done: 0, total: 28 });
     for (const s of snapshots) expect(s.total).toBe(28);
@@ -80,118 +89,127 @@ describe('FrontmatterIndex.empty + fill', () => {
   });
 });
 
-describe('fill() with a cached entries map (the machine-local index cache — a hint, never a source)', () => {
-  it('a cache hit (same path, size and modifiedAt as the listing) is upserted with no disk read', async () => {
-    const built = FrontmatterIndex.empty();
-    await built.fill(vault);
-    const real = built.get('a.md');
-    if (!real) throw new Error('expected a.md to be indexed');
+describe.each(MODES)(
+  'fill() with a cached entries map (the machine-local index cache — a hint, never a source) ($name)',
+  ({ plan }) => {
+    it('a cache hit (same path, size and modifiedAt as the listing) is upserted with no disk read', async () => {
+      const built = FrontmatterIndex.empty();
+      await built.fill(vault, undefined, undefined, undefined, plan);
+      const real = built.get('a.md');
+      if (!real) throw new Error('expected a.md to be indexed');
 
-    // Proves the hit skipped batchRead entirely, not merely that the result matches: batchRead
-    // for a.md would fail if called, since the counting adapter below only forwards other paths.
-    const countingVault = Object.create(vault) as typeof vault;
-    countingVault.batchRead = (paths: string[]) => {
-      if (paths.includes('a.md')) throw new Error('a.md must not be read from disk on a cache hit');
-      return vault.batchRead(paths);
-    };
+      // Proves the hit skipped batchRead entirely, not merely that the result matches: batchRead
+      // for a.md would fail if called, since the counting adapter below only forwards other paths.
+      const countingVault = Object.create(vault) as typeof vault;
+      countingVault.batchRead = (paths: string[]) => {
+        if (paths.includes('a.md'))
+          throw new Error('a.md must not be read from disk on a cache hit');
+        return vault.batchRead(paths);
+      };
 
-    const cached = new Map<string, IndexEntry>([['a.md', real]]);
-    const index = FrontmatterIndex.empty();
-    const result = await index.fill(countingVault, undefined, undefined, cached);
-    expect(result.fromCache).toBe(1);
-    expect(result.fromDisk).toBe(27); // every other markdown note, still read
-    expect(index.get('a.md')).toEqual(real);
-    expect(index.size()).toBe(28);
-  });
+      const cached = new Map<string, IndexEntry>([['a.md', real]]);
+      const index = FrontmatterIndex.empty();
+      const result = await index.fill(countingVault, undefined, undefined, cached, plan);
+      // Object.create(vault) has no readSpec(), so the pooled mode reads in this thread here too:
+      // a pool would read around the counting batchRead and prove nothing.
+      expect(result.workers).toBeUndefined();
+      expect(result.fromCache).toBe(1);
+      expect(result.fromDisk).toBe(27); // every other markdown note, still read
+      expect(index.get('a.md')).toEqual(real);
+      expect(index.size()).toBe(28);
+    });
 
-  it('a stale cache entry (size or modifiedAt differs from the listing) is re-read from disk', async () => {
-    const cached = new Map<string, IndexEntry>([
-      [
-        'a.md',
-        {
-          path: 'a.md',
-          frontmatter: { stale: true },
-          hasFrontmatter: true,
-          size: 999_999, // does not match the real file's size
-          modifiedAt: '1999-01-01T00:00:00.000Z',
-          hash: 'stale-hash',
-          links: [],
-          tags: [],
-          headings: [],
-          blockIds: [],
-          wordCount: 0,
-        },
-      ],
-    ]);
-    const index = FrontmatterIndex.empty();
-    await index.fill(vault, undefined, undefined, cached);
-    // re-read from disk: the real frontmatter shows, not the stale cached one
-    expect(index.get('a.md')?.frontmatter).toMatchObject({ type: 'project' });
-    expect(index.get('a.md')?.frontmatter).not.toMatchObject({ stale: true });
-  });
+    it('a stale cache entry (size or modifiedAt differs from the listing) is re-read from disk', async () => {
+      const cached = new Map<string, IndexEntry>([
+        [
+          'a.md',
+          {
+            path: 'a.md',
+            frontmatter: { stale: true },
+            hasFrontmatter: true,
+            size: 999_999, // does not match the real file's size
+            modifiedAt: '1999-01-01T00:00:00.000Z',
+            hash: 'stale-hash',
+            links: [],
+            tags: [],
+            headings: [],
+            blockIds: [],
+            wordCount: 0,
+          },
+        ],
+      ]);
+      const index = FrontmatterIndex.empty();
+      await index.fill(vault, undefined, undefined, cached, plan);
+      // re-read from disk: the real frontmatter shows, not the stale cached one
+      expect(index.get('a.md')?.frontmatter).toMatchObject({ type: 'project' });
+      expect(index.get('a.md')?.frontmatter).not.toMatchObject({ stale: true });
+    });
 
-  it('a cached path no longer in the listing (a note deleted since the cache was written) is dropped', async () => {
-    const cached = new Map<string, IndexEntry>([
-      [
-        'gone.md',
-        {
-          path: 'gone.md',
-          frontmatter: {},
-          hasFrontmatter: false,
-          size: 1,
-          modifiedAt: new Date().toISOString(),
-          hash: 'x',
-          links: [],
-          tags: [],
-          headings: [],
-          blockIds: [],
-          wordCount: 0,
-        },
-      ],
-    ]);
-    const index = FrontmatterIndex.empty();
-    const result = await index.fill(vault, undefined, undefined, cached);
-    expect(index.get('gone.md')).toBeUndefined();
-    expect(result.fromCache).toBe(0);
-    expect(result.fromDisk).toBe(28);
-  });
+    it('a cached path no longer in the listing (a note deleted since the cache was written) is dropped', async () => {
+      const cached = new Map<string, IndexEntry>([
+        [
+          'gone.md',
+          {
+            path: 'gone.md',
+            frontmatter: {},
+            hasFrontmatter: false,
+            size: 1,
+            modifiedAt: new Date().toISOString(),
+            hash: 'x',
+            links: [],
+            tags: [],
+            headings: [],
+            blockIds: [],
+            wordCount: 0,
+          },
+        ],
+      ]);
+      const index = FrontmatterIndex.empty();
+      const result = await index.fill(vault, undefined, undefined, cached, plan);
+      expect(index.get('gone.md')).toBeUndefined();
+      expect(result.fromCache).toBe(0);
+      expect(result.fromDisk).toBe(28);
+    });
 
-  it('progress counts a cache hit as done, the same as a disk read', async () => {
-    const built = FrontmatterIndex.empty();
-    await built.fill(vault);
-    const cached = new Map(built.all().map((e) => [e.path, e]));
+    it('progress counts a cache hit as done, the same as a disk read', async () => {
+      const built = FrontmatterIndex.empty();
+      await built.fill(vault, undefined, undefined, undefined, plan);
+      const cached = new Map(built.all().map((e) => [e.path, e]));
 
-    const snapshots: { done: number; total: number }[] = [];
-    const index = FrontmatterIndex.empty();
-    await index.fill(vault, (p) => snapshots.push({ ...p }), undefined, cached);
-    expect(snapshots[0]).toEqual({ done: 0, total: 28 });
-    expect(snapshots.at(-1)).toEqual({ done: 28, total: 28 });
-    // everything came from the cache — no disk read at all
-    const result = await FrontmatterIndex.empty().fill(vault, undefined, undefined, cached);
-    expect(result.fromCache).toBe(28);
-    expect(result.fromDisk).toBe(0);
-  });
+      const snapshots: { done: number; total: number }[] = [];
+      const index = FrontmatterIndex.empty();
+      await index.fill(vault, (p) => snapshots.push({ ...p }), undefined, cached, plan);
+      expect(snapshots[0]).toEqual({ done: 0, total: 28 });
+      expect(snapshots.at(-1)).toEqual({ done: 28, total: 28 });
+      // everything came from the cache — no disk read at all
+      const result = await FrontmatterIndex.empty().fill(vault, undefined, undefined, cached, plan);
+      expect(result.fromCache).toBe(28);
+      expect(result.fromDisk).toBe(0);
+    });
 
-  it('byteSize() is identical whether entries came from disk or from a cache hit', async () => {
-    const cold = FrontmatterIndex.empty();
-    await cold.fill(vault);
-    const cached = new Map(cold.all().map((e) => [e.path, e]));
+    it('byteSize() is identical whether entries came from disk or from a cache hit', async () => {
+      const cold = FrontmatterIndex.empty();
+      await cold.fill(vault, undefined, undefined, undefined, plan);
+      const cached = new Map(cold.all().map((e) => [e.path, e]));
 
-    const warm = FrontmatterIndex.empty();
-    await warm.fill(vault, undefined, undefined, cached);
+      const warm = FrontmatterIndex.empty();
+      await warm.fill(vault, undefined, undefined, cached, plan);
 
-    expect(warm.byteSize()).toBe(cold.byteSize());
-    expect(warm.all()).toEqual(cold.all());
-  });
+      expect(warm.byteSize()).toBe(cold.byteSize());
+      expect(warm.all()).toEqual(cold.all());
+    });
 
-  it('with no cache at all, behaves exactly as before (undefined cachedEntries)', async () => {
-    const index = FrontmatterIndex.empty();
-    const result = await index.fill(vault);
-    expect(result.fromCache).toBe(0);
-    expect(result.fromDisk).toBe(28);
-    expect(index.size()).toBe(28);
-  });
-});
+    it('with no cache at all, behaves exactly as before (undefined cachedEntries)', async () => {
+      const index = FrontmatterIndex.empty();
+      const result = await index.fill(vault, undefined, undefined, undefined, plan);
+      expect(result.fromCache).toBe(0);
+      expect(result.fromDisk).toBe(28);
+      expect(index.size()).toBe(28);
+      // the pooled mode really parsed on workers; the in-thread one tried none
+      expect(result.workers).toEqual(plan ? { used: 2, fellBack: false } : undefined);
+    });
+  },
+);
 
 describe('INDEX_CACHE_SCHEMA guards IndexEntry’s shape', () => {
   it('a representative entry’s sorted key list matches the schema number — bump both together', async () => {
@@ -1033,5 +1051,41 @@ describe('a folder swapped for a link into the reserved folder', () => {
     expect([...index.assets()].filter((p) => p.startsWith('notes/sub/'))).toEqual([]);
     expect(index.unreadableCount()).toBe(0);
     expect(result.removed).toBe(2);
+  });
+});
+
+describe('sharedAsInThread', () => {
+  it('shares a very large tag list in linear time and changes no value', () => {
+    const N = 120_000;
+    const listed = Array.from({ length: N }, (_, i) => `tag-${i}`);
+    const entry = {
+      path: 'notes/a.md',
+      frontmatter: { tags: listed },
+      hasFrontmatter: true,
+      size: 1,
+      modifiedAt: '2026-01-01T00:00:00.000Z',
+      hash: 'h',
+      links: [{ target: 'b', kind: 'wiki' }],
+      // distinct copies, in reverse order: each one has to be found in the listed tags
+      tags: listed.map((t) => `${t}x`.slice(0, -1)).reverse(),
+      headings: [],
+      blockIds: [],
+      wordCount: 0,
+    } as unknown as IndexEntry;
+    const before = structuredClone(entry);
+    const started = performance.now();
+    const out = sharedAsInThread(entry);
+    const elapsed = performance.now() - started;
+    expect(out).toEqual(before);
+    expect(elapsed).toBeLessThan(1000);
+  });
+
+  it('leaves an entry without a list of tags as it is', () => {
+    const entry = {
+      frontmatter: { tags: 'solo' },
+      links: [],
+      tags: ['solo'],
+    } as unknown as IndexEntry;
+    expect(sharedAsInThread(structuredClone(entry))).toEqual(entry);
   });
 });

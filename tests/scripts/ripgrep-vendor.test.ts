@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { gzipSync, zipSync } from 'fflate';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   hostTarget,
   RIPGREP_ASSETS,
@@ -131,6 +131,30 @@ describe('ripgrep vendor script', () => {
     };
     return { assets, linuxAsset, calls, fetchArchive };
   }
+
+  it('unpacks a .tar.gz without loading fflate (only the zip needs it)', async () => {
+    vi.resetModules();
+    vi.doMock('fflate', () => {
+      throw new Error('fflate must not be loaded for a .tar.gz');
+    });
+    try {
+      const fresh = await import('../../scripts/ripgrep-vendor.ts');
+      const { assets, linuxAsset, fetchArchive } = fixtures();
+      const out = await fresh.vendorRipgrep({
+        vendorDir: dir,
+        assets,
+        targets: ['linux-x64'],
+        fetchArchive,
+      });
+      expect(out.map((r) => r.target)).toEqual(['linux-x64']);
+      expect(await fs.readFile(path.join(dir, linuxAsset.target, 'rg'))).toEqual(
+        Buffer.from(rgBytes),
+      );
+    } finally {
+      vi.doUnmock('fflate');
+      vi.resetModules();
+    }
+  });
 
   it('pins ripgrep 16.0.0 for four targets', () => {
     expect(RIPGREP_VERSION).toBe('16.0.0');

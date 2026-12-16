@@ -26,11 +26,13 @@ import {
   BINARY_MIME_ALLOWLIST,
   clampMatchText,
   extensionAllowedFor,
+  LIST_STAT_CONCURRENCY,
   MAX_BINARY_BYTES,
   MAX_SEARCH_PATHS,
   MAX_SEARCH_PATTERN_CHARS,
   MAX_SEARCH_RESULTS,
   MAX_SEARCH_SCAN,
+  SEARCH_COUNT_READ_CONCURRENCY,
 } from './limits.ts';
 import {
   baseName,
@@ -96,6 +98,13 @@ export interface LocalFSOptions {
   /** Replaces the folder listing (`fs.readdir`) the short-name check compares a typed component
    *  against. For tests only: it lets a disk that hides short names from its listings be faked. */
   listNames?: (absDir: string) => Promise<string[]>;
+}
+
+/** All a reader on another thread needs to read the vault exactly as this adapter does: the
+ *  vault's real path and whether its disk folds letter case (see `LocalFSAdapter.readSpec`). */
+export interface ReadSpec {
+  root: string;
+  caseInsensitive: boolean;
 }
 
 /** What makes two paths the same folder on disk. */
@@ -309,6 +318,17 @@ function assertUsableFrontmatter(p: string, note: Note): void {
   }
 }
 
+/** What `prepareSearch` resolved for one search or count pass. */
+interface PreparedSearch {
+  regex: boolean;
+  prefix: string;
+  caseSensitive: boolean;
+  /** The caller's `paths`, filtered; undefined when the folder is walked. */
+  paths: string[] | undefined;
+  /** The builtin engine's compiled regex; null for a literal search or with ripgrep. */
+  matcher: SafeSearchMatcher | null;
+}
+
 export class LocalFSAdapter implements StorageAdapter {
   private static readonly TEXT_EXTENSIONS = new Set([
     '.md',
@@ -336,6 +356,9 @@ export class LocalFSAdapter implements StorageAdapter {
   private readonly realpathNative: (absPath: string) => Promise<string>;
   private readonly identityOf: (absPath: string) => Promise<FileIdentity | null>;
   private readonly listNames: (absDir: string) => Promise<string[]>;
+  /** Set by `create` when a test replaced one of the seams above: another thread could not
+   *  read the way this object does, so `readSpec` answers null. */
+  private seamed = false;
 
   private constructor(
     root: string,
@@ -373,7 +396,40 @@ export class LocalFSAdapter implements StorageAdapter {
       opts.listNames ?? ((absDir) => fs.readdir(absDir)),
     );
     adapter.watchRetryMs = opts.watchRetryMs;
+    adapter.seamed =
+      opts.realpathNative !== undefined ||
+      opts.identityOf !== undefined ||
+      opts.listNames !== undefined;
     return adapter;
+  }
+
+  /**
+   * An adapter for reading only, built from another adapter's `readSpec()` (the index's worker
+   * threads, `src/vault/index-worker.ts`): the root is already the real path, so nothing is
+   * created, probed or looked up — no `mkdir`, no case probe, no ripgrep. Every read passes the
+   * same checks (`assertInsideRoot`: the reserved folder, hidden folders, links, short names) as
+   * on the adapter the spec came from.
+   */
+  static forReading(spec: ReadSpec): LocalFSAdapter {
+    return new LocalFSAdapter(
+      spec.root,
+      null,
+      null,
+      MAX_BINARY_BYTES,
+      spec.caseInsensitive,
+      defaultRealpathNative,
+      defaultIdentityOf,
+      (absDir) => fs.readdir(absDir),
+    );
+  }
+
+  /** What `forReading` needs to read this vault the way this adapter does; null when that cannot
+   *  be promised: a seam was injected (`LocalFSOptions.realpathNative`, `identityOf`,
+   *  `listNames`), or this object is not a plain `LocalFSAdapter` (a subclass, or an object made
+   *  from one, whose reads may differ). */
+  readSpec(): ReadSpec | null {
+    if (this.seamed || Object.getPrototypeOf(this) !== LocalFSAdapter.prototype) return null;
+    return { root: this.root, caseInsensitive: this.caseInsensitive };
   }
 
   capabilities(): Caps {
@@ -689,17 +745,23 @@ export class LocalFSAdapter implements StorageAdapter {
   async batchRead(paths: string[]): Promise<BatchReadResult> {
     assertBatchSize(paths.length);
     const result: BatchReadResult = { notes: [], missing: [], failed: [] };
-    for (const raw of paths) {
-      try {
-        result.notes.push(await this.read(raw));
-      } catch (error) {
-        if (error instanceof VaultError && error.code === 'NOT_FOUND') {
-          result.missing.push(normalizeVaultPath(raw));
-        } else if (error instanceof VaultError) {
-          result.failed.push({ path: normalizedOrRaw(raw), error: error.message });
-        } else {
-          throw error;
-        }
+    // Every read of the batch (at most MAX_BATCH) is started together and all are awaited, so an
+    // error that is thrown leaves no read still running; the outcomes are then classified in
+    // input order, which is what the one-at-a-time loop produced.
+    const settled = await Promise.allSettled(paths.map((raw) => this.read(raw)));
+    for (const [i, outcome] of settled.entries()) {
+      if (outcome.status === 'fulfilled') {
+        result.notes.push(outcome.value);
+        continue;
+      }
+      const error: unknown = outcome.reason;
+      const raw = paths[i] as string;
+      if (error instanceof VaultError && error.code === 'NOT_FOUND') {
+        result.missing.push(normalizeVaultPath(raw));
+      } else if (error instanceof VaultError) {
+        result.failed.push({ path: normalizedOrRaw(raw), error: error.message });
+      } else {
+        throw error;
       }
     }
     return result;
@@ -714,6 +776,18 @@ export class LocalFSAdapter implements StorageAdapter {
     if (stat?.isFile() !== true) return false;
     if ((await this.findCaseMismatch(p)) !== null) return false; // case-only near-miss: not this file
     return true;
+  }
+
+  /** The file's modification time from a stat, or null when no file is there: the same checks
+   *  as `exists`, no read. */
+  async modifiedAt(inputPath: string): Promise<string | null> {
+    const p = requireFilePath(inputPath);
+    const abs = this.abs(p);
+    await this.assertInsideRoot(abs);
+    const stat = await this.statOrNull(abs);
+    if (stat?.isFile() !== true) return null;
+    if ((await this.findCaseMismatch(p)) !== null) return null;
+    return stat.mtime.toISOString();
   }
 
   /**
@@ -952,6 +1026,30 @@ export class LocalFSAdapter implements StorageAdapter {
         throw new VaultError('IO', `Could not read folder ${dir || '/'}.`);
       }
       dirents.sort((a, b) => a.name.localeCompare(b.name, 'en'));
+      // The files of this folder that will be listed, found by the filters alone; their stats are
+      // then taken LIST_STAT_CONCURRENCY at a time. Sub-folders are still walked one after another.
+      const wanted: Dirent[] = [];
+      for (const dirent of dirents) {
+        if (dirent.name.startsWith('.')) continue;
+        if (dir === '' && isReservedName(dirent.name)) continue;
+        if (dirent.isDirectory() || !dirent.isFile() || !includeFiles) continue;
+        const rel = dir === '' ? dirent.name : `${dir}/${dirent.name}`;
+        const relToBase = base === '' ? rel : rel.slice(base.length + 1);
+        if (matcher === null || matcher(relToBase)) wanted.push(dirent);
+      }
+      const stats: (Stats | null)[] = [];
+      for (let i = 0; i < wanted.length; i += LIST_STAT_CONCURRENCY) {
+        const group = wanted.slice(i, i + LIST_STAT_CONCURRENCY);
+        const settled = await Promise.allSettled(
+          group.map((d) => this.statOrNull(this.abs(dir === '' ? d.name : `${dir}/${d.name}`))),
+        );
+        // The earliest failure in listing order, once the whole group has settled.
+        for (const outcome of settled) if (outcome.status === 'rejected') throw outcome.reason;
+        for (const outcome of settled) {
+          stats.push((outcome as PromiseFulfilledResult<Stats | null>).value);
+        }
+      }
+      let next = 0;
       for (const dirent of dirents) {
         if (dirent.name.startsWith('.')) continue;
         if (dir === '' && isReservedName(dirent.name)) continue;
@@ -962,7 +1060,7 @@ export class LocalFSAdapter implements StorageAdapter {
           if (includeDirs && matches) out.push({ path: rel, kind: 'dir' });
           if (level < depth) await walk(rel, level + 1);
         } else if (dirent.isFile() && includeFiles && matches) {
-          const stat = await this.statOrNull(this.abs(rel));
+          const stat = stats[next++];
           if (!stat) continue;
           out.push({
             path: rel,
@@ -1082,7 +1180,14 @@ export class LocalFSAdapter implements StorageAdapter {
 
   // ---- search --------------------------------------------------------------
 
-  async search(query: string, opts: SearchOpts = {}): Promise<Match[]> {
+  /**
+   * What `search` and `searchCounts` both check and resolve before either engine runs, so the two
+   * passes refuse the same inputs with the same codes and look at the same files: the query, the
+   * regex length and (without ripgrep) its syntax, the `paths` list filtered by the path policy
+   * and by where each one really leads, and the search folder probed. `null` when `paths` was
+   * given and nothing in it may be searched.
+   */
+  private async prepareSearch(query: string, opts: SearchOpts): Promise<PreparedSearch | null> {
     if (typeof query !== 'string' || query.trim() === '') {
       throw new VaultError('INVALID_INPUT', 'Search query must not be empty.');
     }
@@ -1150,14 +1255,8 @@ export class LocalFSAdapter implements StorageAdapter {
               }),
             )
           ).filter((p): p is string => p !== null);
-    if (paths?.length === 0) return [];
+    if (paths?.length === 0) return null;
 
-    // The ceiling is MAX_SEARCH_SCAN, not MAX_SEARCH_RESULTS: the tool layer's public `limit`
-    // input is already capped at MAX_SEARCH_RESULTS by its own Zod schema, but vault_search's
-    // full-vault-scan fallback (when a tags/where candidate list is itself too large to trust)
-    // legitimately asks the adapter for up to MAX_SEARCH_SCAN raw matches to filter afterwards —
-    // this must not be silently re-clamped back down to 50 here.
-    const limit = Math.max(1, Math.min(opts.limit ?? MAX_SEARCH_RESULTS, MAX_SEARCH_SCAN));
     const prefix = normalizeVaultPath(opts.pathPrefix ?? '');
     const caseSensitive = opts.caseSensitive ?? false;
 
@@ -1181,11 +1280,82 @@ export class LocalFSAdapter implements StorageAdapter {
         throw new VaultError('NOT_FOUND', `${prefix || '/'} does not exist.`);
       }
     }
+    return { regex, prefix, caseSensitive, paths, matcher: safeSearchMatcher };
+  }
+
+  async search(query: string, opts: SearchOpts = {}): Promise<Match[]> {
+    const prepared = await this.prepareSearch(query, opts);
+    if (prepared === null) return [];
+    const { regex, prefix, caseSensitive, paths, matcher } = prepared;
+    // The ceiling is MAX_SEARCH_SCAN, not MAX_SEARCH_RESULTS: the tool layer's public `limit`
+    // input is already capped at MAX_SEARCH_RESULTS by its own Zod schema, but vault_search's
+    // full-vault-scan fallback (when a tags/where candidate list is itself too large to trust)
+    // legitimately asks the adapter for up to MAX_SEARCH_SCAN raw matches to filter afterwards —
+    // this must not be silently re-clamped back down to 50 here.
+    const limit = Math.max(1, Math.min(opts.limit ?? MAX_SEARCH_RESULTS, MAX_SEARCH_SCAN));
+    const perFile =
+      opts.maxPerFile === undefined ? undefined : Math.max(1, Math.min(opts.maxPerFile, limit));
 
     const matches = this.rg
-      ? await this.searchRipgrep(query, prefix, limit, caseSensitive, regex, paths)
-      : await this.searchJs(query, prefix, limit, caseSensitive, paths, safeSearchMatcher);
+      ? await this.searchRipgrep(query, prefix, limit, caseSensitive, regex, paths, perFile)
+      : await this.searchJs(query, prefix, limit, caseSensitive, paths, matcher, perFile);
     return matches.sort((a, b) => (a.path === b.path ? a.line - b.line : a.path < b.path ? -1 : 1));
+  }
+
+  /**
+   * The first pass of a ranked vault_search: for every file with at least one matching line, how
+   * many matching lines it has. Same preparation as `search` (`prepareSearch`), same engine, same
+   * exclusions; no limit.
+   */
+  async searchCounts(query: string, opts: SearchOpts = {}): Promise<Map<string, number>> {
+    const prepared = await this.prepareSearch(query, opts);
+    if (prepared === null) return new Map();
+    const { regex, prefix, caseSensitive, paths, matcher } = prepared;
+    return this.rg
+      ? await this.countRipgrep(query, prefix, caseSensitive, regex, paths)
+      : await this.countJs(query, prefix, caseSensitive, paths, matcher);
+  }
+
+  /** The files the builtin engine reads, in the order it reads them. */
+  private async jsCandidates(prefix: string, paths?: string[]): Promise<string[]> {
+    return paths
+      ? paths
+      : (await this.list(prefix, { depth: Number.POSITIVE_INFINITY, includeDirs: false })).map(
+          (e) => e.path,
+        );
+  }
+
+  /** A candidate's lines for the builtin engine, or null when it is skipped: not a text file,
+   *  unreadable, not UTF-8, or ruled out whole by the regex prefilter. */
+  private async jsLines(
+    candidate: string,
+    regexMatcher: SafeSearchMatcher | null | undefined,
+  ): Promise<string[] | null> {
+    if (!LocalFSAdapter.TEXT_EXTENSIONS.has(path.extname(candidate).toLowerCase())) return null;
+    let text: string;
+    try {
+      text = strictUtf8.decode(await fs.readFile(this.abs(candidate)));
+    } catch {
+      return null;
+    }
+    // The required-literal prefilter (src/vault/safe-regex.ts) rules out a whole file with one
+    // pass over its raw text, before ever splitting it into lines: the line test already runs
+    // the same check per LINE, but a file that fails it can never have a matching line, so this
+    // skips the split (and every per-line NFA run that would otherwise have to reject one at a
+    // time) entirely for a file the required literal doesn't appear in anywhere.
+    if (regexMatcher?.cannotMatch(text)) return null;
+    return text.split('\n');
+  }
+
+  /** The builtin engine's per-line test: the compiled regex, or a (case-folded) substring. */
+  private static jsLineTest(
+    query: string,
+    caseSensitive: boolean,
+    regexMatcher: SafeSearchMatcher | null | undefined,
+  ): (line: string) => boolean {
+    if (regexMatcher) return (line) => regexMatcher.find(line) !== null;
+    const needle = caseSensitive ? query : query.toLowerCase();
+    return (line) => (caseSensitive ? line : line.toLowerCase()).includes(needle);
   }
 
   private async searchJs(
@@ -1198,64 +1368,79 @@ export class LocalFSAdapter implements StorageAdapter {
      *  per line — when `regex: true` was requested and ripgrep is not available (see
      *  `src/vault/safe-regex.ts`). `null` for a literal (non-regex) search. */
     regexMatcher?: SafeSearchMatcher | null,
+    perFile = Number.POSITIVE_INFINITY,
   ): Promise<Match[]> {
-    const candidates = paths
-      ? paths
-      : (await this.list(prefix, { depth: Number.POSITIVE_INFINITY, includeDirs: false })).map(
-          (e) => e.path,
-        );
-    const needle = caseSensitive ? query : query.toLowerCase();
+    const candidates = await this.jsCandidates(prefix, paths);
+    const hit = LocalFSAdapter.jsLineTest(query, caseSensitive, regexMatcher);
     const out: Match[] = [];
     for (const candidate of candidates) {
-      if (!LocalFSAdapter.TEXT_EXTENSIONS.has(path.extname(candidate).toLowerCase())) continue;
-      let text: string;
-      try {
-        text = strictUtf8.decode(await fs.readFile(this.abs(candidate)));
-      } catch {
-        continue;
-      }
-      // The required-literal prefilter (src/vault/safe-regex.ts) rules out a whole file with one
-      // pass over its raw text, before ever splitting it into lines: `find()` below already runs
-      // the same check per LINE, but a file that fails it can never have a matching line, so this
-      // skips the split (and every per-line NFA run `find()` would otherwise have to reject one
-      // at a time) entirely for a file the required literal doesn't appear in anywhere.
-      if (regexMatcher?.cannotMatch(text)) continue;
-      const lines = text.split('\n');
-      for (let i = 0; i < lines.length && out.length < limit; i += 1) {
+      const lines = await this.jsLines(candidate, regexMatcher);
+      if (lines === null) continue;
+      let inFile = 0;
+      for (let i = 0; i < lines.length && out.length < limit && inFile < perFile; i += 1) {
         const line = lines[i] ?? '';
-        const hit = regexMatcher
-          ? regexMatcher.find(line) !== null
-          : (caseSensitive ? line : line.toLowerCase()).includes(needle);
         // the line as it is, trailing whitespace included: ripgrep mode returns the same bytes, and
         // an agent may hand this text back to vault_edit as the exact string to replace
-        if (hit) out.push({ path: candidate, line: i + 1, text: clampMatchText(line) });
+        if (hit(line)) {
+          out.push({ path: candidate, line: i + 1, text: clampMatchText(line) });
+          inFile += 1;
+        }
       }
       if (out.length >= limit) break;
     }
     return out;
   }
 
-  private async searchRipgrep(
+  private async countJs(
     query: string,
     prefix: string,
-    limit: number,
     caseSensitive: boolean,
+    paths: string[] | undefined,
+    regexMatcher: SafeSearchMatcher | null,
+  ): Promise<Map<string, number>> {
+    const candidates = await this.jsCandidates(prefix, paths);
+    const hit = LocalFSAdapter.jsLineTest(query, caseSensitive, regexMatcher);
+    // Every candidate is read once, as the one-at-a-time loop would (a count has no limit to stop
+    // at), by at most SEARCH_COUNT_READ_CONCURRENCY workers taking the next one in turn; each
+    // count lands at its candidate's own place, so the map is filled in candidate order after.
+    const perCandidate = new Array<number>(candidates.length).fill(0);
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      while (next < candidates.length) {
+        const i = next;
+        next += 1;
+        const lines = await this.jsLines(candidates[i] as string, regexMatcher);
+        if (lines === null) continue;
+        let count = 0;
+        for (const line of lines) if (hit(line)) count += 1;
+        perCandidate[i] = count;
+      }
+    };
+    const workers = Math.min(SEARCH_COUNT_READ_CONCURRENCY, candidates.length);
+    // All settled before anything is thrown, so no read is left running behind an error.
+    const settled = await Promise.allSettled(Array.from({ length: workers }, worker));
+    for (const outcome of settled) if (outcome.status === 'rejected') throw outcome.reason;
+    const counts = new Map<string, number>();
+    for (const [i, candidate] of candidates.entries()) {
+      const count = perCandidate[i] as number;
+      if (count > 0) counts.set(candidate, count);
+    }
+    return counts;
+  }
+
+  /**
+   * The arguments that say WHAT ripgrep searches, shared by the line search and the count pass so
+   * the two can never disagree on a pattern, a filter or an exclusion: the pattern mode, the line
+   * ends, the extension includes, the dot and reserved excludes, the pattern and the targets.
+   */
+  private rgPatternArgs(
+    query: string,
+    prefix: string,
     regex: boolean,
-    paths?: string[],
-    // Only the one retry below turns this off: ripgrep refuses a pattern that names `\r` under it.
-    crlf = regex,
-  ): Promise<Match[]> {
-    if (!this.rg) return [];
-    const args = [
-      // First, always: a user's ripgrep config file (RIPGREP_CONFIG_PATH) must not widen the
-      // search past the vault (--follow) or switch on the backtracking engine (--pcre2).
-      '--no-config',
-      '--json',
-      '--no-messages',
-      '--no-ignore',
-      caseSensitive ? '--case-sensitive' : '--ignore-case',
-      '--max-count',
-      String(limit),
+    paths: string[] | undefined,
+    crlf: boolean,
+  ): string[] {
+    return [
       // Regex mode drops -F/--fixed-strings so ripgrep's (RE2-derived, linear-time) regex engine
       // applies; --pcre2 is never enabled (Global Constraint — no backtracking engine on
       // user-supplied patterns). Literal mode is byte-for-byte the existing behaviour.
@@ -1275,9 +1460,9 @@ export class LocalFSAdapter implements StorageAdapter {
       // NOTE: these globs only take effect when ripgrep is walking `prefix` itself
       // (paths === undefined): ripgrep does NOT apply --glob filters to files named explicitly on
       // the command line. When `paths` is given, nothing that is dot-hidden, reserved or leads
-      // there is searched because of the filter and the resolved-location check in search()
-      // above, not because of the globs below (the dot-file and dot-folder globs and the reserved
-      // `--iglob`); they stay for the directory-walk case.
+      // there is searched because of the filter and the resolved-location check in
+      // prepareSearch() above, not because of the globs below (the dot-file and dot-folder globs
+      // and the reserved `--iglob`); they stay for the directory-walk case.
       '--glob',
       '!.*',
       '--glob',
@@ -1287,7 +1472,7 @@ export class LocalFSAdapter implements StorageAdapter {
       // `_brainstem` basename at any depth, so a legitimate nested look-alike such as
       // `notes/_brainstem/x.md` is still searchable. `--iglob` (not `--glob`) so a folder named
       // `_Brainstem` on a disk that folds letter case is excluded too; the glob folds ASCII
-      // only, so the result handler below also drops anything isPolicyForbidden (the backstop).
+      // only, so the result handlers also drop anything isPolicyForbidden (the backstop).
       '--iglob',
       `!/${RESERVED_DIR}/**`,
       ...(regex ? ['-e', query] : []),
@@ -1295,10 +1480,70 @@ export class LocalFSAdapter implements StorageAdapter {
       // Literal mode keeps the query as the bare positional pattern (unchanged from before);
       // regex mode already carried it via -e above, so only the search target(s) follow --.
       // `paths` are resolved to absolute paths (like the single-prefix case below) so ripgrep's
-      // JSON output always reports absolute paths, which this.rel() can convert back correctly
+      // output always reports absolute paths, which this.rel() can convert back correctly
       // regardless of how ripgrep echoes a given path argument.
       ...(regex ? [] : [query]),
       ...(paths ? paths.map((p) => this.abs(p)) : [this.abs(prefix)]),
+    ];
+  }
+
+  /** A pattern ripgrep refused, as the same INVALID_INPUT the builtin engine raises, so a caller
+   *  can correct it; null when the failure was something else. */
+  private static rgPatternError(stderrText: string, regex: boolean): VaultError | null {
+    if (!regex) return null;
+    if (/^rg: regex parse error:/m.test(stderrText)) {
+      const reason = /^error: (.+)$/m.exec(stderrText)?.[1]?.trim();
+      return new VaultError(
+        'INVALID_INPUT',
+        `Invalid regular expression${reason ? `: ${reason}` : ''}.`,
+      );
+    }
+    const literal = /^rg: the literal "([^"\n]+)" is not allowed in a regex$/m.exec(
+      stderrText,
+    )?.[1];
+    if (literal !== undefined) {
+      return new VaultError(
+        'INVALID_INPUT',
+        `Invalid regular expression: the literal "${literal}" is not allowed in a regex.`,
+      );
+    }
+    return null;
+  }
+
+  /** `--crlf` made ripgrep refuse a pattern that names a carriage return (`end\r?$`, `[\r]`). */
+  private static rgRefusedCrlf(
+    exitCode: number | null,
+    crlf: boolean,
+    stderrText: string,
+  ): boolean {
+    return (
+      exitCode === 2 && crlf && stderrText.includes('the literal "\\r" is not allowed in a regex')
+    );
+  }
+
+  private async searchRipgrep(
+    query: string,
+    prefix: string,
+    limit: number,
+    caseSensitive: boolean,
+    regex: boolean,
+    paths?: string[],
+    perFile?: number,
+    // Only the one retry below turns this off: ripgrep refuses a pattern that names `\r` under it.
+    crlf = regex,
+  ): Promise<Match[]> {
+    if (!this.rg) return [];
+    const args = [
+      // First, always: a user's ripgrep config file (RIPGREP_CONFIG_PATH) must not widen the
+      // search past the vault (--follow) or switch on the backtracking engine (--pcre2).
+      '--no-config',
+      '--json',
+      '--no-messages',
+      '--no-ignore',
+      caseSensitive ? '--case-sensitive' : '--ignore-case',
+      '--max-count',
+      String(perFile ?? limit),
+      ...this.rgPatternArgs(query, prefix, regex, paths, crlf),
     ];
     const rg = this.rg;
     const out: Match[] = [];
@@ -1366,40 +1611,117 @@ export class LocalFSAdapter implements StorageAdapter {
             (exitCode === 2 && sawSummary)
           ) {
             resolve(out);
-          } else if (
-            exitCode === 2 &&
-            crlf &&
-            stderrText.includes('the literal "\\r" is not allowed in a regex')
-          ) {
-            // `--crlf` made ripgrep refuse a pattern that names a carriage return (`end\r?$`,
-            // `[\r]`). Searched once more without it, such a pattern behaves as it did before
+          } else if (LocalFSAdapter.rgRefusedCrlf(exitCode, crlf, stderrText)) {
+            // Searched once more without `--crlf`, such a pattern behaves as it did before
             // `--crlf` was added; same arguments otherwise, so the same limit and exclusions.
-            resolve(this.searchRipgrep(query, prefix, limit, caseSensitive, regex, paths, false));
-          } else if (exitCode === 2 && regex && /^rg: regex parse error:/m.test(stderrText)) {
-            // Same class of error the builtin engine raises, so a caller can correct the pattern.
-            const reason = /^error: (.+)$/m.exec(stderrText)?.[1]?.trim();
-            reject(
-              new VaultError(
-                'INVALID_INPUT',
-                `Invalid regular expression${reason ? `: ${reason}` : ''}.`,
-              ),
-            );
-          } else if (
-            exitCode === 2 &&
-            regex &&
-            /^rg: the literal "[^"\n]+" is not allowed in a regex$/m.test(stderrText)
-          ) {
-            const literal = /^rg: the literal "([^"\n]+)" is not allowed in a regex$/m.exec(
-              stderrText,
-            )?.[1];
-            reject(
-              new VaultError(
-                'INVALID_INPUT',
-                `Invalid regular expression: the literal "${literal}" is not allowed in a regex.`,
-              ),
+            resolve(
+              this.searchRipgrep(query, prefix, limit, caseSensitive, regex, paths, perFile, false),
             );
           } else {
-            reject(new VaultError('IO', 'Search failed.'));
+            const patternError =
+              exitCode === 2 ? LocalFSAdapter.rgPatternError(stderrText, regex) : null;
+            reject(patternError ?? new VaultError('IO', 'Search failed.'));
+          }
+        });
+      });
+    });
+  }
+
+  /**
+   * ripgrep's count pass (`--count --with-filename --null`: `path NUL count LF` for each file
+   * with at least one matching line — lines, not occurrences). The same pattern, filter and
+   * exclusion arguments as the line search (`rgPatternArgs`), the same `--no-config` first, the
+   * same policy backstop on every path it reports, the same `--crlf` retry.
+   */
+  private async countRipgrep(
+    query: string,
+    prefix: string,
+    caseSensitive: boolean,
+    regex: boolean,
+    paths?: string[],
+    crlf = regex,
+  ): Promise<Map<string, number>> {
+    if (!this.rg) return new Map();
+    const args = [
+      // First, always (see searchRipgrep).
+      '--no-config',
+      '--count',
+      '--with-filename',
+      '--null',
+      '--no-messages',
+      '--no-ignore',
+      caseSensitive ? '--case-sensitive' : '--ignore-case',
+      ...this.rgPatternArgs(query, prefix, regex, paths, crlf),
+    ];
+    const rg = this.rg;
+    const counts = new Map<string, number>();
+    const record = (rawPath: Buffer, rawCount: Buffer): void => {
+      let absPath: string;
+      try {
+        absPath = strictUtf8.decode(rawPath);
+      } catch {
+        return; // a path that is not UTF-8: the line search skips it too (no `path.text`)
+      }
+      const filePath = this.rel(absPath);
+      if (isPolicyForbidden(filePath)) return;
+      const count = Number(rawCount.toString('ascii'));
+      if (Number.isInteger(count) && count > 0) counts.set(filePath, count);
+    };
+    return await new Promise<Map<string, number>>((resolve, reject) => {
+      const child = spawn(rg, args, {
+        cwd: this.root,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      let settled = false;
+      const finish = (fn: () => void): void => {
+        if (settled) return;
+        settled = true;
+        fn();
+      };
+      let stderrText = '';
+      child.stderr?.setEncoding('utf8');
+      child.stderr?.on('data', (chunk: string) => {
+        if (stderrText.length < 4096) stderrText += chunk;
+      });
+      // A path may hold a line feed but never a NUL: each record is read up to its NUL, then
+      // its count up to the next line feed.
+      let pending: Buffer = Buffer.alloc(0);
+      child.stdout?.on('data', (chunk: Buffer) => {
+        pending = pending.length === 0 ? chunk : Buffer.concat([pending, chunk]);
+        let start = 0;
+        for (;;) {
+          const nul = pending.indexOf(0, start);
+          if (nul === -1) break;
+          const lf = pending.indexOf(0x0a, nul);
+          if (lf === -1) break;
+          record(pending.subarray(start, nul), pending.subarray(nul + 1, lf));
+          start = lf + 1;
+        }
+        pending = pending.subarray(start);
+      });
+      child.on('error', () => {
+        finish(() => reject(new VaultError('IO', 'Search failed.')));
+      });
+      child.on('close', (exitCode) => {
+        finish(() => {
+          // exit 1 == no matches. Exit 2 with nothing on stderr: `--no-messages` silenced a file
+          // it could not read, which the builtin engine skips too; the counts found stand.
+          // ASSUMPTION: `--count` writes no summary record, so unlike the line search (which
+          // trusts exit 2 only after its JSON summary) this cannot tell that case from a fatal
+          // failure that prints nothing; such a failure would give partial counts, not IO.
+          // Checked against ripgrep 16: a bad pattern and a bad argument still print under
+          // `--no-messages`; a target that is gone prints nothing, and there the line search too
+          // ends with a summary and no matches (the folder was probed in prepareSearch, so only
+          // a folder removed in between gets here).
+          if (exitCode === 0 || exitCode === 1 || (exitCode === 2 && stderrText.trim() === '')) {
+            resolve(counts);
+          } else if (LocalFSAdapter.rgRefusedCrlf(exitCode, crlf, stderrText)) {
+            resolve(this.countRipgrep(query, prefix, caseSensitive, regex, paths, false));
+          } else {
+            const patternError =
+              exitCode === 2 ? LocalFSAdapter.rgPatternError(stderrText, regex) : null;
+            reject(patternError ?? new VaultError('IO', 'Search failed.'));
           }
         });
       });

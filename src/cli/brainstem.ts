@@ -33,8 +33,17 @@ import { tunnelUrlReader } from './tunnel-url.ts';
 import type { VaultPathContext } from './vault-path.ts';
 
 /** Where the local stdio server, run from this checkout, looks for a vendored ripgrep. */
-const doctorRipgrep = () =>
-  locateRipgrep({ vendorDir: path.join(import.meta.dirname, '..', '..', 'vendor', 'ripgrep') });
+const checkoutVendorDir = path.join(import.meta.dirname, '..', '..', 'vendor', 'ripgrep');
+const doctorRipgrep = () => locateRipgrep({ vendorDir: checkoutVendorDir });
+
+/** The ripgrep fetch state `doctor` reports (the stdio action's fetch is in ripgrep-fetch.ts). */
+const doctorRipgrepFetch = async () => {
+  const { readFetchFailure, FETCH_OPT_OUT_VAR } = await import('./ripgrep-fetch.ts');
+  return {
+    failedAt: await readFetchFailure(checkoutVendorDir),
+    disabled: process.env[FETCH_OPT_OUT_VAR] === '1',
+  };
+};
 
 const NON_INTERACTIVE_MESSAGE =
   'pass --vault (and --tunnel-token/--public-url or the answers cannot be prompted)';
@@ -282,6 +291,7 @@ export function buildProgram(
                 vaultCtx: createVaultCtx(repoDir),
                 print,
                 locateRipgrep: doctorRipgrep,
+                ripgrepFetch: doctorRipgrepFetch,
                 prerequisitesOnly,
               }),
             hasEnv: async () => (await loadEnvMapOrNull(repoDir)) !== null,
@@ -359,6 +369,7 @@ export function buildProgram(
           vaultCtx: createVaultCtx(repoDir),
           print: (line) => console.log(line),
           locateRipgrep: doctorRipgrep,
+          ripgrepFetch: doctorRipgrepFetch,
         });
       });
     });
@@ -429,6 +440,16 @@ export function buildProgram(
       // it never returns a number for runAction to translate into process.exitCode.
       // The install's .env carries the vault settings the owner already chose (time zone, daily
       // notes); without it a daily note lands at the vault root instead of its folder.
+      // A source checkout without ripgrep fetches the pinned release once, before the server
+      // starts (stderr only; a failure never stops the server). A dynamic import: the Docker image
+      // and the bundle never reach it.
+      const { tryEnsureHostRipgrep } = await import('./ripgrep-fetch.ts');
+      await tryEnsureHostRipgrep({
+        vendorDir: checkoutVendorDir,
+        env: process.env,
+        now: Date.now,
+        warn: (line) => process.stderr.write(`${line}\n`),
+      });
       await runStdioServer({
         vaultOverride: opts.vault,
         readOnlyOverride: opts.readOnly,

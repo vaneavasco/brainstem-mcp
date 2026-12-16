@@ -2,9 +2,9 @@
  * The incremental link tables (`new VaultGraph(index)`, the default): after one full build they
  * are kept up to date by applying only the paths that changed (ADR 0010). Owns everything that
  * takes: the pending changed paths and the notification count, the entry seen per note, the
- * per-source dependency records and their interned tokens, the backlinks by target and source
- * (with a lazily built ordered list per target), the members of keys several paths share, and
- * `applyPending` with its helpers.
+ * per-source dependency records and their interned tokens, each note's resolutions and each
+ * target's sources (backlink records are built on request from those two), the members of keys
+ * several paths share, and `applyPending` with its helpers.
  *
  * It must never decide when to update or rebuild (that is `VaultGraph.ensureFresh`, which reads
  * `overflowed` and `notificationCount` from here), never touch the tag tables (`applyPending`
@@ -19,7 +19,7 @@ import type { FrontmatterIndex, IndexChange, IndexEntry } from './frontmatter-in
 import { assetTokens, lookupOf, norm, noteTokens, stripMd, tokensOf } from './graph-lookup.ts';
 import { NameTables } from './graph-names.ts';
 import type { Anchor, Backlink, LinkTables, Resolution, ResolvedLink } from './graph-types.ts';
-import { frontmatterTags } from './note-parse.ts';
+import { frontmatterTags, type LinkRef } from './note-parse.ts';
 
 /** More changed paths than this between two queries: the graph rebuilds instead of updating. */
 export const MAX_INCREMENTAL_CHANGES = 2_000;
@@ -28,6 +28,14 @@ export const MAX_INCREMENTAL_CHANGES = 2_000;
  *  times its size at the last rebuild (and more than `INTERN_FLOOR`). */
 export const INTERN_SLACK = 2;
 export const INTERN_FLOOR = 10_000;
+
+/** Up to this many sources a target keeps them in an exact-size array; above it, in a Set. */
+export const SOURCE_SET_THRESHOLD = 8;
+
+/** The one resolution every unresolved link shares. */
+const UNRESOLVED: Resolution = Object.freeze({ status: 'unresolved' });
+/** The resolutions of a note without links. */
+const NO_RESOLUTIONS: readonly Resolution[] = Object.freeze([]);
 
 export class IncrementalLinks implements LinkTables {
   private readonly index: FrontmatterIndex;
@@ -66,14 +74,15 @@ export class IncrementalLinks implements LinkTables {
   private noteKeyMembers = new Map<string, Set<string>>();
   private assetKeyMembers = new Map<string, Set<string>>();
 
-  private outgoingByPath = new Map<string, ResolvedLink[]>();
-  /** target -> source -> that source's links resolving to the target, in link order. The only
-   *  record of backlinks in this mode. */
-  private backlinksBySource = new Map<string, Map<string, Backlink[]>>();
-  /** A cache of the ordered list per target, built from `backlinksBySource` on first read and
-   *  deleted whenever a source's contributions to that target change; a full rebuild starts it
-   *  empty. */
-  private orderedBacklinks = new Map<string, Backlink[]>();
+  /** Per note, what each link of its `seen` entry resolved to, index-aligned with `links` and
+   *  sized to fit. A link resolved without an anchor holds its target's shared resolution, an
+   *  unresolved one `UNRESOLVED` (both frozen); anchored and ambiguous links hold their own. */
+  private outgoingByPath = new Map<string, readonly Resolution[]>();
+  /** target -> the notes whose resolutions point at it, and how many links that is. With
+   *  `outgoingByPath` and `seen`, the only record of backlinks in this mode: `backlinks()` builds
+   *  the list on request, and nothing caches it (a cached list would hold a record per link
+   *  again). */
+  private backlinksBySource = new Map<string, TargetBacklinks>();
   /** Note paths in code-unit order (index.all() order). Set by each full rebuild; recomputed
    *  lazily once a note was added or removed (`pathsStale`). */
   private paths: string[] = [];
@@ -124,7 +133,6 @@ export class IncrementalLinks implements LinkTables {
     this.assetKeyMembers = new Map();
     this.outgoingByPath = new Map();
     this.backlinksBySource = new Map();
-    this.orderedBacklinks = new Map();
     this.paths = [];
     this.pathsStale = false;
     this.names.reset();
@@ -159,7 +167,6 @@ export class IncrementalLinks implements LinkTables {
     }
 
     this.outgoingByPath = new Map();
-    this.orderedBacklinks = new Map();
     for (const entry of entries) this.resolveSource(entry);
     this.internBaseline = this.interned.size;
 
@@ -174,30 +181,59 @@ export class IncrementalLinks implements LinkTables {
     return this.names.resolve(target, fromPath, anchor);
   }
 
+  /** Built on request: the records are not stored. */
   outgoing(path: string): ResolvedLink[] | undefined {
+    const resolutions = this.outgoingByPath.get(path);
+    if (!resolutions) return undefined;
+    const links = this.linksOf(path) as readonly LinkRef[];
+    return resolutions.map((resolution, i) => ({ link: links[i] as LinkRef, resolution }));
+  }
+
+  linksOf(path: string): readonly LinkRef[] | undefined {
+    return this.outgoingByPath.has(path) ? this.seen.get(path)?.links : undefined;
+  }
+
+  resolutionsOf(path: string): readonly Resolution[] | undefined {
     return this.outgoingByPath.get(path);
   }
 
-  /** Ordered by source path (code units), then link position. */
+  /** Ordered by source path (code units), then link position. Built on each call: the sources
+   *  sorted, then each source's links whose resolution points here. */
   backlinks(path: string): Backlink[] {
-    const cached = this.orderedBacklinks.get(path);
-    if (cached) return cached;
-    const bySource = this.backlinksBySource.get(path);
-    if (!bySource) return [];
     const list: Backlink[] = [];
-    for (const source of [...bySource.keys()].sort()) {
-      for (const b of bySource.get(source) ?? []) list.push(b);
+    for (const source of this.backlinkSources(path)) {
+      const links = this.linksOf(source) as readonly LinkRef[];
+      const resolutions = this.outgoingByPath.get(source) as readonly Resolution[];
+      for (let i = 0; i < resolutions.length; i += 1) {
+        const r = resolutions[i] as Resolution;
+        if (r.status === 'resolved' && r.path === path) {
+          list.push({ source, link: links[i] as LinkRef });
+        }
+      }
     }
-    this.orderedBacklinks.set(path, list);
     return list;
   }
 
+  backlinkCount(path: string): number {
+    return this.backlinksBySource.get(path)?.count ?? 0;
+  }
+
+  backlinkSources(path: string): string[] {
+    const sources = this.backlinksBySource.get(path)?.sources;
+    if (sources === undefined) return [];
+    if (typeof sources === 'string') return [sources];
+    return [...sources].sort();
+  }
+
   foreignBacklinkCount(path: string): number {
-    let count = 0;
-    for (const [source, links] of this.backlinksBySource.get(path) ?? []) {
-      if (source !== path) count += links.length;
+    const record = this.backlinksBySource.get(path);
+    if (!record) return 0;
+    if (!hasSource(record, path)) return record.count;
+    let own = 0;
+    for (const r of this.outgoingByPath.get(path) ?? []) {
+      if (r.status === 'resolved' && r.path === path) own += 1;
     }
-    return count;
+    return record.count - own;
   }
 
   entryPaths(): string[] {
@@ -246,8 +282,9 @@ export class IncrementalLinks implements LinkTables {
       const was = this.seen.get(path) as IndexEntry;
       const now = this.index.get(path) as IndexEntry;
       if (!sameAnchors(was, now)) {
-        for (const [source, links] of this.backlinksBySource.get(path) ?? []) {
-          if (links.some((b) => b.link.heading || b.link.block)) dirty.add(source);
+        const sources = this.backlinksBySource.get(path)?.sources ?? [];
+        for (const source of typeof sources === 'string' ? [sources] : sources) {
+          if (this.linksAnchoredTo(source, path)) dirty.add(source);
         }
       }
       if (!sameTags(was, now)) tagsChanged = true;
@@ -317,39 +354,55 @@ export class IncrementalLinks implements LinkTables {
    */
   private resolveSource(entry: IndexEntry): void {
     const tokens = new Set<string>();
-    const resolved: ResolvedLink[] = [];
-    for (const link of entry.links) {
-      const lk = lookupOf(link.target);
-      for (const t of tokensOf(lk)) tokens.add(this.intern(t));
-      resolved.push({
-        link,
-        resolution: this.names.resolve(
-          link.target,
-          entry.path,
-          {
-            heading: link.heading,
-            block: link.block,
-          },
-          lk,
-        ),
-      });
-    }
-    this.outgoingByPath.set(entry.path, resolved);
+    const resolutions =
+      entry.links.length === 0
+        ? NO_RESOLUTIONS
+        : entry.links.map((link) => {
+            const lk = lookupOf(link.target);
+            for (const t of tokensOf(lk)) tokens.add(this.intern(t));
+            const anchor = { heading: link.heading, block: link.block };
+            return this.shared(this.names.resolve(link.target, entry.path, anchor, lk));
+          });
+    this.outgoingByPath.set(entry.path, resolutions);
     this.deps.set(entry.path, [...tokens]);
-    for (const rl of resolved) {
-      if (rl.resolution.status !== 'resolved') continue;
-      const target = rl.resolution.path;
-      let bySource = this.backlinksBySource.get(target);
-      if (!bySource) {
-        bySource = new Map();
-        this.backlinksBySource.set(target, bySource);
-      }
-      const list = bySource.get(entry.path);
-      const backlink = { source: entry.path, link: rl.link };
-      if (list) list.push(backlink);
-      else bySource.set(entry.path, [backlink]);
-      this.orderedBacklinks.delete(target);
+    for (const r of resolutions) {
+      if (r.status !== 'resolved') continue;
+      const record = this.backlinksBySource.get(r.path) as TargetBacklinks;
+      record.count += 1;
+      addSource(record, entry.path);
     }
+  }
+
+  /**
+   * The shared frozen object for an unresolved link or a link resolved without an anchor; any
+   * other resolution as it is. A resolved one makes sure its target has a backlink record (the
+   * caller adds this source and the link to it), which holds the target's shared object.
+   */
+  private shared(r: Resolution): Resolution {
+    if (r.status === 'unresolved') return UNRESOLVED;
+    if (r.status !== 'resolved') return r;
+    let record = this.backlinksBySource.get(r.path);
+    if (!record) {
+      record = { sources: [], count: 0, plain: undefined };
+      this.backlinksBySource.set(r.path, record);
+    }
+    if (r.anchorFound !== undefined) return r;
+    record.plain ??= Object.freeze(r);
+    return record.plain;
+  }
+
+  /** Whether one of the source's links with a heading or block anchor resolves to `target`. */
+  private linksAnchoredTo(source: string, target: string): boolean {
+    const links = this.linksOf(source) ?? [];
+    const resolutions = this.outgoingByPath.get(source) ?? [];
+    for (let i = 0; i < resolutions.length; i += 1) {
+      const r = resolutions[i] as Resolution;
+      const link = links[i] as LinkRef;
+      if (r.status === 'resolved' && r.path === target && (link.heading || link.block)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -375,14 +428,14 @@ export class IncrementalLinks implements LinkTables {
 
   /** Removes one source's contributions to its targets' backlinks. */
   private dropContributions(source: string): void {
-    for (const rl of this.outgoingByPath.get(source) ?? []) {
-      if (rl.resolution.status !== 'resolved') continue;
-      const target = rl.resolution.path;
-      const bySource = this.backlinksBySource.get(target);
-      if (!bySource) continue;
-      bySource.delete(source);
-      if (bySource.size === 0) this.backlinksBySource.delete(target);
-      this.orderedBacklinks.delete(target);
+    for (const r of this.outgoingByPath.get(source) ?? []) {
+      if (r.status !== 'resolved') continue;
+      const record = this.backlinksBySource.get(r.path);
+      if (!record) continue;
+      record.count -= 1;
+      // The last link: the record goes, with the shared resolution no other link holds now.
+      if (record.count === 0) this.backlinksBySource.delete(r.path);
+      else removeSource(record, source);
     }
   }
 
@@ -460,6 +513,58 @@ export class IncrementalLinks implements LinkTables {
       for (const a of this.index.assets()) if (members.has(a)) last = a;
       if (last !== undefined) this.names.assetsByPath.set(key, last);
     }
+  }
+}
+
+/** One target's backlinks, without a record per link. */
+interface TargetBacklinks {
+  /** The notes linking to the target: one as a string, up to `SOURCE_SET_THRESHOLD` in an
+   *  exact-size array, more in a Set. Empty (`[]`) only between `shared` creating the record and
+   *  `resolveSource` adding the first source. */
+  sources: string | string[] | Set<string>;
+  /** Links resolving to the target, over all its sources. */
+  count: number;
+  /** The frozen resolution every link to the target without an anchor shares; made on first
+   *  use. */
+  plain: Resolution | undefined;
+}
+
+function hasSource(record: TargetBacklinks, source: string): boolean {
+  const s = record.sources;
+  if (typeof s === 'string') return s === source;
+  return Array.isArray(s) ? s.includes(source) : s.has(source);
+}
+
+/** Adds a source once (a note with several links to the target is one source). O(threshold). */
+function addSource(record: TargetBacklinks, source: string): void {
+  const s = record.sources;
+  if (typeof s === 'string') {
+    if (s !== source) record.sources = [s, source];
+  } else if (Array.isArray(s)) {
+    if (s.includes(source)) return;
+    if (s.length === 0) record.sources = source;
+    else if (s.length < SOURCE_SET_THRESHOLD) record.sources = [...s, source];
+    else record.sources = new Set([...s, source]);
+  } else {
+    s.add(source);
+  }
+}
+
+/**
+ * Removes a source, if held: O(threshold) in an array, O(1) in a Set (O(threshold) on the step
+ * back to an array). A lone string is left alone: it is the only source, so the record still has
+ * links only while more of that source's own links are being dropped, and the caller deletes the
+ * record at the last one.
+ */
+function removeSource(record: TargetBacklinks, source: string): void {
+  const s = record.sources;
+  if (typeof s === 'string') return;
+  if (Array.isArray(s)) {
+    if (!s.includes(source)) return;
+    const rest = s.filter((x) => x !== source);
+    record.sources = rest.length === 1 ? (rest[0] as string) : rest;
+  } else if (s.delete(source) && s.size <= SOURCE_SET_THRESHOLD) {
+    record.sources = [...s];
   }
 }
 

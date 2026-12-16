@@ -174,6 +174,76 @@ describe('resolveLocalCacheDir (deps injected, no real filesystem)', () => {
   });
 });
 
+describe('resolveLocalCacheDir: BRAINSTEM_CACHE_VAULT_ID', () => {
+  it('unset or empty: the key is exactly the vault key of the real path, as before', async () => {
+    const expected = sha256hex('/vaults/mine').slice(0, 16);
+    for (const env of [{}, { BRAINSTEM_CACHE_VAULT_ID: '' }]) {
+      const result = await resolveLocalCacheDir('/vaults/mine', deps({ env }));
+      expect(result.ok && result.key).toBe(expected);
+    }
+  });
+
+  it('set: mixed into the key, so two ids on one vault path get two folders', async () => {
+    const plain = await resolveLocalCacheDir('/vault', deps());
+    const a = await resolveLocalCacheDir(
+      '/vault',
+      deps({ env: { BRAINSTEM_CACHE_VAULT_ID: '/srv/vault-a' } }),
+    );
+    const b = await resolveLocalCacheDir(
+      '/vault',
+      deps({ env: { BRAINSTEM_CACHE_VAULT_ID: '/srv/vault-b' } }),
+    );
+    if (!plain.ok || !a.ok || !b.ok) throw new Error('expected three resolved folders');
+    expect(new Set([plain.key, a.key, b.key]).size).toBe(3);
+    expect(new Set([plain.dir, a.dir, b.dir]).size).toBe(3);
+    expect(a.key).toMatch(/^[0-9a-f]{16}$/);
+  });
+});
+
+describe('resolveLocalCacheDir: a refusal carries a reason with no path in it', () => {
+  const cases: [string, Partial<LocalCacheEnvDeps & { fs: LocalCacheFsDeps }>][] = [
+    ['a relative BRAINSTEM_CACHE_HOME', { env: { BRAINSTEM_CACHE_HOME: 'relative/path' } }],
+    ['a cache base inside the vault', { env: { BRAINSTEM_CACHE_HOME: '/vaults/mine/cache' } }],
+    [
+      'a folder that cannot be created',
+      {
+        fs: {
+          mkdir: async () => {
+            throw Object.assign(new Error("EACCES: permission denied, mkdir '/x'"), {
+              code: 'EACCES',
+            });
+          },
+          realpath: async (p) => p,
+        },
+      },
+    ],
+  ];
+  for (const [name, over] of cases) {
+    it(name, async () => {
+      const result = await resolveLocalCacheDir('/vaults/mine', deps(over));
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+      expect(result.reason.length).toBeGreaterThan(0);
+      expect(result.reason).not.toMatch(/\/(vaults|home|x)\b|relative\/path/);
+    });
+  }
+
+  it('names the error code when the folder cannot be created', async () => {
+    const result = await resolveLocalCacheDir(
+      '/vaults/mine',
+      deps({
+        fs: {
+          mkdir: async () => {
+            throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+          },
+          realpath: async (p) => p,
+        },
+      }),
+    );
+    expect(!result.ok && result.reason).toContain('EACCES');
+  });
+});
+
 function sampleEntry(over: Partial<IndexEntry> = {}): IndexEntry {
   return {
     path: 'a.md',
@@ -447,6 +517,23 @@ describe('save + load round trip, against the real filesystem', () => {
     expect(saveResult.ok).toBe(true);
     const loaded = await handle.load();
     expect(loaded.entries?.size).toBe(1);
+  });
+
+  it("createIndexCacheHandle reports a failed write by its error code, never the file's path", async () => {
+    const handle = createIndexCacheHandle(dir, vaultKeyValue, '2.0.0');
+    const spy = vi.spyOn(fs, 'rename').mockRejectedValueOnce(
+      Object.assign(new Error(`EACCES: permission denied, rename '${dir}' -> '${dir}'`), {
+        code: 'EACCES',
+      }),
+    );
+    try {
+      const result = await handle.save([sampleEntry()], 1);
+      expect(result.ok).toBe(false);
+      expect(result.reason).toContain('EACCES');
+      expect(result.reason).not.toContain(dir);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   describe('F3: "racily clean" entries are never written to the cache', () => {

@@ -5,6 +5,7 @@ import {
   DEFAULT_RECONCILE_MIN_GAP_MS,
   DEFAULT_RECONCILE_MS,
   DEFAULT_SETTLE_RETRY_MS,
+  HTTP_INDEX_CACHE_SAVE_BUDGET_MS,
   INDEX_CACHE_DEAD_CLIENT_SKIP_NOTES,
   INDEX_CACHE_HOURLY_SAVE_MS,
   INDEX_CACHE_RACY_RESAVE_MS,
@@ -28,11 +29,12 @@ import {
   type ReconcileResult,
 } from './frontmatter-index.ts';
 import { VaultGraph } from './graph.ts';
+import { type IndexWorkerStats, type IndexWorkersOption, workerPlanFor } from './index-pool.ts';
 
 /**
- * The machine-local index cache (stdio only — see `src/storage/local-cache.ts` and
- * `src/stdio-main.ts`, the only caller that constructs one). Kept deliberately free of any path
- * or environment logic: `runtime.ts` only loads, upserts and saves through this interface.
+ * The machine-local index cache (`src/storage/local-cache.ts`, wired for both entry points by
+ * `src/storage/local-cache-wiring.ts`). Kept deliberately free of any path or environment logic:
+ * `runtime.ts` only loads, upserts and saves through this interface.
  */
 export interface IndexCacheOption {
   load(): Promise<{
@@ -48,7 +50,7 @@ export interface IndexCacheOption {
   ): Promise<{ ok: boolean; reason?: string; durationMs: number; racySkipped?: number }>;
 }
 
-/** `brainstem_ping`'s `index.cache` field (stdio only) — the numbers of THIS boot. */
+/** `brainstem_ping`'s `index.cache` field — the numbers of THIS boot. */
 export interface IndexCacheStats {
   used: boolean;
   entriesFromCache: number;
@@ -59,6 +61,16 @@ export interface IndexCacheStats {
   /** Set only when a cache was found but thrown out whole (bad schema, wrong vault, corrupt
    *  header) — never set when there was simply no cache yet. */
   rejected?: string;
+}
+
+/** What the public `/health` says about the index cache, and nothing more (no counts, no
+ *  reasons): `used` when this start took entries from it, `built` when it is on but gave this
+ *  start nothing, `off` when there is none (switched off, or its folder could not be used). */
+export type IndexCacheHealth = 'used' | 'built' | 'off';
+
+export function indexCacheHealth(stats: IndexCacheStats | undefined): IndexCacheHealth {
+  if (!stats) return 'off';
+  return stats.entriesFromCache > 0 ? 'used' : 'built';
 }
 
 export interface VaultSettings {
@@ -116,9 +128,12 @@ export interface VaultRuntime {
   /** How long a gated tool call (see `registerVaultTools`) waits for `indexReady` before giving
    *  up and answering the "still building" error. Defaults to `INDEX_WAIT_MS`. */
   indexWaitMs: number;
-  /** THIS boot's use of the machine-local index cache (stdio only); undefined when no
-   *  `indexCache` option was given (the HTTP server, or a `deferIndex: false` boot). */
+  /** THIS boot's use of the machine-local index cache, in either boot; undefined when no
+   *  `indexCache` option was given (the cache is off, or its folder could not be used). */
   indexCacheStats(): IndexCacheStats | undefined;
+  /** THIS boot's index workers (`src/vault/index-pool.ts`): undefined unless its fill tried a
+   *  pool (`brainstem_ping`'s `index.workers`). */
+  indexWorkerStats(): IndexWorkerStats | undefined;
   /** `reason: 'client-dead'` (the stdio entrypoint's abrupt-disconnect shutdown routes — a broken
    *  pipe, a destroyed stdout, stdin closing without an 'end') lets the index-cache save skip
    *  itself for a large index instead of spending the shutdown window on a write nobody is
@@ -187,9 +202,14 @@ export interface LocalRuntimeOptions {
   /** Overrides `INDEX_WAIT_MS` for this runtime (see `VaultRuntime.indexWaitMs`); tests shorten it
    *  to see the "still building" error without a real 45 s wait. */
   indexWaitMs?: number;
-  /** Machine-local cache of the frontmatter index (stdio only — `src/storage/local-cache.ts` via
-   *  `src/stdio-main.ts`); undefined disables it. Only meaningful together with `deferIndex: true`
-   *  — the non-deferred (HTTP) boot never looks at it. */
+  /** Build the link graph in the background as soon as the index is ready (default true), so the
+   *  first `vault_outline`/`vault_links` after a start does not pay for it. Runtime option only;
+   *  tests and the scale run turn it off where laziness or the index alone is the point. */
+  warmGraph?: boolean;
+  /** Machine-local cache of the frontmatter index (`src/storage/local-cache.ts`, wired by
+   *  `src/storage/local-cache-wiring.ts`); undefined disables it. Both boots load, fill from,
+   *  save and save-on-close it the same way (`buildIndex` below); only the deferred one does
+   *  it in the background. */
   indexCache?: IndexCacheOption;
   /** Called after a successful index-cache save, from any of its three triggers (post-fill,
    *  hourly, on close). Logging only, like `onReconcile`. */
@@ -208,10 +228,22 @@ export interface LocalRuntimeOptions {
    *  one follow-up save runs; tests shorten it. */
   indexCacheRacyResaveMs?: number;
   /** Overrides INDEX_CACHE_SHUTDOWN_SAVE_BUDGET_MS for the save `close()` attempts; tests
-   *  shorten it to exercise abandonment without a real 5 s wait. */
+   *  shorten it to exercise abandonment without a real 5 s wait. `close()` waits no longer than
+   *  this even for a save that never settles. */
   indexCacheShutdownBudgetMs?: number;
+  /** Budget of the save the blocking boot waits for before it returns (the HTTP server does not
+   *  listen meanwhile); defaults to HTTP_INDEX_CACHE_SAVE_BUDGET_MS. The boot goes on after it
+   *  even when the save has not settled; the timed save and the save on close write the cache
+   *  then. The deferred boot's own save runs in the background and keeps the default budget. */
+  indexCacheBootSaveBudgetMs?: number;
   /** Overrides INDEX_CACHE_DEAD_CLIENT_SKIP_NOTES; tests shrink it. */
   indexCacheDeadClientSkipNotes?: number;
+  /** Worker threads for the fill's parsing (`src/vault/index-pool.ts`): `false` is off; `size`
+   *  defaults to `min(INDEX_POOL_MAX_WORKERS, availableParallelism() - 1)`, `minNotes` (the
+   *  fewest notes to read, after the cache's hits, for a pool to start) to INDEX_POOL_MIN_NOTES.
+   *  Never with `createAdapter`: a pool reads through its own plain adapter, which an injected
+   *  one may not behave like. */
+  indexWorkers?: IndexWorkersOption;
 }
 
 /** The `code` of a watcher error when it is a string, `'unknown'` otherwise: the only part of a
@@ -261,17 +293,20 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
   );
 
   const deferIndex = opts.deferIndex ?? false;
-  const index = deferIndex ? FrontmatterIndex.empty() : await FrontmatterIndex.build(adapter);
+  const index = FrontmatterIndex.empty();
+  // Created before the fill: until it is first built it only counts changes to the index.
+  const graph = new VaultGraph(index);
+  let graphWarm: NodeJS.Immediate | undefined;
 
   // Only meaningful while deferIndex is filling; indexState() ignores them once built (it reports
   // index.size() live instead, so it stays right even as the watcher adds notes afterward).
   let fillDone = 0;
   let fillTotal = 0;
-  let built = !deferIndex;
+  let built = false; // set only by markIndexReady()
   let buildFailed = false;
   let lastPassOk = false;
 
-  // Index-cache bookkeeping (stdio only — see IndexCacheOption); all stay at their defaults when
+  // Index-cache bookkeeping (see IndexCacheOption); all stay at their defaults when
   // opts.indexCache is undefined, and indexCacheStats() then reports undefined, not these zeros.
   let cacheUsed = false;
   let cacheEntriesFromCache = 0;
@@ -281,6 +316,7 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
   let lastSavedCacheVersion = 0;
   let cacheHourlyTimer: ReturnType<typeof setInterval> | null = null;
   let racyResaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let workerStats: IndexWorkerStats | undefined;
 
   const runIndexCacheSave = async (
     budgetMs?: number,
@@ -320,6 +356,19 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
       }
     }
     return result;
+  };
+
+  /** A save that something waits for (the blocking boot, close()): given `budgetMs`, and waited
+   *  for no longer than that, so a save that never settles (a stuck disk) cannot hold either up.
+   *  One that is still running afterwards is left to finish or fail on its own. */
+  const saveWithin = async (budgetMs: number): Promise<void> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const outOfTime = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, budgetMs);
+      timer.unref();
+    });
+    await Promise.race([runIndexCacheSave(budgetMs).then(() => {}), outOfTime]);
+    clearTimeout(timer);
   };
 
   // INVARIANT: one reconcile at a time, for every caller of `startPass` (the timer, watcher
@@ -430,117 +479,159 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
     reconcileTimer?.unref();
   };
 
-  let fillPromise: Promise<void>;
-  if (deferIndex) {
-    const retryMs = opts.settleRetryMs ?? DEFAULT_SETTLE_RETRY_MS;
-    /** Interruptible: `close()` must not wait out a backoff. */
-    const pause = (ms: number): Promise<void> =>
-      new Promise((resolve) => {
-        const step = Math.min(ms, 50);
-        const started = Date.now();
-        const tick = (): void => {
-          if (closed || Date.now() - started >= ms) resolve();
-          else setTimeout(tick, step);
-        };
-        tick();
-      });
-    fillPromise = (async () => {
-      try {
-        let cachedEntries: Map<string, IndexEntry> | undefined;
-        if (opts.indexCache) {
-          const loaded = await opts.indexCache.load();
-          if (loaded.entries) {
-            cachedEntries = loaded.entries;
-            cacheUsed = true;
-          }
-          cacheSkipped = loaded.skipped;
-          if (loaded.rejected) cacheRejected = loaded.rejected;
-        }
-        const filled = await index.fill(
-          adapter,
-          (progress) => {
-            fillDone = progress.done;
-            fillTotal = progress.total;
-          },
-          () => closed,
-          cachedEntries,
-        );
-        cacheEntriesFromCache = filled.fromCache;
-        cacheEntriesRead = filled.fromDisk;
-        // close() ran mid-fill: the fill stopped between batches; stopping is not failing, and a
-        // watcher is never started behind a closed runtime's back.
-        if (closed || filled.stopped) return;
-        startWatching();
-        // The watcher is still attaching its watches: a note changed between this pass listing
-        // its folder and the watcher reaching it would be seen by neither. Start after its first
-        // scan. So readiness now includes that scan; `LocalFSAdapter`'s always settles (it never
-        // rejects), and an adapter without `watchReady` is not waited on.
-        if (adapter.watchReady) await Promise.race([adapter.watchReady(), closeSignal]);
-        if (closed) return;
-        // The index is READY only once a pass over the disk has SUCCEEDED: that pass is what
-        // catches a note created, changed or removed while the fill ran. A pass that failed
-        // (proved: a folder unreadable for a moment) used to flip `ready` all the same, and a
-        // count stayed wrong until the next timer pass, five minutes later.
-        for (let attempt = 0; ; attempt += 1) {
-          // A pass may be running already (a watcher error during the first scan started one; a
-          // finishing pass can start the pending one from its `finally`): wait until none is, and
-          // start ours with nothing awaited between that check and `startPass()`. A pass that
-          // began before the first scan finished does not count as the settling pass.
-          while (inFlight) await inFlight;
-          if (closed) return;
-          await startPass();
-          if (lastPassOk) break;
-          const wait = retryMs[attempt];
-          if (closed) return;
-          if (wait === undefined)
-            throw new Error('the index could not be checked against the disk');
-          await pause(wait);
-          if (closed) return;
-        }
-        built = true;
+  /** The ONE point where the index becomes ready, in either boot: from here `indexState()`
+   *  reports `ready: true`, and the save rules below may write the cache. */
+  const markIndexReady = (): void => {
+    built = true;
+  };
 
-        if (opts.indexCache) {
-          // Never save an index that is not ready — built is true only from this point on, and
-          // the catch block below (a failed build) never reaches here at all.
-          const total = filled.fromCache + filled.fromDisk;
-          const staleFraction = total > 0 ? filled.fromDisk / total : 0;
-          const staleLimit = opts.indexCacheStaleFraction ?? INDEX_CACHE_STALE_FRACTION;
-          if (!cacheUsed || staleFraction > staleLimit) {
-            await runIndexCacheSave();
-          } else {
-            // The cache was already accurate enough that rewriting it now would buy nothing —
-            // but it still reflects the disk as of this boot, so later saves compare against it.
-            lastSavedCacheVersion = index.version;
-          }
-          if (!closed) {
-            const intervalMs = opts.indexCacheSaveIntervalMs ?? INDEX_CACHE_HOURLY_SAVE_MS;
-            if (intervalMs > 0) {
-              cacheHourlyTimer = setInterval(() => {
-                if (closed || index.version === lastSavedCacheVersion) return;
-                void runIndexCacheSave();
-              }, intervalMs);
-              cacheHourlyTimer.unref();
-            }
-          }
-        }
-      } catch (error) {
-        buildFailed = true;
-        try {
-          opts.onIndexError?.(error);
-        } catch {
-          /* a reporting callback must not turn this into an unhandled rejection */
-        }
+  /** One warm, once the fill function has finished: after the boot's cache save, which a
+   *  synchronous graph build would otherwise eat into the budget of (the blocking boot's is
+   *  2 s). A call that waited for the index resumes through microtasks, before this runs, and
+   *  builds the graph itself; the warm then finds nothing to do. Never after close() began; an
+   *  error here is left for the next query, which builds the graph and reports its own. */
+  const scheduleGraphWarm = (): void => {
+    if (opts.warmGraph === false || closed) return;
+    graphWarm = setImmediate(() => {
+      graphWarm = undefined;
+      if (closed) return;
+      try {
+        graph.warm();
+      } catch {
+        /* the next query rebuilds and reports */
       }
-    })();
-  } else {
+    });
+    graphWarm.unref();
+  };
+
+  const retryMs = opts.settleRetryMs ?? DEFAULT_SETTLE_RETRY_MS;
+  /** Interruptible: `close()` must not wait out a backoff. */
+  const pause = (ms: number): Promise<void> =>
+    new Promise((resolve) => {
+      const step = Math.min(ms, 50);
+      const started = Date.now();
+      const tick = (): void => {
+        if (closed || Date.now() - started >= ms) resolve();
+        else setTimeout(tick, step);
+      };
+      tick();
+    });
+
+  /** The deferred boot's settling: after the watcher's first scan, one reconcile pass that must
+   *  succeed (retried per `settleRetryMs`). False when `close()` ran meanwhile. */
+  const settleAgainstDisk = async (): Promise<boolean> => {
+    // The watcher is still attaching its watches: a note changed between this pass listing
+    // its folder and the watcher reaching it would be seen by neither. Start after its first
+    // scan. So readiness now includes that scan; `LocalFSAdapter`'s always settles (it never
+    // rejects), and an adapter without `watchReady` is not waited on.
+    if (adapter.watchReady) await Promise.race([adapter.watchReady(), closeSignal]);
+    if (closed) return false;
+    // The index is READY only once a pass over the disk has SUCCEEDED: that pass is what
+    // catches a note created, changed or removed while the fill ran. A pass that failed
+    // (proved: a folder unreadable for a moment) used to flip `ready` all the same, and a
+    // count stayed wrong until the next timer pass, five minutes later.
+    for (let attempt = 0; ; attempt += 1) {
+      // A pass may be running already (a watcher error during the first scan started one; a
+      // finishing pass can start the pending one from its `finally`): wait until none is, and
+      // start ours with nothing awaited between that check and `startPass()`. A pass that
+      // began before the first scan finished does not count as the settling pass.
+      while (inFlight) await inFlight;
+      if (closed) return false;
+      await startPass();
+      if (lastPassOk) return true;
+      const wait = retryMs[attempt];
+      if (closed) return false;
+      if (wait === undefined) throw new Error('the index could not be checked against the disk');
+      await pause(wait);
+      if (closed) return false;
+    }
+  };
+
+  /**
+   * Load the cache, fill, settle, save: the one sequence both boots run. The deferred boot runs
+   * it in the background (`indexReady`); the blocking boot awaits it before `createLocalRuntime`
+   * returns. Throws when the index could not be built; the deferred boot turns that into
+   * `indexState().error`, the blocking boot into a failed `createLocalRuntime`.
+   */
+  const buildIndex = async (): Promise<void> => {
+    let cachedEntries: Map<string, IndexEntry> | undefined;
+    if (opts.indexCache) {
+      const loaded = await opts.indexCache.load();
+      if (loaded.entries) {
+        cachedEntries = loaded.entries;
+        cacheUsed = true;
+      }
+      cacheSkipped = loaded.skipped;
+      if (loaded.rejected) cacheRejected = loaded.rejected;
+    }
+    const filled = await index.fill(
+      adapter,
+      (progress) => {
+        fillDone = progress.done;
+        fillTotal = progress.total;
+      },
+      () => closed,
+      cachedEntries,
+      opts.createAdapter ? undefined : workerPlanFor(opts.indexWorkers),
+    );
+    workerStats = filled.workers;
+    cacheEntriesFromCache = filled.fromCache;
+    cacheEntriesRead = filled.fromDisk;
+    // close() ran mid-fill: the fill stopped between batches; stopping is not failing, and a
+    // watcher is never started behind a closed runtime's back.
+    if (closed || filled.stopped) return;
     startWatching();
-    // Nothing covers the time between the index build and the watcher's first scan but the
-    // timer: one pass once that scan is done. Boot does not wait for it.
-    if (adapter.watchReady) {
+    if (deferIndex) {
+      if (!(await settleAgainstDisk())) return;
+    } else if (adapter.watchReady) {
+      // Nothing covers the time between the index build and the watcher's first scan but the
+      // timer: one pass once that scan is done. Boot does not wait for it.
       void Promise.race([adapter.watchReady(), closeSignal])
         .catch(() => {})
         .then(() => requestPass()); // a closed runtime starts nothing (requestPass checks)
     }
+    markIndexReady();
+
+    if (opts.indexCache) {
+      // Never save an index that is not ready — built is true only from this point on, and a
+      // failed build never reaches here at all.
+      const total = filled.fromCache + filled.fromDisk;
+      const staleFraction = total > 0 ? filled.fromDisk / total : 0;
+      const staleLimit = opts.indexCacheStaleFraction ?? INDEX_CACHE_STALE_FRACTION;
+      if (!cacheUsed || staleFraction > staleLimit) {
+        if (deferIndex) await runIndexCacheSave();
+        else await saveWithin(opts.indexCacheBootSaveBudgetMs ?? HTTP_INDEX_CACHE_SAVE_BUDGET_MS);
+      } else {
+        // The cache was already accurate enough that rewriting it now would buy nothing —
+        // but it still reflects the disk as of this boot, so later saves compare against it.
+        lastSavedCacheVersion = index.version;
+      }
+      if (!closed) {
+        const intervalMs = opts.indexCacheSaveIntervalMs ?? INDEX_CACHE_HOURLY_SAVE_MS;
+        if (intervalMs > 0) {
+          cacheHourlyTimer = setInterval(() => {
+            if (closed || index.version === lastSavedCacheVersion) return;
+            void runIndexCacheSave();
+          }, intervalMs);
+          cacheHourlyTimer.unref();
+        }
+      }
+    }
+    scheduleGraphWarm();
+  };
+
+  let fillPromise: Promise<void>;
+  if (deferIndex) {
+    fillPromise = buildIndex().catch((error: unknown) => {
+      buildFailed = true;
+      try {
+        opts.onIndexError?.(error);
+      } catch {
+        /* a reporting callback must not turn this into an unhandled rejection */
+      }
+    });
+  } else {
+    await buildIndex();
     fillPromise = Promise.resolve();
   }
 
@@ -550,7 +641,7 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
   return {
     adapter,
     index,
-    graph: new VaultGraph(index),
+    graph,
     settings: mergeSettings(opts.settings),
     now: opts.now ?? (() => new Date()),
     caches: {},
@@ -589,8 +680,13 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
         ...(cacheRejected !== undefined ? { rejected: cacheRejected } : {}),
       };
     },
+    indexWorkerStats(): IndexWorkerStats | undefined {
+      return workerStats;
+    },
     async close(closeOpts) {
       closed = true;
+      if (graphWarm) clearImmediate(graphWarm);
+      graphWarm = undefined;
       signalClosed();
       await fillPromise; // a fill in flight finishes (and, per its own check above, never starts
       // the watcher afterwards) before tearing anything down
@@ -604,20 +700,13 @@ export async function createLocalRuntime(opts: LocalRuntimeOptions): Promise<Vau
       // A last save on the way out, only when there is something new to save: never an index
       // that is not ready, never after a failed build, never a second write of what the hourly
       // timer or the post-fill save already wrote.
-      if (
-        deferIndex &&
-        opts.indexCache &&
-        built &&
-        !buildFailed &&
-        index.version !== lastSavedCacheVersion
-      ) {
+      if (opts.indexCache && built && !buildFailed && index.version !== lastSavedCacheVersion) {
         const deadClient = closeOpts?.reason === 'client-dead';
         const skipThreshold =
           opts.indexCacheDeadClientSkipNotes ?? INDEX_CACHE_DEAD_CLIENT_SKIP_NOTES;
         const skip = deadClient && index.size() > skipThreshold;
         if (!skip) {
-          const budgetMs = opts.indexCacheShutdownBudgetMs ?? INDEX_CACHE_SHUTDOWN_SAVE_BUDGET_MS;
-          await runIndexCacheSave(budgetMs);
+          await saveWithin(opts.indexCacheShutdownBudgetMs ?? INDEX_CACHE_SHUTDOWN_SAVE_BUDGET_MS);
         }
       }
     },

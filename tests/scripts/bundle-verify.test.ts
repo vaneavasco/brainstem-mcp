@@ -33,6 +33,7 @@ describe('verifyPackedBundle', () => {
   it('accepts an archive that holds the server, the manifest, the notice and every binary', async () => {
     const file = await pack([
       'dist/stdio-main.js',
+      'dist/index-worker.js',
       'manifest.json',
       'THIRD-PARTY-LICENSES.txt',
       ...LICENCES,
@@ -45,6 +46,7 @@ describe('verifyPackedBundle', () => {
   it('requires each licence file and names only the missing one', async () => {
     const file = await pack([
       'dist/stdio-main.js',
+      'dist/index-worker.js',
       'manifest.json',
       'THIRD-PARTY-LICENSES.txt',
       'vendor/ripgrep/NOTICE.md',
@@ -61,7 +63,12 @@ describe('verifyPackedBundle', () => {
   });
 
   it('names every missing entry', async () => {
-    const file = await pack(['dist/stdio-main.js', 'manifest.json', 'THIRD-PARTY-LICENSES.txt']);
+    const file = await pack([
+      'dist/stdio-main.js',
+      'dist/index-worker.js',
+      'manifest.json',
+      'THIRD-PARTY-LICENSES.txt',
+    ]);
     const err = await verifyPackedBundle(file, assets).catch((e: Error) => e);
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).toMatch(/vendor\/ripgrep\/linux-x64\/rg/);
@@ -75,6 +82,7 @@ describe('verifyPackedBundle', () => {
     ];
     const file = await pack([
       'dist/stdio-main.js',
+      'dist/index-worker.js',
       'manifest.json',
       'THIRD-PARTY-LICENSES.txt',
       'vendor/ripgrep/NOTICE.md',
@@ -94,6 +102,7 @@ describe('verifyPackedBundle', () => {
     );
     const file = await pack([
       'dist/stdio-main.js',
+      'dist/index-worker.js',
       'manifest.json',
       'THIRD-PARTY-LICENSES.txt',
       'vendor/ripgrep/NOTICE.md',
@@ -111,6 +120,7 @@ describe('verifyPackedBundle', () => {
   it('requires THIRD-PARTY-LICENSES.txt and names only that', async () => {
     const file = await pack([
       'dist/stdio-main.js',
+      'dist/index-worker.js',
       'manifest.json',
       'vendor/ripgrep/NOTICE.md',
       ...LICENCES,
@@ -119,6 +129,22 @@ describe('verifyPackedBundle', () => {
     const err = await verifyPackedBundle(file, assets).catch((e: Error) => e);
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).toContain('THIRD-PARTY-LICENSES.txt');
+    expect((err as Error).message).not.toContain('vendor/ripgrep');
+  });
+
+  it('requires the index worker beside the server, dist/index-worker.js, and names only that', async () => {
+    const file = await pack([
+      'dist/stdio-main.js',
+      'manifest.json',
+      'THIRD-PARTY-LICENSES.txt',
+      'vendor/ripgrep/NOTICE.md',
+      ...LICENCES,
+      'vendor/ripgrep/linux-x64/rg',
+    ]);
+    const err = await verifyPackedBundle(file, assets).catch((e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain('dist/index-worker.js');
+    expect((err as Error).message).not.toContain('stdio-main');
     expect((err as Error).message).not.toContain('vendor/ripgrep');
   });
 });

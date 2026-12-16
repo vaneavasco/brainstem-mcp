@@ -78,9 +78,9 @@ const PingOutput = z.looseObject({
      *  only sub-folder fails, which counts as one of one. The count goes back down when the
      *  watcher recovers. */
     watch: z.looseObject({ mode: z.string(), folders: z.number(), failed: z.number() }).optional(),
-    /** THIS boot's use of the machine-local index cache (stdio only — see
-     *  `src/storage/local-cache.ts`); absent when no cache was configured (the HTTP server, or
-     *  `BRAINSTEM_INDEX_CACHE=off`). */
+    /** THIS boot's use of the machine-local index cache (either server — see
+     *  `src/storage/local-cache.ts`); absent when no cache was configured
+     *  (`BRAINSTEM_INDEX_CACHE=off`, or a cache folder that could not be used). */
     cache: z
       .looseObject({
         used: z.boolean(),
@@ -93,6 +93,10 @@ const PingOutput = z.looseObject({
         rejected: z.string().optional(),
       })
       .optional(),
+    /** The fill's worker threads (`src/vault/index-pool.ts`), present when it tried a pool:
+     *  `used` workers started; `fellBack` when some notes were read on the main thread because
+     *  the workers could not (the index is the same either way). */
+    workers: z.looseObject({ used: z.number(), fellBack: z.boolean() }).optional(),
   }),
   /** True when this connection only exposes tools annotated `readOnlyHint: true` — see
    *  `FactoryDeps.readOnly`. */
@@ -180,6 +184,7 @@ export async function createVaultServer(
             ...(indexState.unreadable ? { unreadable: indexState.unreadable } : {}),
             ...(watchStats ? { watch: watchStats } : {}),
             ...(runtime.indexCacheStats() ? { cache: runtime.indexCacheStats() } : {}),
+            ...(runtime.indexWorkerStats() ? { workers: runtime.indexWorkerStats() } : {}),
           },
           readOnly,
           ...(deps.configWarnings?.length ? { configWarnings: deps.configWarnings } : {}),

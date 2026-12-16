@@ -15,7 +15,7 @@ export function registerAnalyticsTools(server: McpServer, tc: ToolContext): void
   async function report(refresh: boolean): Promise<AnalyticsReport> {
     const cached = caches.analytics;
     if (!refresh && cached && now().getTime() - cached.at < CACHE_TTL_MS) return cached.report;
-    const fresh = await analyzeVault(adapter, {
+    const fresh = await analyzeVault(adapter, tc.runtime.index, {
       requiredFrontmatter: settings.requiredFrontmatter,
       graph: tc.runtime.graph,
       dailyNotesFolder: settings.dailyNotes.folder,

@@ -636,6 +636,39 @@ describe('search: ripgrep argv construction (mocked spawn, no real rg binary nee
     }
   });
 
+  it('counts with the same pattern, filter and exclusion arguments as the line search', async () => {
+    const rgVault = await LocalFSAdapter.create(root, {
+      ripgrepPath: path.join(root, 'fake-rg'),
+    });
+    for (const opts of [
+      {},
+      { regex: true },
+      { paths: ['a.md'] },
+      { regex: true, paths: ['a.md'], caseSensitive: true },
+    ] as SearchOpts[]) {
+      const lineArgs = await capturedArgs('x', opts);
+      let countArgs: string[] = [];
+      spawnMock.mockImplementationOnce(((...spawnArgs: unknown[]) => {
+        countArgs = spawnArgs[1] as string[];
+        return fakeRgChild() as unknown as ReturnType<typeof spawn>;
+      }) as typeof spawn);
+      await rgVault.searchCounts('x', opts);
+      expect(countArgs[0]).toBe('--no-config');
+      expect(countArgs).toContain('--count');
+      expect(countArgs).toContain('--null');
+      expect(countArgs).toContain('--with-filename');
+      expect(countArgs).not.toContain('--json');
+      expect(countArgs).not.toContain('--max-count');
+      // everything after the output mode and the line cap is the same argument for argument
+      const shared = (args: string[]) => args.slice(args.indexOf('--no-messages'));
+      const withoutCap = (args: string[]) => {
+        const i = args.indexOf('--max-count');
+        return i === -1 ? args : [...args.slice(0, i), ...args.slice(i + 2)];
+      };
+      expect(shared(countArgs)).toEqual(withoutCap(shared(lineArgs)));
+    }
+  });
+
   it('always excludes dot-paths and the reserved _brainstem folder, in every mode', async () => {
     for (const opts of [
       {},

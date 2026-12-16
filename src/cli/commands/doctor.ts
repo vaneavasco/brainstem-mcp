@@ -19,6 +19,11 @@ export interface DoctorDeps {
   print(line: string): void;
   /** Finds ripgrep the way the local server does (`locateRipgrep` with this checkout's vendor/). */
   locateRipgrep: () => Promise<RipgrepProbe>;
+  /**
+   * The source checkout's ripgrep fetch (`./brainstem stdio`, src/cli/ripgrep-fetch.ts): when the
+   * last attempt failed, and whether it is switched off. Absent: the plain wording.
+   */
+  ripgrepFetch?: () => Promise<{ failedAt: Date | null; disabled: boolean }>;
   /** Used for the port check's `/health` probe; defaults to `globalThis.fetch`. */
   fetchImpl?: typeof fetch;
   /**
@@ -203,6 +208,22 @@ export async function runDoctorChecks(deps: DoctorDeps): Promise<Check[]> {
       rg.bundledError ? ` — the one in vendor/ could not be run (${rg.bundledError})` : ''
     }`;
     rgRemedy = REMEDIES.ripgrep[platform];
+    const fetchState = rg.bundledError || !deps.ripgrepFetch ? null : await deps.ripgrepFetch();
+    if (fetchState) {
+      const byHand = 'Fetch it by hand with `npm run vendor:ripgrep -- --host`';
+      const off = 'set BRAINSTEM_NO_RIPGREP_FETCH=1 to switch the fetch off';
+      if (fetchState.disabled) {
+        rgDetail += ' — the fetch is switched off (BRAINSTEM_NO_RIPGREP_FETCH=1)';
+        rgRemedy = `${byHand}, or install it: ${REMEDIES.ripgrep[platform]}`;
+      } else if (fetchState.failedAt) {
+        const when = fetchState.failedAt.toISOString().slice(0, 16).replace('T', ' ');
+        rgDetail += ` — the last fetch failed on ${when} UTC; ./brainstem stdio tries again after 24 hours`;
+        rgRemedy = `${byHand}, or install it: ${REMEDIES.ripgrep[platform]} (${off})`;
+      } else {
+        rgDetail += ' — the next ./brainstem stdio fetches it';
+        rgRemedy = `${byHand} (${off}), or install it: ${REMEDIES.ripgrep[platform]}`;
+      }
+    }
   }
   checks.push(check('ripgrep', true, rgDetail, rgRemedy));
 

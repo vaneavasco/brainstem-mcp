@@ -170,13 +170,17 @@ export function registerGraphTools(server: McpServer, tc: ToolContext): void {
             ? outgoingAll.slice(0, MAX_GRAPH_ITEMS)
             : outgoingAll;
 
-        const backlinksAll = want.has('backlinks') ? graph.backlinks(p).filter(bySource) : [];
+        // One walk of the backlinks serves both lists: a hub's list is built on each call.
+        const listed = want.has('backlinks') || want.has('embeds') ? graph.backlinks(p) : [];
+        const backlinksAll = want.has('backlinks') ? listed.filter(bySource) : [];
         const backlinksTruncated = backlinksAll.length > MAX_GRAPH_ITEMS;
         const backlinksCapped = backlinksTruncated
           ? backlinksAll.slice(0, MAX_GRAPH_ITEMS)
           : backlinksAll;
 
-        const embedsAll = want.has('embeds') ? graph.embedsOf(p).filter(bySource) : [];
+        const embedsAll = want.has('embeds')
+          ? listed.filter((b) => b.link.embed).filter(bySource)
+          : [];
         const embedsTruncated = embedsAll.length > MAX_GRAPH_ITEMS;
         const embedsCapped = embedsTruncated ? embedsAll.slice(0, MAX_GRAPH_ITEMS) : embedsAll;
 
@@ -196,7 +200,7 @@ export function registerGraphTools(server: McpServer, tc: ToolContext): void {
         let unlinkedTotal = 0;
         if (want.has('unlinkedMentions')) {
           // Which notes "already link" is unaffected by the filter — only which results are shown.
-          const backlinkSources = new Set(graph.backlinks(p).map((b) => b.source));
+          const backlinkSources = new Set(graph.backlinkSources(p));
           const found = await findUnlinkedMentions(adapter, p, entry.frontmatter, backlinkSources, {
             pathPrefix,
           });
@@ -379,7 +383,7 @@ export function registerGraphTools(server: McpServer, tc: ToolContext): void {
           headings: buildHeadingTree(entry.headings),
           blockIds: blockIds.kept,
           linkCount: entry.links.length,
-          backlinkCount: graph.backlinks(p).length,
+          backlinkCount: graph.backlinkCount(p),
         });
       }),
   );

@@ -115,6 +115,9 @@ export interface SearchOpts {
   /** Restrict the search to exactly these vault-relative paths (≤200), skipping the directory
    *  walk. Callers (the vault_search tool) pass already-normalized index paths. */
   paths?: string[];
+  /** At most this many lines from each file, its first ones; `limit` still caps the whole
+   *  result. Unset: only `limit` applies. */
+  maxPerFile?: number;
 }
 
 export interface Match {
@@ -168,6 +171,13 @@ export interface StorageAdapter {
   move(from: string, to: string, opts?: MutateOpts): Promise<void>;
   softDelete(path: string, confirm: boolean, opts?: MutateOpts): Promise<void>;
   search(query: string, opts?: SearchOpts): Promise<Match[]>;
+  /** For every file with at least one matching line, the number of matching lines: the same
+   *  query, options, exclusions and refusals as `search`, with no limit (`limit` and `maxPerFile`
+   *  are ignored). */
+  searchCounts(query: string, opts?: SearchOpts): Promise<Map<string, number>>;
+  /** The file's modification time (ISO 8601) from a stat, or null when no file is there. A path
+   *  `exists` refuses is refused here the same way. */
+  modifiedAt(path: string): Promise<string | null>;
   /** sha256hex of the file's decoded text, or null when it does not exist or is a directory (non-text files hash their raw bytes). */
   hashOf(path: string): Promise<string | null>;
   /** True when a file is at `path`. Optional: a cheap existence check (no read, no hash) for

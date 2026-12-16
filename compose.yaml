@@ -24,6 +24,8 @@ services:
       VAULT_TIMEZONE: ${VAULT_TIMEZONE:-UTC}
       VAULT_WATCH_POLL_MS: ${VAULT_WATCH_POLL_MS:-}
       VAULT_RECONCILE_MS: ${VAULT_RECONCILE_MS:-}
+      # Worker threads for a cold index fill: empty or auto is the default, 0 is off, N is N workers.
+      VAULT_INDEX_WORKERS: "${VAULT_INDEX_WORKERS:-}"
       VAULT_READ_ONLY: ${VAULT_READ_ONLY:-}
       DAILY_NOTES_FOLDER: ${DAILY_NOTES_FOLDER:-}
       DAILY_NOTES_FORMAT: ${DAILY_NOTES_FORMAT:-yyyy-MM-dd}
@@ -36,8 +38,17 @@ services:
       CIMD_ALLOWED_HOSTS: ${CIMD_ALLOWED_HOSTS:-claude.ai,claude.com}
       ACCESS_TOKEN_TTL_S: ${ACCESS_TOKEN_TTL_S:-3600}
       REFRESH_TOKEN_TTL_S: ${REFRESH_TOKEN_TTL_S:-7776000}
+      # The frontmatter-index cache: a restart starts from it instead of reading every note. It
+      # lives in the named volume below, never next to the vault (a vault sync must not pick it
+      # up). The vault is /vault in here whatever it is on the host, so the host's path is mixed
+      # into the cache key: another vault starts another cache. BRAINSTEM_INDEX_CACHE=off in .env
+      # turns it off. `./brainstem down` keeps the volume; `docker compose down -v` removes it.
+      BRAINSTEM_INDEX_CACHE: ${BRAINSTEM_INDEX_CACHE:-}
+      BRAINSTEM_CACHE_HOME: /cache
+      BRAINSTEM_CACHE_VAULT_ID: "${VAULT_PATH}"
     volumes:
       - "${VAULT_PATH:?run ./brainstem setup}:/vault"
+      - "brainstem-cache:/cache"
     depends_on:
       tunnel:
         condition: service_started
@@ -59,3 +70,6 @@ services:
     volumes:
       - "${VAULT_PATH:?run ./brainstem setup}:/vault"
     restart: unless-stopped
+
+volumes:
+  brainstem-cache:

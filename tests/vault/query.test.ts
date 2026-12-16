@@ -128,6 +128,33 @@ describe('evaluateQuery — backlinks/outgoing degree (regression: must be count
     index.upsert(entry('hub-two.md', 'target two'));
   });
 
+  it('outgoing counts every resolved link; outgoingPaths lists each resolved target once, sorted', () => {
+    index.upsert(entry('dup.md', 'x'));
+    index.upsert(entry('other/dup.md', 'x'));
+    index.addAsset('img/pic.png');
+    index.upsert(
+      entry(
+        'links.md',
+        '# H\n[[notes/c]] ![[notes/b]] [[notes/b#Nope]] [[Missing]] [[dup]] ![[pic.png]] [[#H]] [[notes/b]]',
+      ),
+    );
+    const links = index.get('links.md');
+    if (!links) throw new Error('fixture missing');
+    // resolved: notes/c, the embed of notes/b, notes/b#Nope, pic.png, the self-link #H, notes/b;
+    // not: Missing (unresolved), dup (ambiguous)
+    expect(fieldValue(links, graph, 'outgoing')).toBe(6);
+    expect(fieldValue(links, graph, 'outgoingPaths')).toEqual([
+      'img/pic.png',
+      'links.md',
+      'notes/b.md',
+      'notes/c.md',
+    ]);
+    const lonely = index.get('notes/c.md');
+    if (!lonely) throw new Error('fixture missing');
+    expect(fieldValue(lonely, graph, 'outgoing')).toBe(0);
+    expect(fieldValue(lonely, graph, 'outgoingPaths')).toEqual([]);
+  });
+
   it('fieldValue: backlinks/outgoing are counts; backlinkPaths/outgoingPaths are sorted path arrays', () => {
     const hubOne = index.get('hub-one.md');
     const hubTwo = index.get('hub-two.md');

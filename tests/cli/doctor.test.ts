@@ -280,6 +280,60 @@ describe('runDoctorChecks', () => {
     expect(broken?.remedy).toBeTruthy();
   });
 
+  describe('the ripgrep check and the source checkout fetch', () => {
+    const detailOf = async (fetchState: { failedAt: Date | null; disabled: boolean }) => {
+      const checks = await runDoctorChecks({
+        probe: probe(),
+        env: goodEnv(),
+        vaultCtx,
+        print() {},
+        locateRipgrep: noRipgrep,
+        ripgrepFetch: async () => fetchState,
+      });
+      const c = checks.find((x) => x.name === 'ripgrep');
+      expect(c?.ok).toBe(true);
+      return c;
+    };
+
+    it('none found: says the next ./brainstem stdio fetches it, how to do it by hand and how to switch it off', async () => {
+      const c = await detailOf({ failedAt: null, disabled: false });
+      expect(c?.detail).toContain('the next ./brainstem stdio fetches it');
+      expect(c?.remedy).toContain('npm run vendor:ripgrep -- --host');
+      expect(c?.remedy).toContain('BRAINSTEM_NO_RIPGREP_FETCH=1');
+    });
+
+    it('the last attempt failed: says when', async () => {
+      const c = await detailOf({
+        failedAt: new Date(Date.UTC(2026, 11, 15, 9, 30)),
+        disabled: false,
+      });
+      expect(c?.detail).toContain('the last fetch failed on 2026-12-15 09:30 UTC');
+      expect(c?.detail).toContain('tries again after 24 hours');
+      expect(c?.remedy).toContain('npm run vendor:ripgrep -- --host');
+    });
+
+    it('the fetch is switched off: says so, and names the by-hand way', async () => {
+      const c = await detailOf({ failedAt: null, disabled: true });
+      expect(c?.detail).toContain('BRAINSTEM_NO_RIPGREP_FETCH=1');
+      expect(c?.detail).not.toContain('fetches it');
+      expect(c?.remedy).toContain('npm run vendor:ripgrep -- --host');
+    });
+
+    it('a ripgrep that is found says nothing about a fetch', async () => {
+      const checks = await runDoctorChecks({
+        probe: probe(),
+        env: goodEnv(),
+        vaultCtx,
+        print() {},
+        locateRipgrep: async () => ({
+          location: { path: 'x', source: 'bundled', version: '16.0.0' },
+        }),
+        ripgrepFetch: async () => ({ failedAt: null, disabled: false }),
+      });
+      expect(checks.find((x) => x.name === 'ripgrep')?.detail).not.toContain('fetch');
+    });
+  });
+
   describe('the ripgrep check, row by row', () => {
     const check = async (result: RipgrepProbe) => {
       const checks = await runDoctorChecks({

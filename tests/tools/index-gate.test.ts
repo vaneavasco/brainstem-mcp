@@ -125,6 +125,26 @@ describe('the index-readiness gate on vault tools (deferIndex: true)', () => {
     expect(msg).not.toContain('Did you mean');
   });
 
+  it('vault_analytics_summary waits for the fill and reports every note, not a partial count', async () => {
+    const fill = heldAdapter();
+    h = await startHarness(undefined, null, await seededRoot(), {
+      deferIndex: true,
+      createAdapter: fill.create,
+    });
+    for (let i = 0; i < 5; i += 1) {
+      await h.runtime.adapter.write(`n${i}.md`, 'no frontmatter');
+    }
+    const pending = h.call('vault_analytics_summary', {});
+    fill.release();
+    const r = await pending;
+    expect(r.isError).toBeFalsy();
+    expect(r.structuredContent).toMatchObject({
+      scannedFiles: 6,
+      truncated: false,
+      categories: { frontmatter_missing: { count: 5 } },
+    });
+  });
+
   it('vault_query { countOnly: true } waits for the fill and answers the FULL count, never a partial one', async () => {
     const fill = heldAdapter();
     h = await startHarness(undefined, null, await seededRoot(), {

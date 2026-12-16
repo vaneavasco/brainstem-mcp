@@ -6,6 +6,8 @@ export const MAX_FILE_BYTES = 1_048_576;
  *  Text writes always stay at `MAX_FILE_BYTES` regardless of this value. */
 export const MAX_BINARY_BYTES = 8 * 1024 * 1024;
 export const MAX_BATCH = 20;
+/** Most `stat` calls in flight at once while `list` walks one folder. */
+export const LIST_STAT_CONCURRENCY = 32;
 /** Most array elements and object members one `tools/call`'s `arguments` may hold in total (the
  *  MCP SDK's `maxToolInputElements`). Nested values count: an array inside a frontmatter value
  *  counts element by element. The largest legitimate inputs are a batch read of 20 paths, a
@@ -35,7 +37,6 @@ export const CLIENT_SAFE_RESULT_CHARS = 48_000;
 /** Longest heading path a read may ask for; an unknown one is echoed back in the error or in
  *  "missingSections", so it counts against the result. */
 export const MAX_SECTION_NAME_CHARS = 200;
-export const MAX_ANALYTICS_FILES = 2000;
 export const MAX_LIST_ENTRIES = 2000;
 /** A listing deeper than one level, without a glob, shows its shape (shallowest entries, files
  *  per folder) instead of every path once it holds more entries than this. */
@@ -81,6 +82,19 @@ export const DEFAULT_RECONCILE_MS = 300_000;
 export const INDEX_WAIT_MS = 45_000;
 /** How long a call already waiting for the index keeps waiting once the server is stopping. */
 export const STOPPING_INDEX_WAIT_MS = 2_000;
+/** Fewest notes a fill must read from disk (after the index cache's hits) before it parses them
+ *  on worker threads (`src/vault/index-pool.ts`): starting a worker costs about 120 ms, which a
+ *  fill of a few hundred notes would not win back. `VAULT_INDEX_WORKERS=N` starts N whatever the
+ *  count. */
+export const INDEX_POOL_MIN_NOTES = 2000;
+/** Most workers a fill starts by default (`availableParallelism() - 1`, up to this). */
+export const INDEX_POOL_MAX_WORKERS = 4;
+/** Most workers `VAULT_INDEX_WORKERS=N` or the runtime option `indexWorkers.size` can start: a
+ *  larger N is this many (with a warning for the variable). */
+export const INDEX_POOL_FORCED_MAX_WORKERS = 16;
+/** How long a worker may take to load and say it is ready before the fill reads in its own
+ *  thread instead. A worker starts in about 120 ms. */
+export const INDEX_WORKER_START_MS = 5_000;
 /** Pauses between attempts of the pass that must succeed before a deferred index is ready: a
  *  transient failure (a folder unreadable for a moment) is retried for about half a minute. */
 export const DEFAULT_SETTLE_RETRY_MS = [1_000, 2_000, 4_000, 8_000, 16_000];
@@ -93,7 +107,7 @@ export const MIN_RECONCILE_MS = 10_000;
  *  weren't refreshed. Below this, the existing cache is left as it is until something else
  *  triggers a save (an hourly tick, or a clean shutdown with a changed index). */
 export const INDEX_CACHE_STALE_FRACTION = 0.01;
-/** How often a warm, still-running stdio server rewrites its index cache if anything changed
+/** How often a warm, still-running server (either entry point) rewrites its index cache if anything changed
  *  since the last save — an unref'd timer, so it never keeps the process alive on its own. */
 export const INDEX_CACHE_HOURLY_SAVE_MS = 60 * 60 * 1000;
 /** A save that had to leave just-modified entries out (the 3 s racy window in local-cache.ts) is
@@ -102,12 +116,31 @@ export const INDEX_CACHE_RACY_RESAVE_MS = 4_000;
 /** Time budget for the index-cache save attempted during shutdown (`VaultRuntime.close()`):
  *  shorter than the background default (`DEFAULT_SAVE_BUDGET_MS` in local-cache.ts, 30 s) because
  *  `src/stdio-main.ts` gives the whole shutdown sequence only SHUTDOWN_TIMEOUT_MS (10 s) — this
- *  leaves headroom for draining calls and closing the transport around it. Measured
+ *  leaves headroom for draining calls and closing the transport around it. (The HTTP server passes
+ *  its own, shorter `HTTP_INDEX_CACHE_SAVE_BUDGET_MS`, below.) A save that does not fit is
+ *  dropped and the previous cache file stays as it was: the new one replaces it by rename only.
+ *  Measured
  *  (`tests/scale/vault.scale.ts`): saving the 40,000-note scale vault's cache (~75 MiB, 40,001
  *  entries) took ~386 ms on the machine this was developed on; 5 s is generous margin for a
  *  slower disk, not a number this vault needs.
  */
 export const INDEX_CACHE_SHUTDOWN_SAVE_BUDGET_MS = 5_000;
+/** The HTTP server's hard exit once a stop began (`src/main.ts`): the server stops listening
+ *  (waiting up to `HTTP_DRAIN_MS` for open exchanges), then the runtime closes (with its
+ *  index-cache save, bounded by `HTTP_INDEX_CACHE_SAVE_BUDGET_MS`) inside this. Docker's stop
+ *  grace (10 s unless compose.yaml sets `stop_grace_period`) must not be shorter. */
+export const HTTP_SHUTDOWN_TIMEOUT_MS = 10_000;
+/** How long a stopping HTTP server lets in-flight exchanges (an open SSE stream) finish before it
+ *  aborts them (`src/server.ts`). */
+export const HTTP_DRAIN_MS = 7_000;
+/**
+ * The HTTP server's budget for the two index-cache saves something waits on: the one its
+ * blocking boot makes before listening, and the one on close, which comes after the drain. So
+ * `HTTP_DRAIN_MS` + this stays below `HTTP_SHUTDOWN_TIMEOUT_MS` (`tests/compose-env.test.ts`).
+ * A 40,000-note save measured about 0.4 s. A save that does not finish in time is dropped (and
+ * not waited for): the previous cache file stays, and a later save writes the new one.
+ */
+export const HTTP_INDEX_CACHE_SAVE_BUDGET_MS = 2_000;
 /**
  * A shutdown save is skipped outright (not even attempted) when the shutdown reason is a dead
  * client (the other end of the pipe is already gone — nobody is waiting on this session again
@@ -132,6 +165,18 @@ export const MAX_SEARCH_PATHS = 200;
  *  the whole vault is scanned up to this many raw text matches, then filtered by re-testing each
  *  matched file's index entry against the same where/tags/pathPrefix query. */
 export const MAX_SEARCH_SCAN = 2000;
+/** A ranked vault_search (`sort` "relevance" or "recent") shows at most this many lines of each
+ *  file, its first ones, so fifty lines show at least ten notes; `count` says how many it has. */
+export const MAX_SEARCH_LINES_PER_FILE = 5;
+/** A ranked vault_search takes a note's modification time from its index entry; a matching file
+ *  the index does not hold (a .canvas, a .txt) is statted, at most this many per search, taken
+ *  in path order. Past that, and when a stat fails, the file ranks as the oldest. */
+export const MAX_SEARCH_RANK_STATS = 200;
+/** Most files the builtin engine (no ripgrep) reads at once while it counts matching lines for a
+ *  ranked vault_search; the line search itself still reads one file at a time. Measured on the
+ *  40,000-note scale vault (a ranked search, three runs each): one at a time 3.8–4.3 s; 8, 16 and
+ *  32 at once all 1.1–1.5 s, so the smallest of them. */
+export const SEARCH_COUNT_READ_CONCURRENCY = 8;
 
 /** How often a running stdio process re-writes (touches) its own `instances/<pid>.json` (F5,
  *  `src/storage/local-peers.ts`) — an unref'd timer, so it never keeps the process alive on its

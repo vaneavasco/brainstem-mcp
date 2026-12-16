@@ -54,6 +54,50 @@ a security issue means a new brainstem-mcp release: the bundled copy does not
 update itself. The binaries statically include PCRE2; the server never enables it
 (it does not pass `-P`).
 
+A source checkout gets the same binary at run time: when `./brainstem stdio`
+finds no ripgrep, it downloads this machine's pinned archive into
+`vendor/ripgrep/` through the same code (`vendorRipgrep`), so the same SHA-256
+check runs before anything is unpacked; a download that finishes after its 10 s
+deadline is refused before that check and writes nothing. `BRAINSTEM_NO_RIPGREP_FETCH=1`
+switches it off.
+
+## The index cache
+
+Both servers keep a cache of the frontmatter index outside the vault
+(`src/storage/local-cache.ts`; README → *The index cache*). It holds, for every
+note, its path, size, modification time, hash, frontmatter, tags, links,
+headings, block ids and word count: not the body text, but much of what the
+notes say about themselves. It is a hint, never a source: an entry is used only
+when the note's size and time in the current listing match it exactly.
+
+Under Docker it lives in the named volume `brainstem-cache` (`compose.yaml`,
+mounted at `/cache` in the app container), not next to the vault, so a vault
+sync never carries it. On the host the volume's files are under Docker's own
+data folder (`/var/lib/docker/volumes/<project>_brainstem-cache/` on Linux),
+readable by root; anyone who can run `docker` on that host (the `docker` group)
+can mount the volume and read it too. Inside it, the server creates its folder
+`0700` and the cache file `0600`, owned by the user the app runs as
+(`HOST_UID`). `/cache` itself is `1777` in the image so that any `HOST_UID` can
+create its folder there.
+
+`./brainstem down` does not remove the volume (it runs `docker compose down`
+without `-v`), so the cache survives a stop, an update and a restart. To remove
+it: `docker compose --profile tunnel down -v` from the brainstem folder, or,
+after `./brainstem down`, `docker volume rm <project>_brainstem-cache`
+(`docker volume ls` shows the name). To keep no cache at all, set `BRAINSTEM_INDEX_CACHE=off` in `.env` and
+restart; the server then reads every note at each start, and the volume can be
+removed as above.
+
+A stop saves the cache when the index changed. The HTTP server gives that save
+2 s, after up to 7 s spent letting open requests finish, all inside its own 10 s
+hard exit and Docker's 10 s stop grace; a save that does not finish in its 2 s is
+dropped. A save is written to a temporary file and renamed over the cache only
+when complete, so a dropped save, or one cut short (a killed container, a full
+disk), leaves the previous cache file as it was; the next start then reads more
+notes from disk.
+The warning logged when the cache cannot be used, and a failed save, name a
+file-system error code, never a path.
+
 ## Authorization and refresh grants
 
 Every grant is checked and written in one step of the token store (one queue for every read and

@@ -67,11 +67,22 @@ export const QueryOpSchema = z
 
 /** One `where` condition, shared by vault_query and vault_search (typed against the pure
  *  `Cond` interface so schema and engine cannot drift). */
-export const CondSchema: z.ZodType<Cond> = z.strictObject({
-  field: z.string().min(1).max(MAX_QUERY_FIELD_CHARS),
-  op: QueryOpSchema,
-  value: z.unknown().optional(),
-});
+function buildCondSchema(op: typeof QueryOpSchema): z.ZodType<Cond> {
+  return z.strictObject({
+    field: z.string().min(1).max(MAX_QUERY_FIELD_CHARS),
+    op,
+    value: z.unknown().optional(),
+  });
+}
+
+export const CondSchema: z.ZodType<Cond> = buildCondSchema(QueryOpSchema);
+
+/** The same condition with a one-line `op` description, for vault_search's `where`: the full
+ *  operator text is already in vault_query's definition, and repeating it costs every client
+ *  about 500 characters on every tool list. */
+export const SearchCondSchema: z.ZodType<Cond> = buildCondSchema(
+  QueryOpSchema.describe("Same operators as vault_query's where."),
+);
 
 /** The nested-aware tags filter (any/all/none), shared by vault_query and vault_search. */
 export const TagsFilterSchema: z.ZodType<NonNullable<Query['tags']>> = z.strictObject({
@@ -85,8 +96,4 @@ export const ExpectedHashArg = z
   .string()
   .regex(/^[0-9a-f]{64}$/, 'must be a lowercase 64-character hex sha256 hash')
   .optional()
-  .describe(
-    'sha256 content hash (lowercase hex) from a previous read or write of this file. If the ' +
-      'file changed since, the call fails with CONFLICT instead of overwriting silently — ' +
-      're-read and retry.',
-  );
+  .describe('Hash from your last read; a stale one fails with CONFLICT.');

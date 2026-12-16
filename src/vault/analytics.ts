@@ -1,6 +1,5 @@
-import { MAX_ANALYTICS_FILES, MAX_BATCH } from '../storage/limits.ts';
-import { isMarkdownPath } from '../storage/path-policy.ts';
 import type { StorageAdapter } from '../storage/types.ts';
+import type { FrontmatterIndex } from './frontmatter-index.ts';
 import type { VaultGraph } from './graph.ts';
 
 export const ANALYTICS_CATEGORIES = [
@@ -49,15 +48,16 @@ function tagKey(tag: string): string {
 
 export async function analyzeVault(
   adapter: StorageAdapter,
+  index: FrontmatterIndex,
   opts: AnalyticsOptions,
 ): Promise<AnalyticsReport> {
   const required = opts.requiredFrontmatter ?? [];
   const oversizedBytes = opts.oversizedBytes ?? 524_288;
   const { graph, dailyNotesFolder } = opts;
 
-  const allFiles = await adapter.list('', { depth: Number.POSITIVE_INFINITY, includeDirs: false });
-  const truncated = allFiles.length > MAX_ANALYTICS_FILES;
-  const files = allFiles.slice(0, MAX_ANALYTICS_FILES);
+  // One listing, for sizes (every listed file, Markdown or not); the notes are not read: the
+  // index already holds what is looked at.
+  const files = await adapter.list('', { depth: Number.POSITIVE_INFINITY, includeDirs: false });
   const findings: AnalyticsFinding[] = [];
 
   for (const file of files) {
@@ -66,31 +66,26 @@ export async function analyzeVault(
     }
   }
 
-  const mdPaths = files.filter((f) => isMarkdownPath(f.path)).map((f) => f.path);
-  for (let i = 0; i < mdPaths.length; i += MAX_BATCH) {
-    const chunk = mdPaths.slice(i, i + MAX_BATCH);
-    const { notes, failed } = await adapter.batchRead(chunk);
-    for (const f of failed) {
-      findings.push({ category: 'encoding_issues', path: f.path, detail: f.error });
+  for (const [path, reason] of index.unreadableReasons()) {
+    findings.push({ category: 'encoding_issues', path, detail: reason });
+  }
+  for (const note of index.all()) {
+    if (!note.hasFrontmatter) {
+      findings.push({
+        category: 'frontmatter_missing',
+        path: note.path,
+        detail: 'no YAML frontmatter block',
+      });
     }
-    for (const note of notes) {
-      if (!note.hasFrontmatter) {
-        findings.push({
-          category: 'frontmatter_missing',
-          path: note.path,
-          detail: 'no YAML frontmatter block',
-        });
-      }
-      const missingKeys = required.filter(
-        (key) => !Object.hasOwn(note.frontmatter, key) || note.frontmatter[key] === undefined,
-      );
-      if (missingKeys.length > 0) {
-        findings.push({
-          category: 'required_frontmatter_missing',
-          path: note.path,
-          detail: `missing: ${missingKeys.join(', ')}`,
-        });
-      }
+    const missingKeys = required.filter(
+      (key) => !Object.hasOwn(note.frontmatter, key) || note.frontmatter[key] === undefined,
+    );
+    if (missingKeys.length > 0) {
+      findings.push({
+        category: 'required_frontmatter_missing',
+        path: note.path,
+        detail: `missing: ${missingKeys.join(', ')}`,
+      });
     }
   }
 
@@ -129,7 +124,7 @@ export async function analyzeVault(
 
   findings.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   return {
-    summary: summarize(findings, files.length, truncated, graph.hubs(10)),
+    summary: summarize(findings, files.length, false, graph.hubs(10)),
     findings,
   };
 }
