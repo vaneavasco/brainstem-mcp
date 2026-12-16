@@ -228,6 +228,14 @@ describe.each(engines)('searchCounts ($name)', ({ ripgrepPath }) => {
 });
 
 describe('searchCounts: the builtin engine reads with bounded concurrency', () => {
+  // The adapter resolves its root with realpath and reads files by that spelling (macOS /var is
+  // /private/var, a Windows runner's temp path may hold an 8.3 short name), so the spy matches
+  // on the real path, not on what mkdtemp returned.
+  let realRoot: string;
+  beforeEach(async () => {
+    realRoot = await fs.realpath(root);
+  });
+
   /** Wraps `fs.promises.readFile` for files under the vault: records each read, how many are in
    *  flight at once, and fails the reads of `failing` the way an unreadable file fails. */
   function watchReads(failing: Set<string> = new Set()) {
@@ -238,8 +246,8 @@ describe('searchCounts: the builtin engine reads with bounded concurrency', () =
       ...rest: unknown[]
     ) => {
       const abs = String(file);
-      if (!abs.startsWith(root)) return await real(file, ...(rest as []));
-      const rel = path.relative(root, abs).split(path.sep).join('/');
+      if (!abs.startsWith(realRoot)) return await real(file, ...(rest as []));
+      const rel = path.relative(realRoot, abs).split(path.sep).join('/');
       seen.reads.push(rel);
       seen.inFlight += 1;
       seen.maxInFlight = Math.max(seen.maxInFlight, seen.inFlight);
@@ -284,7 +292,7 @@ describe('searchCounts: the builtin engine reads with bounded concurrency', () =
   }
 
   it('reads more than one file at a time, never more than the limit', async () => {
-    await seedMany(SEARCH_COUNT_READ_CONCURRENCY * 3);
+    const names = await seedMany(SEARCH_COUNT_READ_CONCURRENCY * 3);
     const vault = await LocalFSAdapter.create(root, { ripgrepPath: null });
     const { seen, restore } = watchReads();
     try {
@@ -292,6 +300,10 @@ describe('searchCounts: the builtin engine reads with bounded concurrency', () =
     } finally {
       restore();
     }
+    // a spy that matched no path at all must not pass for "no concurrency"
+    expect(seen.reads.length, 'the read spy saw no read: it does not match the real path').toBe(
+      names.length,
+    );
     expect(seen.maxInFlight).toBeGreaterThan(1);
     expect(seen.maxInFlight).toBeLessThanOrEqual(SEARCH_COUNT_READ_CONCURRENCY);
   });
